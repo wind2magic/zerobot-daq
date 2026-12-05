@@ -23,6 +23,7 @@
 #include "common/log.h"
 #include "common/metrics.h"
 #include "common/textutil.h"
+#include "engine/ai_worker_scope.h"
 
 namespace sp {
 namespace {
@@ -248,6 +249,57 @@ void ApiService::authenticate(RequestContext &ctxRequest) {
     // Bearer 优先按用户会话解析；不是会话则回退旧项目 Token（仅切换窗口）。
     const CredentialResult resBearer =
         bHasBearer ? fnResolve(strBearer, std::string(), false) : CredentialResult{};
+
+    // ---- 专用 AI Worker 会话：仅 Bearer、封闭路由、无项目/用户覆盖 ----
+    //
+    // 专用凭据在引擎 `webSession` 中先于普通会话解析；已识别键的任何失败已在
+    // `fnResolve` 内以非 401 抛出，因此这里只处理成功解析后的范围收紧，绝不回落到
+    // 普通会话或旧项目 Token。
+    const auto fnIsDedicated = [](const std::optional<WebSessionInfo> &optSession) {
+        return optSession.has_value() &&
+               optSession->m_strKind == engine::ai::kAiWorkerDedicatedSessionKind;
+    };
+    const bool bCookieDedicated = fnIsDedicated(resCookie.m_optSession);
+    const bool bBearerDedicated = fnIsDedicated(resBearer.m_optSession);
+    if (bCookieDedicated || bBearerDedicated) {
+        // 专用凭据必须且只能来自唯一 Bearer：Cookie、混合或未解析出的 Bearer 一律拒绝。
+        if (bCookieDedicated || !bBearerDedicated || bHasCookie) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "dedicated_bearer_only"}});
+            throw err::forbidden("专用会话必须且只能使用 Bearer");
+        }
+        // 显式项目/用户覆盖不得作用于专用会话；它们不是普通项目会话的替代入口。
+        const std::string strRawHeaderProject =
+            ctxRequest.m_request.headerOr("x-project-id", std::string());
+        const std::string strRawHeaderUser =
+            ctxRequest.m_request.headerOr("x-user-id", std::string());
+        if (!strRawHeaderProject.empty() || !strRawHeaderUser.empty()) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "dedicated_override"}});
+            throw err::forbidden("专用会话不接受项目或用户覆盖");
+        }
+        // 纯路由/头闸门：只放行 QC 队列、by-ID claim/begin-call/result 与带双头的精确 Blob。
+        engine::ai::AiWorkerIngressRequest ingress;
+        ingress.m_strMethod = ctxRequest.m_request.m_strMethod;
+        ingress.m_strPath = ctxRequest.m_request.m_strPath;
+        ingress.m_strQuery = ctxRequest.m_request.m_strQuery;
+        ingress.m_strProjectId = resBearer.m_optSession->m_strProjectId;
+        const std::string strTaskHeader =
+            ctxRequest.m_request.headerOr("x-ai-task-id", std::string());
+        const std::string strLeaseHeader =
+            ctxRequest.m_request.headerOr("x-ai-lease-token", std::string());
+        ingress.m_bHasTaskHeader = !strTaskHeader.empty();
+        ingress.m_strTaskIdHeader = strTaskHeader;
+        ingress.m_bHasLeaseHeader = !strLeaseHeader.empty();
+        ingress.m_strLeaseTokenHeader = strLeaseHeader;
+        const engine::ai::AiWorkerScopeDecision eDecision =
+            engine::ai::classifyAiWorkerIngressSurface(ingress);
+        if (!engine::ai::aiWorkerScopeAllowed(eDecision)) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", engine::ai::aiWorkerScopeDecisionCode(eDecision)}});
+            throw err::forbidden("专用会话仅允许 AI 任务执行路由");
+        }
+    }
 
     // 两者都有效且用户或原会话项目不同即 401 auth_ambiguous（§3.2）。
     // 歧义检查必须在请求项目覆盖之前：覆盖只是当次授权视图，不能据此判定身份冲突。

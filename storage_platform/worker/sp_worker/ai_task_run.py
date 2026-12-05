@@ -1,0 +1,1292 @@
+"""单个 AI 任务的离线一次性执行库（无服务启动/CLI/HTTP claim 解析）。
+
+本模块把已经完成的平台事实与本地离线步骤串成**一次**有界执行：
+
+1. 调用方给出 `ai_task_plan.ExecutionPlan`、一个已经由平台端口领取并通过认证
+   的 `ai_worker_port.ClaimGrant`、以及单独保存的 64 位小写十六进制明文 lease
+   token。本模块只校验同一 project/task、`attempt==1`、非 replay、token 摘要等于
+   `claim.lease_digest`、以及注入时钟下 lease 仍新鲜；不自行 claim、不轮询、不做
+   后台调度，也不把 lease/token 放进结果或异常文本。
+2. 预览文件由调用方注入的**窄** downloader 提供。downloader 只收到 task id、
+   lease token、`plan.preview_index` 与 `plan.camera` 的 Blob ID/SHA；不会收到
+   QC annotation、相机路径、绝对路径或工作目录之外的任何值。它在一个显式传入、
+   当前用户拥有且仅 owner 可访问的 workspace 中落盘，并返回两个已暂存文件元数据。
+3. 本模块从已验证的 `previews/index.json` 安全解析出**唯一**目标相机的相对路径，
+   只把索引与目标相机两个条目交给现有 `ai_preview_bundle.load_preview_bundle`。
+   之后用同一条目构造 `ai_window_media.MaterializeRequest`，其中源版本必须使用
+   `plan.preview_source_version`（预览生成时的源版本），而不是承载标注的
+   `plan.source.version`。
+4. 物料化 -> `ai_task_window.build_task_window` -> 一次
+   `ai_worker_port.execute_prepared_window_with_receipt`。没有重试、协议回退、
+   二次 begin/send、自动审批或额外提交；失败（包括网络不确定）立即返回有限
+   typed 结果。调用方必须显式传入精确的 sender；本模块不构造 transport。
+
+为减少重复哈希/解析，首选的入口是 `run_task_once(..., preview_bundle=...)`：
+调用方已经用 `load_preview_bundle` 验证过 bundle，本模块只做不可变 pin 复核、
+物料化与执行。`stage_preview_bundle` 是窄 downloader 适配器；它必须自行读一次
+已校验索引来解析相机路径，因此随后仍由 `load_preview_bundle` 权威复核。
+
+所有公开错误都只携带稳定机器 code；不记录、不返回 token、lease、原始异常、响应
+正文或 provider 凭据。C++ claim descriptor / read gate 尚未就绪，本模块不是可运行
+的认证后端。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Optional, Protocol
+
+from . import ai_chat_completions_protocol as chat_protocol
+from . import ai_preview_bundle as preview_bundle_lib
+from . import ai_prompts as prompts
+from . import ai_responses_protocol as protocol
+from . import ai_task_plan as task_plan
+from . import ai_task_window as task_window
+from . import ai_window_executor as executor
+from . import ai_window_media as media
+from . import ai_worker_port as worker_port
+
+# 试点硬边界：只允许 Episode 起点 0–5 秒内的单窗口。
+k_pilot_window_start_us = 0
+k_pilot_window_end_us = 5_000_000
+# 正式 CV36 整集 QC：显式扩展路径，窗口必须从 0 开始且不超过 20 秒。
+k_extended_window_end_us = 20_000_000
+# 三路同步整集 QC（claim v3）：[0,duration) <=20s，包含所有冻结 segment，
+# 最多 20 个三连组 / 60 张图；逐目标与跨相机容差均 <=50ms。
+k_sync_max_triplets = 20
+k_sync_tolerance_us = 50_000
+k_sync_max_episode_us = 20_000_000
+k_sync_max_output_tokens = 4096
+# 扩展窗口沿用 0.5s 采样；16s 窗口产生 32 帧，远低于 64 帧存储护栏。
+k_extended_max_output_frames = 40
+k_store_frame_guard = 64
+# 正式整集 QC 的名义相机尾部容差：只允许小于等于 50ms 且不超过一个
+# 观测帧间隔的极小 metadata 尾部，且任何 segment 都不得触碰该尾部。
+k_camera_tail_max_us = 50_000
+
+# 与已成功实际试跑对齐：10 帧、480 长边、高质量 JPEG。
+# 窗口 [0,5s) 为 end-exclusive，5s 边界帧不会进入采样。
+k_sample_period_us = 500_000
+k_max_image_edge = 480
+k_jpeg_quality = 84
+k_decode_timeout_ms = 30_000
+k_max_output_frames = 10
+# 2 MiB 请求硬上限；由 executor 的 shared prepared builder 与 profile 同时执行。
+k_max_request_bytes = 2 * 1024 * 1024
+
+# 生产冻结：与部署中的具名 R4 Chat profile 一致。标注保持首版 256 输出上限；
+# QC v2 允许同一冻结模型下的最多 4096 输出 token，但只复核窗口内至多 3 个
+# 完整既有 segment。窗口时长上限仍是 5 秒（起始时间可落在 Episode 任意位置）。
+k_production_model = "deepseek-v4.1-flash"
+k_production_annotation_max_output_tokens = 256
+k_production_qc_max_output_tokens = 4096
+k_production_qc_max_segments = 3
+
+# 稳定错误码；不携带输入值。
+k_err_invalid_input = "ai_task_run_invalid_input"
+k_err_plan = "ai_task_run_plan_invalid"
+k_err_scope_mismatch = "ai_task_run_scope_mismatch"
+k_err_claim = "ai_task_run_claim_invalid"
+k_err_lease = "ai_task_run_lease_invalid"
+k_err_lease_expired = "ai_task_run_lease_expired"
+k_err_window = "ai_task_run_window_invalid"
+k_err_workspace = "ai_task_run_workspace_invalid"
+k_err_preview = "ai_task_run_preview_invalid"
+k_err_download = "ai_task_run_download_invalid"
+k_err_camera_tail = "ai_task_run_camera_tail_invalid"
+k_err_capacity = "ai_task_run_capacity_exceeded"
+k_err_sync_plan = "ai_task_run_sync_plan_invalid"
+k_err_sync_media = "ai_task_run_sync_media_invalid"
+k_err_sync_capacity = "ai_task_run_sync_capacity_exceeded"
+k_err_internal = "ai_task_run_internal"
+
+_k_re_id = re.compile(r"[0-9a-f]{32}")
+_k_re_digest = re.compile(r"[0-9a-f]{64}")
+_k_re_blob = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{64})")
+_k_re_episode = re.compile(r"(?:0|[1-9][0-9]*)")
+_k_max_safe_integer = 9_007_199_254_740_991
+_k_index_source_keys = frozenset({"package_id", "version", "raw_digest"})
+
+
+class AiTaskRunError(Exception):
+    """typed、静态文案错误；不携带 token/lease/路径/摘要/正文。"""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _fail(code: str) -> None:
+    raise AiTaskRunError(code)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_safe_int(value: Any) -> bool:
+    return _is_int(value) and 0 <= value <= _k_max_safe_integer
+
+
+def _is_positive_int(value: Any) -> bool:
+    return _is_int(value) and value > 0
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, str) and _k_re_id.fullmatch(value) is not None
+
+
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and _k_re_digest.fullmatch(value) is not None
+
+
+def _is_blob_id(value: Any) -> bool:
+    return isinstance(value, str) and _k_re_blob.fullmatch(value) is not None
+
+
+def _is_episode_id(value: Any) -> bool:
+    return (isinstance(value, str)
+            and _k_re_episode.fullmatch(value) is not None)
+
+
+def _is_identity_text(value: Any, n_max: int = 128) -> bool:
+    """有限可见 ASCII 身份；拒绝路径/URL/查询字符与父目录片段。"""
+    return (isinstance(value, str) and 1 <= len(value) <= n_max
+            and all(0x20 <= ord(ch) <= 0x7E for ch in value)
+            and not any(ch in value for ch in ("/", "\\", ":", "?", "#"))
+            and ".." not in value and "://" not in value)
+
+
+def _is_safe_relative_path(value: Any, n_max: int = 512) -> bool:
+    """可打印 ASCII 相对 POSIX 路径；无绝对前缀、空段或父目录段。"""
+    if not isinstance(value, str) or not 1 <= len(value) <= n_max:
+        return False
+    if any(not 0x20 <= ord(ch) <= 0x7E for ch in value):
+        return False
+    if value.startswith(("/", "\\")) or "\\" in value or "://" in value:
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
+
+
+def _failure_outcome(code: str, *, possibly_sent: bool = False,
+                     request_digest: Optional[str] = None
+                     ) -> executor.WindowExecutionOutcome:
+    return executor.WindowExecutionOutcome(
+        success=False,
+        code=code,
+        possibly_sent=possibly_sent,
+        request_digest=request_digest,
+    )
+
+
+def _is_extended_qc_plan(plan: task_plan.ExecutionPlan) -> bool:
+    """True for the explicit whole-episode QC shape (longer or >3 segments)."""
+    return (plan.task_kind == task_plan.k_task_qc and
+            (plan.end_us - plan.start_us > k_pilot_window_end_us or
+             len(plan.qc_segments) > k_production_qc_max_segments))
+
+
+@dataclass(frozen=True)
+class TaskRunResult:
+    """一次任务执行的有限结果；只组合现有的安全 outcome/receipt。"""
+
+    outcome: executor.WindowExecutionOutcome
+    receipt: Optional[worker_port.ResultReceipt]
+    frame_count: Optional[int] = None
+    # Set only when the exact sender was invoked (executor invokes it only after
+    # a verified begin grant) and returned bytes that the decoder could see.
+    provider_call_issued: bool = False
+    provider_response_received: bool = False
+    # Evidence id -> source_time_us only; no JPEG/path/locator content.
+    evidence_times_us: Optional[Dict[str, int]] = None
+
+    @property
+    def success(self) -> bool:
+        return self.outcome.success
+
+    @property
+    def code(self) -> Optional[str]:
+        return self.outcome.code
+
+
+@dataclass(frozen=True)
+class PreviewDownloadRequest:
+    """窄 downloader 的全部输入；不含 QC annotation、路径或工作目录。"""
+
+    task_id: str
+    lease_token: str = field(repr=False)
+    preview_index: task_plan.PinnedPreviewIndex
+    camera: task_plan.PinnedCamera
+
+
+@dataclass(frozen=True)
+class StagedPreviewBlob:
+    """downloader 落盘后的单个文件元数据；local_path 必须是工作区内相对路径。"""
+
+    blob_id: str
+    local_path: str
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class StagedPreviewFiles:
+    """downloader 恰好暂存的索引与目标相机两个文件。"""
+
+    index: StagedPreviewBlob
+    camera: StagedPreviewBlob
+
+
+class PreviewDownloader(Protocol):
+    """注入式窄 downloader：只按 Blob ID/SHA 下载并落盘到显式 workspace。"""
+
+    def __call__(self, workspace: Path,
+                 request: PreviewDownloadRequest) -> StagedPreviewFiles:
+        ...
+
+
+@dataclass(frozen=True)
+class SyncPreviewDownloadRequest:
+    """三路同步整集 QC 的窄 downloader 输入：索引 + 恰好三个授权相机。"""
+
+    task_id: str
+    lease_token: str = field(repr=False)
+    preview_index: task_plan.PinnedPreviewIndex
+    cameras: tuple[task_plan.PinnedCamera, ...]
+
+
+@dataclass(frozen=True)
+class StagedSyncPreviewFiles:
+    """downloader 恰好暂存索引与三个授权相机文件（顺序与授权一致）。"""
+
+    index: StagedPreviewBlob
+    cameras: tuple[StagedPreviewBlob, ...]
+
+
+class SyncPreviewDownloader(Protocol):
+    """注入式窄 downloader：只下载索引与三个冻结相机 Blob。"""
+
+    def __call__(self, workspace: Path,
+                 request: SyncPreviewDownloadRequest
+                 ) -> StagedSyncPreviewFiles:
+        ...
+
+
+@dataclass(frozen=True)
+class SyncPreviewBundle:
+    """同步三路暂存并校验后的索引/相机条目与 Episode 实际时长。"""
+
+    index_entry: preview_bundle_lib.PinnedManifestEntry
+    camera_entries: tuple[preview_bundle_lib.PinnedManifestEntry, ...]
+    episode_index: int
+    episode_duration_us: int
+
+
+def _validate_workspace(workspace: Any) -> Path:
+    """要求显式 workspace 是当前用户拥有的 owner-only 真实目录。"""
+    if not isinstance(workspace, Path) or workspace.is_symlink():
+        _fail(k_err_workspace)
+    try:
+        path_root = workspace.resolve(strict=True)
+        st = path_root.stat()
+    except (OSError, RuntimeError):
+        _fail(k_err_workspace)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        _fail(k_err_workspace)
+    if st.st_mode & 0o077:
+        _fail(k_err_workspace)
+    return path_root
+
+
+def _validate_plan(plan: Any, *, production: bool = False) -> task_plan.ExecutionPlan:
+    """复核冻结计划的最小不变量；不接受伪造/越界计划。"""
+    if not isinstance(plan, task_plan.ExecutionPlan):
+        _fail(k_err_plan)
+    if plan.cameras:
+        # v3 三路同步计划绝不能落入旧单路路径；必须走 run_sync_task_once。
+        _fail(k_err_plan)
+    if not _is_id(plan.task_id) or not _is_id(plan.window_id):
+        _fail(k_err_plan)
+    if not isinstance(plan.task_kind, str) or \
+            plan.task_kind not in task_plan.k_supported_task_kinds:
+        _fail(k_err_plan)
+    if not isinstance(plan.qc_segments, tuple):
+        _fail(k_err_plan)
+    if not _is_episode_id(plan.episode_id) or \
+            int(plan.episode_id) > _k_max_safe_integer:
+        _fail(k_err_plan)
+    if not _is_safe_int(plan.start_us) or not _is_safe_int(plan.end_us) or \
+            not plan.start_us < plan.end_us:
+        _fail(k_err_window)
+    n_duration_us = plan.end_us - plan.start_us
+    b_extended = production and _is_extended_qc_plan(plan)
+    if b_extended:
+        # 正式整集 QC：必须从 Episode 起点 0 开始，且不超过 20 秒。
+        if plan.start_us != 0 or n_duration_us > k_extended_window_end_us:
+            _fail(k_err_window)
+    elif n_duration_us > k_pilot_window_end_us or \
+            (not production and plan.end_us > k_pilot_window_end_us):
+        _fail(k_err_window)
+    if not isinstance(plan.source, task_plan.PinnedSource) or \
+            not _is_identity_text(plan.source.package_id) or \
+            not _is_positive_int(plan.source.version) or \
+            not _is_digest(plan.source.manifest_digest):
+        _fail(k_err_plan)
+    if not isinstance(plan.preview, task_plan.PinnedPreview) or \
+            not _is_identity_text(plan.preview.package_id) or \
+            not _is_positive_int(plan.preview.version) or \
+            not _is_digest(plan.preview.manifest_digest):
+        _fail(k_err_plan)
+    if not _is_positive_int(plan.preview_source_version):
+        _fail(k_err_plan)
+    if not isinstance(plan.preview_index, task_plan.PinnedPreviewIndex) or \
+            not _is_blob_id(plan.preview_index.blob_id) or \
+            not _is_digest(plan.preview_index.sha256):
+        _fail(k_err_plan)
+    if not isinstance(plan.camera, task_plan.PinnedCamera) or \
+            not _is_identity_text(plan.camera.camera_key, 64) or \
+            not _is_blob_id(plan.camera.preview_blob_id) or \
+            not _is_digest(plan.camera.preview_sha256):
+        _fail(k_err_plan)
+    if not _is_digest(plan.workspace_raw_digest):
+        _fail(k_err_plan)
+    if not isinstance(plan.model_profile, task_plan.ModelProfile):
+        _fail(k_err_plan)
+    profile = _profile(plan)
+    if production:
+        # 只接受部署中冻结的具名 R4 Chat profile；不做协议/模式回退。
+        if profile.protocol != executor.k_protocol_chat_completions or \
+                profile.base_url != protocol.k_approved_r4codes_base_url or \
+                profile.output_mode != "prompt_json" or \
+                profile.chat_token_field != "max_tokens" or \
+                profile.model != k_production_model or \
+                profile.expected_response_model != k_production_model:
+            _fail(k_err_plan)
+        if plan.task_kind == task_plan.k_task_annotation:
+            if profile.max_output_tokens > \
+                    k_production_annotation_max_output_tokens:
+                _fail(k_err_plan)
+        elif plan.task_kind == task_plan.k_task_qc:
+            # 短窗仍最多 3 段；整集使用公共任务协议有界容量，绝不截取标注。
+            if profile.max_output_tokens > k_production_qc_max_output_tokens:
+                _fail(k_err_plan)
+            n_max_segments = task_plan.k_max_qc_segments if b_extended \
+                else k_production_qc_max_segments
+            if not 1 <= len(plan.qc_segments) <= n_max_segments:
+                _fail(k_err_plan)
+        else:
+            _fail(k_err_plan)
+    return plan
+
+
+def validate_production_plan(plan: task_plan.ExecutionPlan) -> None:
+    """Enforce the first-release bounds before downloading the claimed inputs."""
+    _validate_plan(plan, production=True)
+
+
+def _validate_sync_plan(plan: Any, *,
+                        production: bool = False) -> task_plan.ExecutionPlan:
+    """复核 claim v3 三路同步整集 QC 的冻结边界；失败在下载前关闭。"""
+    if not isinstance(plan, task_plan.ExecutionPlan):
+        _fail(k_err_sync_plan)
+    if not plan.is_sync or plan.task_kind != task_plan.k_task_qc:
+        _fail(k_err_sync_plan)
+    if isinstance(plan.cameras, (str, bytes)) or \
+            not isinstance(plan.cameras, tuple) or len(plan.cameras) != 3:
+        _fail(k_err_sync_plan)
+    set_keys = set()
+    for camera in plan.cameras:
+        if not isinstance(camera, task_plan.PinnedCamera) or \
+                not _is_identity_text(camera.camera_key, 64) or \
+                not _is_blob_id(camera.preview_blob_id) or \
+                not _is_digest(camera.preview_sha256):
+            _fail(k_err_sync_plan)
+        if camera.camera_key in set_keys:
+            _fail(k_err_sync_plan)
+        set_keys.add(camera.camera_key)
+    if not _is_id(plan.task_id) or not _is_id(plan.window_id) or \
+            not _is_episode_id(plan.episode_id):
+        _fail(k_err_sync_plan)
+    if not _is_safe_int(plan.start_us) or not _is_safe_int(plan.end_us) or \
+            plan.start_us != 0 or plan.start_us >= plan.end_us or \
+            plan.end_us - plan.start_us > k_sync_max_episode_us:
+        _fail(k_err_sync_plan)
+    if not isinstance(plan.qc_segments, tuple) or \
+            not 1 <= len(plan.qc_segments) <= task_plan.k_max_qc_segments:
+        _fail(k_err_sync_plan)
+    if plan.qc_annotation is None:
+        _fail(k_err_sync_plan)
+    if not isinstance(plan.source, task_plan.PinnedSource) or \
+            not _is_identity_text(plan.source.package_id) or \
+            not _is_positive_int(plan.source.version) or \
+            not _is_digest(plan.source.manifest_digest):
+        _fail(k_err_sync_plan)
+    if not isinstance(plan.preview, task_plan.PinnedPreview) or \
+            not _is_identity_text(plan.preview.package_id) or \
+            not _is_positive_int(plan.preview.version) or \
+            not _is_digest(plan.preview.manifest_digest):
+        _fail(k_err_sync_plan)
+    if not _is_positive_int(plan.preview_source_version):
+        _fail(k_err_sync_plan)
+    if not isinstance(plan.preview_index, task_plan.PinnedPreviewIndex) or \
+            not _is_blob_id(plan.preview_index.blob_id) or \
+            not _is_digest(plan.preview_index.sha256):
+        _fail(k_err_sync_plan)
+    if not _is_digest(plan.workspace_raw_digest) or \
+            not isinstance(plan.model_profile, task_plan.ModelProfile):
+        _fail(k_err_sync_plan)
+    profile = _profile(plan)
+    if production:
+        if profile.protocol != executor.k_protocol_chat_completions or \
+                profile.base_url != protocol.k_approved_r4codes_base_url or \
+                profile.output_mode != "prompt_json" or \
+                profile.chat_token_field != "max_tokens" or \
+                profile.model != k_production_model or \
+                profile.expected_response_model != k_production_model:
+            _fail(k_err_sync_plan)
+    if profile.max_output_tokens > k_sync_max_output_tokens:
+        _fail(k_err_sync_plan)
+    return plan
+
+
+def validate_production_sync_plan(plan: task_plan.ExecutionPlan) -> None:
+    """Enforce the v3 three-camera whole-episode bounds before downloading."""
+    _validate_sync_plan(plan, production=True)
+
+
+def _profile(plan: task_plan.ExecutionPlan) -> executor.FrozenPromptProfile:
+    """把冻结 ModelProfile 映射为 executor profile；协议/模式只显式选择。"""
+    mp = plan.model_profile
+    if not isinstance(mp, task_plan.ModelProfile):
+        _fail(k_err_plan)
+    str_protocol = executor.normalize_protocol(mp.protocol)
+    if str_protocol is None:
+        _fail(k_err_plan)
+    try:
+        endpoint = protocol.resolve_approved_endpoint(mp.base_url)
+    except protocol.ResponsesProtocolError:
+        _fail(k_err_plan)
+    if not isinstance(mp.model, str) or \
+            not isinstance(mp.expected_response_model, str):
+        _fail(k_err_plan)
+    if not _is_safe_int(mp.max_output_tokens) or \
+            not 1 <= mp.max_output_tokens <= protocol.k_max_output_tokens:
+        _fail(k_err_plan)
+    if mp.temperature is not None and (
+            isinstance(mp.temperature, bool) or
+            not isinstance(mp.temperature, (int, float)) or
+            not math.isfinite(float(mp.temperature)) or
+            not 0 <= float(mp.temperature) <= 2):
+        _fail(k_err_plan)
+    if not isinstance(mp.chat_token_field, str) or \
+            mp.chat_token_field not in chat_protocol.k_supported_token_fields:
+        _fail(k_err_plan)
+    opt_reasoning_effort = getattr(mp, "reasoning_effort", None)
+    if opt_reasoning_effort is not None and \
+            opt_reasoning_effort not in protocol.k_reasoning_efforts:
+        _fail(k_err_plan)
+    profile = executor.FrozenPromptProfile(
+        model=mp.model,
+        expected_response_model=mp.expected_response_model,
+        max_output_tokens=mp.max_output_tokens,
+        temperature=mp.temperature,
+        base_url=endpoint.base_url,
+        protocol=str_protocol,
+        output_mode=mp.output_mode,
+        chat_token_field=mp.chat_token_field,
+        reasoning_effort=opt_reasoning_effort,
+        max_payload_bytes=k_max_request_bytes,
+    )
+    if executor.normalize_output_mode(profile, str_protocol) is None:
+        _fail(k_err_plan)
+    return profile
+
+
+def _validate_claim(plan: task_plan.ExecutionPlan,
+                    claim: Any, lease_token: Any,
+                    port: Any, clock: Any) -> int:
+    """校验同一 project/task、attempt==1、非 replay、token 摘要与 lease 新鲜。"""
+    if not isinstance(port, worker_port.AiWorkerPort):
+        _fail(k_err_invalid_input)
+    if not isinstance(claim, worker_port.ClaimGrant):
+        _fail(k_err_claim)
+    scope = port.m_scope
+    if not isinstance(scope, worker_port.ProgramSessionScope):
+        _fail(k_err_invalid_input)
+    if claim.project_id != scope.project_id:
+        _fail(k_err_scope_mismatch)
+    if claim.task_id != plan.task_id:
+        _fail(k_err_scope_mismatch)
+    if not _is_int(claim.attempt) or claim.attempt != 1 or \
+            claim.replayed is not False:
+        _fail(k_err_claim)
+    if not _is_id(claim.task_id) or not _is_digest(claim.lease_digest):
+        _fail(k_err_claim)
+    if not _is_safe_int(claim.server_now_ms) or claim.server_now_ms <= 0 or \
+            not _is_safe_int(claim.lease_expires_ms) or \
+            claim.lease_expires_ms <= claim.server_now_ms or \
+            claim.lease_expires_ms - claim.server_now_ms > \
+            worker_port.k_max_lease_ms or \
+            not _is_safe_int(claim.revision):
+        _fail(k_err_claim)
+    if not isinstance(lease_token, str) or \
+            _k_re_digest.fullmatch(lease_token) is None:
+        _fail(k_err_lease)
+    if hashlib.sha256(lease_token.encode("ascii")).hexdigest() != \
+            claim.lease_digest:
+        _fail(k_err_lease)
+    try:
+        now_ms = clock()
+    except Exception:
+        _fail(k_err_lease)
+    if not _is_safe_int(now_ms) or now_ms <= 0:
+        _fail(k_err_lease)
+    if now_ms < claim.server_now_ms or now_ms >= claim.lease_expires_ms:
+        _fail(k_err_lease_expired)
+    return now_ms
+
+
+def _validate_preview_bundle(plan: task_plan.ExecutionPlan,
+                             bundle: Any) -> preview_bundle_lib.PreviewBundle:
+    """复核调用方已验证 bundle 的不可变 pin；不重复哈希/解析。"""
+    if not isinstance(bundle, preview_bundle_lib.PreviewBundle):
+        _fail(k_err_preview)
+    if bundle.plan is not plan:
+        _fail(k_err_preview)
+    if not isinstance(bundle.preview_manifest,
+                      preview_bundle_lib.PinnedPreviewManifest):
+        _fail(k_err_preview)
+    if bundle.preview_manifest.package_id != plan.preview.package_id or \
+            bundle.preview_manifest.version != plan.preview.version or \
+            bundle.preview_manifest.manifest_digest != \
+            plan.preview.manifest_digest:
+        _fail(k_err_preview)
+    if not isinstance(bundle.index_entry,
+                      preview_bundle_lib.PinnedManifestEntry) or \
+            not isinstance(bundle.camera_entry,
+                          preview_bundle_lib.PinnedManifestEntry):
+        _fail(k_err_preview)
+    if bundle.index_entry.path != preview_bundle_lib.k_preview_index_path or \
+            bundle.index_entry.blob_id != plan.preview_index.blob_id or \
+            bundle.index_entry.sha256 != plan.preview_index.sha256:
+        _fail(k_err_preview)
+    if not _is_safe_relative_path(bundle.camera_path) or \
+            bundle.camera_path == preview_bundle_lib.k_preview_index_path or \
+            bundle.camera_entry.path != bundle.camera_path or \
+            bundle.camera_entry.blob_id != plan.camera.preview_blob_id or \
+            bundle.camera_entry.sha256 != plan.camera.preview_sha256:
+        _fail(k_err_preview)
+    if not _is_safe_int(bundle.index_entry.size_bytes) or \
+            not _is_safe_int(bundle.camera_entry.size_bytes):
+        _fail(k_err_preview)
+    if bundle.episode_index != int(plan.episode_id) or \
+            not _is_safe_int(bundle.episode_duration_us) or \
+            bundle.episode_duration_us < plan.end_us:
+        _fail(k_err_preview)
+    if _is_extended_qc_plan(plan) and \
+            bundle.episode_duration_us != plan.end_us:
+        # 整集 QC 必须逐字覆盖后端确认的完整 Episode，不能多也不能少。
+        _fail(k_err_preview)
+    return bundle
+
+
+def _resolve_staged_file(workspace: Path,
+                         staged: StagedPreviewBlob) -> Path:
+    """把 staged 相对路径安全解析到 workspace 内；拒绝逃逸/符号链接。"""
+    if not isinstance(staged, StagedPreviewBlob) or \
+            not _is_blob_id(staged.blob_id) or \
+            not _is_digest(staged.sha256) or \
+            not _is_safe_int(staged.size_bytes):
+        _fail(k_err_download)
+    if not _is_safe_relative_path(staged.local_path):
+        _fail(k_err_download)
+    path_file = workspace / staged.local_path
+    if path_file.is_symlink():
+        _fail(k_err_download)
+    try:
+        path_resolved = path_file.resolve(strict=True)
+        path_resolved.relative_to(workspace)
+        st = path_resolved.stat()
+    except (OSError, RuntimeError, ValueError):
+        _fail(k_err_download)
+    if not stat.S_ISREG(st.st_mode):
+        _fail(k_err_download)
+    if st.st_size != staged.size_bytes:
+        _fail(k_err_download)
+    h_digest = hashlib.sha256()
+    try:
+        with path_resolved.open("rb") as file_in:
+            for chunk in iter(lambda: file_in.read(1024 * 1024), b""):
+                h_digest.update(chunk)
+    except OSError:
+        _fail(k_err_download)
+    if h_digest.hexdigest() != staged.sha256:
+        _fail(k_err_download)
+    return path_resolved
+
+
+def _no_duplicate_keys(pairs: Sequence[tuple[str, Any]]) -> Dict[str, Any]:
+    js_out: Dict[str, Any] = {}
+    for str_key, value in pairs:
+        if str_key in js_out:
+            raise ValueError("duplicate key")
+        js_out[str_key] = value
+    return js_out
+
+
+def _episode_from_index(index_bytes: bytes,
+                        plan: task_plan.ExecutionPlan) -> Mapping:
+    """严格解析已校验索引中的唯一目标 Episode；不暴露其它条目。"""
+    if len(index_bytes) > preview_bundle_lib.k_max_index_bytes:
+        _fail(k_err_preview)
+    try:
+        js_index = json.loads(index_bytes.decode("utf-8"),
+                              object_pairs_hook=_no_duplicate_keys)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        _fail(k_err_preview)
+    if not isinstance(js_index, dict) or \
+            js_index.get("schema_version") != preview_bundle_lib.k_index_schema_version:
+        _fail(k_err_preview)
+    js_source = js_index.get("source")
+    if not isinstance(js_source, dict) or \
+            set(js_source.keys()) != _k_index_source_keys or \
+            js_source.get("package_id") != plan.source.package_id or \
+            js_source.get("version") != plan.preview_source_version or \
+            js_source.get("raw_digest") != plan.workspace_raw_digest:
+        _fail(k_err_preview)
+    v_episodes = js_index.get("episodes")
+    if not isinstance(v_episodes, list):
+        _fail(k_err_preview)
+    n_episode = int(plan.episode_id)
+    v_matched = [
+        item for item in v_episodes
+        if isinstance(item, dict) and
+        _is_int(item.get("episode_index")) and
+        item.get("episode_index") == n_episode
+    ]
+    if len(v_matched) != 1:
+        _fail(k_err_preview)
+    js_episode = v_matched[0]
+    if not _is_safe_int(js_episode.get("duration_us")) or \
+            js_episode["duration_us"] < plan.end_us:
+        _fail(k_err_preview)
+    return js_episode
+
+
+def _resolve_camera_relative_path(index_bytes: bytes,
+                                  plan: task_plan.ExecutionPlan) -> str:
+    """从已校验索引中只解析唯一目标相机路径；其它条目不暴露。"""
+    js_episode = _episode_from_index(index_bytes, plan)
+    js_cameras = js_episode.get("cameras")
+    if not isinstance(js_cameras, Mapping):
+        _fail(k_err_preview)
+    str_camera_path = js_cameras.get(plan.camera.camera_key)
+    if not _is_safe_relative_path(str_camera_path) or \
+            str_camera_path == preview_bundle_lib.k_preview_index_path:
+        _fail(k_err_preview)
+    return str_camera_path
+
+
+def _camera_duration_us(index_bytes: bytes,
+                        plan: task_plan.ExecutionPlan) -> Optional[int]:
+    """读取索引中目标相机的名义时长；缺省时返回 None。"""
+    js_episode = _episode_from_index(index_bytes, plan)
+    js_durations = js_episode.get("camera_durations_us")
+    if not isinstance(js_durations, Mapping) or \
+            plan.camera.camera_key not in js_durations:
+        return None
+    n_duration_us = js_durations.get(plan.camera.camera_key)
+    if not _is_safe_int(n_duration_us) or n_duration_us <= 0:
+        _fail(k_err_preview)
+    return n_duration_us
+
+
+def _nominal_camera_tail_us(plan: task_plan.ExecutionPlan,
+                            bundle: preview_bundle_lib.PreviewBundle) -> int:
+    """为正式整集 QC 计算允许的名义相机尾部；越界/segment 重叠即 fail closed。"""
+    if not _is_extended_qc_plan(plan):
+        return 0
+    n_camera_duration_us = _camera_duration_us(bundle.index_bytes, plan)
+    if n_camera_duration_us is None:
+        return 0
+    n_tail_us = plan.end_us - n_camera_duration_us
+    if n_tail_us <= 0:
+        return 0
+    if n_tail_us > k_camera_tail_max_us:
+        _fail(k_err_camera_tail)
+    for segment in plan.qc_segments:
+        if segment.end_us > n_camera_duration_us:
+            _fail(k_err_camera_tail)
+    return n_tail_us
+
+
+def stage_preview_bundle(
+    *,
+    plan: task_plan.ExecutionPlan,
+    lease_token: str,
+    workspace: Path,
+    downloader: PreviewDownloader,
+    production: bool = False,
+) -> preview_bundle_lib.PreviewBundle:
+    """用窄 downloader 暂存预览并返回经 `load_preview_bundle` 验证的 bundle。
+
+    downloader 只收到 task id、lease token、`plan.preview_index` 和
+    `plan.camera`；不收到 QC annotation、相机相对路径或任意路径。返回的
+    `PinnedManifestEntry` 只包含 `previews/index.json` 与索引解析出的唯一相机。
+    """
+    plan = _validate_plan(plan, production=production)
+    path_root = _validate_workspace(workspace)
+    if not isinstance(lease_token, str) or \
+            _k_re_digest.fullmatch(lease_token) is None:
+        _fail(k_err_lease)
+    if not callable(downloader):
+        _fail(k_err_download)
+
+    request = PreviewDownloadRequest(
+        task_id=plan.task_id,
+        lease_token=lease_token,
+        preview_index=plan.preview_index,
+        camera=plan.camera,
+    )
+    try:
+        staged = downloader(path_root, request)
+    except Exception:
+        _fail(k_err_download)
+    if not isinstance(staged, StagedPreviewFiles):
+        _fail(k_err_download)
+
+    path_index = _resolve_staged_file(path_root, staged.index)
+    path_camera = _resolve_staged_file(path_root, staged.camera)
+    if staged.index.blob_id != plan.preview_index.blob_id or \
+            staged.index.sha256 != plan.preview_index.sha256:
+        _fail(k_err_download)
+    if staged.camera.blob_id != plan.camera.preview_blob_id or \
+            staged.camera.sha256 != plan.camera.preview_sha256:
+        _fail(k_err_download)
+    if staged.index.local_path == staged.camera.local_path:
+        _fail(k_err_download)
+    try:
+        index_bytes = path_index.read_bytes()
+    except OSError:
+        _fail(k_err_download)
+    str_camera_path = _resolve_camera_relative_path(index_bytes, plan)
+
+    entries = (
+        preview_bundle_lib.PinnedManifestEntry(
+            path=preview_bundle_lib.k_preview_index_path,
+            local_path=staged.index.local_path,
+            blob_id=staged.index.blob_id,
+            sha256=staged.index.sha256,
+            size_bytes=staged.index.size_bytes,
+        ),
+        preview_bundle_lib.PinnedManifestEntry(
+            path=str_camera_path,
+            local_path=staged.camera.local_path,
+            blob_id=staged.camera.blob_id,
+            sha256=staged.camera.sha256,
+            size_bytes=staged.camera.size_bytes,
+        ),
+    )
+    pinned_manifest = preview_bundle_lib.PinnedPreviewManifest(
+        package_id=plan.preview.package_id,
+        version=plan.preview.version,
+        manifest_digest=plan.preview.manifest_digest,
+        entries=entries,
+    )
+    try:
+        bundle = preview_bundle_lib.load_preview_bundle(
+            preview_bundle_lib.PreviewBundleRequest(
+                work_root=path_root,
+                preview_manifest=pinned_manifest,
+                plan=plan,
+            ))
+    except preview_bundle_lib.AiPreviewBundleError as exc:
+        raise AiTaskRunError(exc.code) from None
+    if _is_extended_qc_plan(plan) and \
+            bundle.episode_duration_us != plan.end_us:
+        _fail(k_err_preview)
+    return bundle
+
+
+def stage_sync_preview_bundle(
+    *,
+    plan: task_plan.ExecutionPlan,
+    lease_token: str,
+    workspace: Path,
+    downloader: SyncPreviewDownloader,
+    production: bool = False,
+) -> SyncPreviewBundle:
+    """用窄 downloader 暂存索引 + 三个授权相机，并校验整集时长与条目摘要。"""
+    plan = _validate_sync_plan(plan, production=production)
+    path_root = _validate_workspace(workspace)
+    if not isinstance(lease_token, str) or \
+            _k_re_digest.fullmatch(lease_token) is None:
+        _fail(k_err_lease)
+    if not callable(downloader):
+        _fail(k_err_download)
+    request = SyncPreviewDownloadRequest(
+        task_id=plan.task_id,
+        lease_token=lease_token,
+        preview_index=plan.preview_index,
+        cameras=tuple(plan.cameras),
+    )
+    try:
+        staged = downloader(path_root, request)
+    except Exception:
+        _fail(k_err_download)
+    if not isinstance(staged, StagedSyncPreviewFiles):
+        _fail(k_err_download)
+    if not isinstance(staged.cameras, tuple) or len(staged.cameras) != 3:
+        _fail(k_err_download)
+    path_index = _resolve_staged_file(path_root, staged.index)
+    if staged.index.blob_id != plan.preview_index.blob_id or \
+            staged.index.sha256 != plan.preview_index.sha256:
+        _fail(k_err_download)
+    try:
+        index_bytes = path_index.read_bytes()
+    except OSError:
+        _fail(k_err_download)
+    js_episode = _episode_from_index(index_bytes, plan)
+    if js_episode.get("duration_us") != plan.end_us:
+        # 三路同步整集 QC 必须逐字覆盖完整 episode，不能截短到第一段。
+        _fail(k_err_preview)
+    js_cameras = js_episode.get("cameras")
+    if not isinstance(js_cameras, Mapping):
+        _fail(k_err_preview)
+    v_camera_entries = []
+    for camera, staged_camera in zip(plan.cameras, staged.cameras):
+        if not isinstance(staged_camera, StagedPreviewBlob):
+            _fail(k_err_download)
+        _resolve_staged_file(path_root, staged_camera)
+        if staged_camera.blob_id != camera.preview_blob_id or \
+                staged_camera.sha256 != camera.preview_sha256:
+            _fail(k_err_download)
+        if staged_camera.local_path == staged.index.local_path:
+            _fail(k_err_download)
+        str_camera_rel = js_cameras.get(camera.camera_key)
+        if not _is_safe_relative_path(str_camera_rel) or \
+                str_camera_rel == preview_bundle_lib.k_preview_index_path:
+            _fail(k_err_preview)
+        v_camera_entries.append(preview_bundle_lib.PinnedManifestEntry(
+            path=str_camera_rel,
+            local_path=staged_camera.local_path,
+            blob_id=staged_camera.blob_id,
+            sha256=staged_camera.sha256,
+            size_bytes=staged_camera.size_bytes,
+        ))
+    return SyncPreviewBundle(
+        index_entry=preview_bundle_lib.PinnedManifestEntry(
+            path=preview_bundle_lib.k_preview_index_path,
+            local_path=staged.index.local_path,
+            blob_id=staged.index.blob_id,
+            sha256=staged.index.sha256,
+            size_bytes=staged.index.size_bytes,
+        ),
+        camera_entries=tuple(v_camera_entries),
+        episode_index=int(plan.episode_id),
+        episode_duration_us=int(js_episode.get("duration_us")),
+    )
+
+
+def _manifest_file(entry: preview_bundle_lib.PinnedManifestEntry
+                   ) -> media.ManifestFile:
+    return media.ManifestFile(
+        path=entry.path,
+        local_path=entry.local_path,
+        sha256=entry.sha256,
+        size_bytes=entry.size_bytes,
+    )
+
+
+def _materialize(plan: task_plan.ExecutionPlan,
+                 bundle: preview_bundle_lib.PreviewBundle,
+                 workspace: Path,
+                 *, production: bool = False) -> media.MaterializeResult:
+    """只使用索引与目标相机两条目；源版本必须是 preview_source_version。"""
+    b_extended = bool(production and _is_extended_qc_plan(plan))
+    n_max_frames = k_extended_max_output_frames if b_extended \
+        else k_max_output_frames
+    n_allow_tail_us = _nominal_camera_tail_us(plan, bundle) if b_extended else 0
+    result = media.materialize_preview_segment(media.MaterializeRequest(
+        work_root=workspace,
+        manifest_files=(_manifest_file(bundle.index_entry),
+                        _manifest_file(bundle.camera_entry)),
+        episode_index=bundle.episode_index,
+        camera_key=plan.camera.camera_key,
+        window_start_us=plan.start_us,
+        window_end_us=plan.end_us,
+        sample_period_us=k_sample_period_us,
+        max_image_edge=k_max_image_edge,
+        jpeg_quality=k_jpeg_quality,
+        task_id=plan.task_id,
+        window_id=plan.window_id,
+        source_package_id=plan.source.package_id,
+        source_version=plan.preview_source_version,
+        raw_digest=plan.workspace_raw_digest,
+        max_output_frames=n_max_frames,
+        allow_camera_tail_us=n_allow_tail_us,
+        decode_timeout_ms=k_decode_timeout_ms,
+    ))
+    if len(result.frames) > k_store_frame_guard:
+        _fail(k_err_capacity)
+    return result
+
+
+def _validate_sync_preview_bundle(
+    plan: task_plan.ExecutionPlan,
+    bundle: Any,
+) -> SyncPreviewBundle:
+    if not isinstance(bundle, SyncPreviewBundle):
+        _fail(k_err_preview)
+    if not isinstance(bundle.index_entry,
+                      preview_bundle_lib.PinnedManifestEntry):
+        _fail(k_err_preview)
+    if bundle.index_entry.path != preview_bundle_lib.k_preview_index_path or \
+            bundle.index_entry.blob_id != plan.preview_index.blob_id or \
+            bundle.index_entry.sha256 != plan.preview_index.sha256 or \
+            not _is_safe_int(bundle.index_entry.size_bytes):
+        _fail(k_err_preview)
+    if not isinstance(bundle.camera_entries, tuple) or \
+            len(bundle.camera_entries) != 3:
+        _fail(k_err_preview)
+    for camera, entry in zip(plan.cameras, bundle.camera_entries):
+        if not isinstance(entry, preview_bundle_lib.PinnedManifestEntry) or \
+                not _is_safe_relative_path(entry.path) or \
+                entry.path == preview_bundle_lib.k_preview_index_path or \
+                entry.blob_id != camera.preview_blob_id or \
+                entry.sha256 != camera.preview_sha256 or \
+                not _is_safe_int(entry.size_bytes):
+            _fail(k_err_preview)
+    if bundle.episode_index != int(plan.episode_id) or \
+            not _is_safe_int(bundle.episode_duration_us) or \
+            bundle.episode_duration_us != plan.end_us:
+        _fail(k_err_preview)
+    return bundle
+
+
+def _sync_materialize_settings() -> tuple[tuple[int, int], ...]:
+    """从质量向下的确定性编码阶梯；只缩图/降 JPEG，绝不删相机/segment/时间组。"""
+    return (
+        (480, 84),
+        (448, 82),
+        (416, 80),
+        (384, 78),
+        (352, 76),
+        (320, 72),
+        (288, 68),
+        (256, 64),
+        (240, 60),
+        (224, 56),
+        (224, 52),
+        (224, 50),
+    )
+
+
+def _materialize_sync(
+    plan: task_plan.ExecutionPlan,
+    bundle: SyncPreviewBundle,
+    workspace: Path,
+    *,
+    max_image_edge: int,
+    jpeg_quality: int,
+) -> media.SyncMaterializeResult:
+    """只用索引 + 三个授权相机条目物料化整个 [0,duration) episode。"""
+    v_files = [_manifest_file(bundle.index_entry)]
+    v_files.extend(_manifest_file(entry) for entry in bundle.camera_entries)
+    result = media.materialize_sync_preview_segments(
+        media.SyncMaterializeRequest(
+            work_root=workspace,
+            manifest_files=tuple(v_files),
+            episode_index=bundle.episode_index,
+            camera_keys=tuple(c.camera_key for c in plan.cameras),
+            window_start_us=plan.start_us,
+            window_end_us=plan.end_us,
+            segment_spans_us=tuple(
+                (segment.start_us, segment.end_us)
+                for segment in plan.qc_segments),
+            max_image_edge=max_image_edge,
+            jpeg_quality=jpeg_quality,
+            task_id=plan.task_id,
+            window_id=plan.window_id,
+            source_package_id=plan.source.package_id,
+            source_version=plan.preview_source_version,
+            raw_digest=plan.workspace_raw_digest,
+            max_triplets=k_sync_max_triplets,
+            pts_tolerance_us=k_sync_tolerance_us,
+            skew_tolerance_us=k_sync_tolerance_us,
+            decode_timeout_ms=k_decode_timeout_ms,
+        ))
+    if len(result.frames) > k_sync_max_triplets * 3:
+        _fail(k_err_sync_capacity)
+    return result
+
+
+def run_sync_task_once(
+    *,
+    plan: task_plan.ExecutionPlan,
+    claim: worker_port.ClaimGrant,
+    lease_token: str,
+    port: worker_port.AiWorkerPort,
+    workspace: Path,
+    preview_bundle: SyncPreviewBundle,
+    send: executor.SendPort,
+    clock: Callable[[], int],
+    call_key: Optional[str] = None,
+    production: bool = False,
+) -> TaskRunResult:
+    """对一个 v3 三路同步整集 QC 计划执行唯一一次离线窗口。
+
+    整个 `[0,duration)` episode 的 3 路同步帧组、全部冻结 segment 和 2 MiB 请求
+    上限都必须在调用 `begin-call` 之前成立。若图片过大，只按确定性阶梯缩小/降质；
+    绝不为适配预算丢弃某一路相机、某条 segment 或某个时间组，最终仍超限则失败。
+    """
+    frame_count: Optional[int] = None
+    evidence_times_us: Optional[Dict[str, int]] = None
+    try:
+        plan = _validate_sync_plan(plan, production=production)
+        path_root = _validate_workspace(workspace)
+        _validate_claim(plan, claim, lease_token, port, clock)
+        bundle = _validate_sync_preview_bundle(plan, preview_bundle)
+        if not callable(send):
+            _fail(k_err_invalid_input)
+        if call_key is None:
+            str_call_key = secrets.token_hex(16)
+        elif _is_id(call_key):
+            str_call_key = call_key
+        else:
+            _fail(k_err_invalid_input)
+        profile = _profile(plan)
+
+        built = None
+        result = None
+        for n_edge, n_quality in _sync_materialize_settings():
+            result = _materialize_sync(
+                plan, bundle, path_root,
+                max_image_edge=n_edge, jpeg_quality=n_quality)
+            frame_count = len(result.frames)
+            evidence_times_us = {
+                frame.evidence_id: frame.sample_time_us
+                for frame in result.frames}
+            built = task_window.build_sync_task_window(plan, result)
+            try:
+                b_request = executor.build_prepared_request_body(
+                    profile, built.prepared)
+            except Exception as exc:
+                if getattr(exc, "code", None) in (
+                        protocol.k_err_capacity_exceeded,
+                        prompts.k_err_prompt_capacity):
+                    # 编码后仍超过冻结的请求/Profile 上限：继续缩小图片，而不是
+                    # 丢弃相机/segment/时间组。
+                    built = None
+                    continue
+                _fail(k_err_sync_media)
+            if len(b_request) <= k_max_request_bytes:
+                break
+            built = None
+        if built is None or result is None:
+            _fail(k_err_sync_capacity)
+
+        outcome, receipt = worker_port.execute_prepared_sync_window_with_receipt(
+            port=port,
+            profile=profile,
+            prepared=built.prepared,
+            result=result,
+            pinned=built.pinned,
+            claim=claim,
+            send=send,
+            call_key=str_call_key,
+        )
+        return TaskRunResult(
+            outcome=outcome, receipt=receipt, frame_count=frame_count,
+            provider_call_issued=outcome.possibly_sent,
+            provider_response_received=outcome.provider_response_received,
+            evidence_times_us=evidence_times_us)
+    except AiTaskRunError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count, evidence_times_us=evidence_times_us)
+    except media.AiWindowMediaError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count, evidence_times_us=evidence_times_us)
+    except task_window.AiTaskWindowError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count, evidence_times_us=evidence_times_us)
+    except worker_port.AiWorkerPortError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(
+                exc.code, possibly_sent=bool(exc.possibly_applied)),
+            receipt=None, frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+    except Exception:
+        return TaskRunResult(
+            outcome=_failure_outcome(k_err_internal, possibly_sent=True),
+            receipt=None, frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+
+
+def run_task_once(
+    *,
+    plan: task_plan.ExecutionPlan,
+    claim: worker_port.ClaimGrant,
+    lease_token: str,
+    port: worker_port.AiWorkerPort,
+    workspace: Path,
+    preview_bundle: preview_bundle_lib.PreviewBundle,
+    send: executor.SendPort,
+    clock: Callable[[], int],
+    call_key: Optional[str] = None,
+    production: bool = False,
+) -> TaskRunResult:
+    """对一个已验证计划执行唯一一次离线窗口；失败不重试、不补发。
+
+    Args:
+        plan: 严格解析/复核后的冻结执行计划；生产窗口长度不超过 5 秒。
+        claim: 平台端口已领取的 fresh grant；本函数不会自行 claim。
+        lease_token: 与 `claim.lease_digest` 对应的独立明文 token；不进入结果。
+        port: 已绑定显式 program session scope 的 `AiWorkerPort`。
+        workspace: 当前用户拥有的 owner-only 目录；预览文件必须位于其中。
+        preview_bundle: 调用方已用 `load_preview_bundle` 验证过的 bundle；必须与
+            `plan` 是同一不可变对象。
+        send: 调用方显式选择的精确 sender；协议绑定/类型由 executor 校验。
+        clock: 注入的可信服务器时钟（毫秒），只调用一次。
+        call_key: 可选 32hex 唯一调用键；省略时本地生成一次。
+        production: 仅接受正式试点的标注计划、R4 Chat 协议和预算。
+
+    Returns:
+        `TaskRunResult`：只含现有安全 outcome 与可选 result receipt。任何失败
+        （包括网络不确定）都立即返回，不会再次 begin/send/result。
+    """
+    frame_count: Optional[int] = None
+    evidence_times_us: Optional[Dict[str, int]] = None
+    try:
+        plan = _validate_plan(plan, production=production)
+        path_root = _validate_workspace(workspace)
+        _validate_claim(plan, claim, lease_token, port, clock)
+        bundle = _validate_preview_bundle(plan, preview_bundle)
+        if not callable(send):
+            _fail(k_err_invalid_input)
+
+        if call_key is None:
+            str_call_key = secrets.token_hex(16)
+        elif _is_id(call_key):
+            str_call_key = call_key
+        else:
+            _fail(k_err_invalid_input)
+        profile = _profile(plan)
+
+        result = _materialize(plan, bundle, path_root, production=production)
+        frame_count = len(result.frames)
+        evidence_times_us = {
+            frame.evidence_id: frame.source_time_us for frame in result.frames}
+        built = task_window.build_task_window(plan, result)
+        outcome, receipt = worker_port.execute_prepared_window_with_receipt(
+            port=port,
+            profile=profile,
+            prepared=built.prepared,
+            result=result,
+            pinned=built.pinned,
+            claim=claim,
+            # Preserve the concrete origin-pinned sender type required by the executor.
+            send=send,
+            call_key=str_call_key,
+            # 已校验计划只用于试点 QC 证据门；标注/无命中计划原样通过。
+            pilot_plan=plan,
+        )
+        return TaskRunResult(
+            outcome=outcome, receipt=receipt, frame_count=frame_count,
+            provider_call_issued=outcome.possibly_sent,
+            provider_response_received=outcome.provider_response_received,
+            evidence_times_us=evidence_times_us)
+    except AiTaskRunError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+    except media.AiWindowMediaError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+    except task_window.AiTaskWindowError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(exc.code), receipt=None,
+            frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+    except worker_port.AiWorkerPortError as exc:
+        return TaskRunResult(
+            outcome=_failure_outcome(
+                exc.code, possibly_sent=bool(exc.possibly_applied)),
+            receipt=None, frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+    except Exception:
+        # 未知失败无法证明未发送：保守标记，且绝不重试/补发。
+        return TaskRunResult(
+            outcome=_failure_outcome(k_err_internal, possibly_sent=True),
+            receipt=None, frame_count=frame_count,
+            evidence_times_us=evidence_times_us)
+
+
+__all__ = [
+    "AiTaskRunError",
+    "PreviewDownloader",
+    "PreviewDownloadRequest",
+    "StagedPreviewBlob",
+    "StagedPreviewFiles",
+    "StagedSyncPreviewFiles",
+    "SyncPreviewBundle",
+    "SyncPreviewDownloadRequest",
+    "SyncPreviewDownloader",
+    "TaskRunResult",
+    "k_camera_tail_max_us",
+    "k_decode_timeout_ms",
+    "k_err_camera_tail",
+    "k_err_capacity",
+    "k_err_claim",
+    "k_err_download",
+    "k_err_internal",
+    "k_err_invalid_input",
+    "k_err_lease",
+    "k_err_lease_expired",
+    "k_err_plan",
+    "k_err_preview",
+    "k_err_scope_mismatch",
+    "k_err_sync_capacity",
+    "k_err_sync_media",
+    "k_err_sync_plan",
+    "k_err_window",
+    "k_err_workspace",
+    "k_extended_max_output_frames",
+    "k_extended_window_end_us",
+    "k_jpeg_quality",
+    "k_max_image_edge",
+    "k_max_output_frames",
+    "k_max_request_bytes",
+    "k_pilot_window_end_us",
+    "k_pilot_window_start_us",
+    "k_production_annotation_max_output_tokens",
+    "k_production_model",
+    "k_production_qc_max_output_tokens",
+    "k_production_qc_max_segments",
+    "k_sample_period_us",
+    "k_sync_max_episode_us",
+    "k_sync_max_output_tokens",
+    "k_sync_max_triplets",
+    "k_sync_tolerance_us",
+    "run_sync_task_once",
+    "run_task_once",
+    "stage_preview_bundle",
+    "stage_sync_preview_bundle",
+    "validate_production_plan",
+    "validate_production_sync_plan",
+]

@@ -593,6 +593,15 @@ public:
         std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
         return m_pRaftLog->snapshotIndex();
     }
+    // 测试专用：当前保留日志的末条索引/任期（只读，用于构造合法的 AppendEntries 前缀）。
+    uint64_t lastLogIndexForTest() const {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        return m_pRaftLog == nullptr ? 0 : m_pRaftLog->lastIndex();
+    }
+    uint64_t lastLogTermForTest() const {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        return m_pRaftLog == nullptr ? 0 : m_pRaftLog->lastTerm();
+    }
     // 测试专用：调 applyCommitted，断言 halt 后它短路返回 false。
     bool applyCommittedForTest() {
         // applyCommitted 的契约是不得持 m_mtxRaft（内部会取 m_mtxApply）。
@@ -619,10 +628,20 @@ public:
         std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
         m_mapPeerSnapshotCapabilities[strPeer] = caps;
     }
+    // 测试专用：调整新快照生成格式，用于覆盖“生成门关闭但已有 v3 描述符仍可发送”的分支。
+    void setSnapshotSendFormatForTest(uint32_t u32Format) {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        m_config.m_u32SnapshotSendFormat = u32Format;
+    }
     // 测试专用：当前是否满足"全体远端 peer 已确认支持 v3 分块快照且开关允许"。
     bool chunkedSnapshotSendEnabledForTest() const {
         std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
         return chunkedSnapshotSendEnabledLocked();
+    }
+    // 测试专用：已有 v3 描述符是否可发给指定目标（只看该目标能力）。
+    bool snapshotV3SendableForTest(const std::string &strPeer) const {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        return snapshotV3SendableToPeerLocked(strPeer);
     }
     // 测试专用：分块传输被调用的块数（每次 installSnapshotChunked 记一次）。
     size_t snapshotChunkSendCountForTest() const {
@@ -639,9 +658,9 @@ public:
         std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
         return m_mapEvictionPending.contains(strPeer);
     }
-    // 周期性刷新 peer 快照能力（Membership 扩展字段）。仅当发送格式为 3 且本节点为 Leader
-    // 时刷新；RPC 在锁外进行，结果加锁整体替换。未上报的 peer 从表中移除（fail-closed 按
-    // 旧能力）。由上层 ticker 线程按间隔调用，与 refreshPeerCommandVersions 同型，不进入
+    // 周期性刷新 peer 快照能力（Membership 扩展字段）。发送格式为 3，或本地已有 format:3
+    // 描述符时刷新；串行、有界（每个 peer 一次带截止的只读 RPC）。结果只在同一 Leader
+    // 任期/代际内发布，身份变化则清空陈旧 cache。由上层 ticker 线程按间隔调用，不进入
     // 提交热路径。
     void refreshPeerSnapshotCapabilities();
 
@@ -781,9 +800,14 @@ private:
                                    uint64_t u64SnapshotTerm, bool bChunked,
                                    const SnapshotFileDescriptor &desc,
                                    const std::string &strSnapshot);
-    // 快照能力门控（须持 m_mtxRaft）：仅当配置允许（SNAPSHOT_SEND_FORMAT=3）
+    // 快照生成门控（须持 m_mtxRaft）：仅当配置允许（SNAPSHOT_SEND_FORMAT=3）
     // 且全体远端 peer 已上报支持 format:3 分块快照时为真。否则继续旧格式与旧方法。
+    // 注意：这只是**新快照生成**的全局门；已有 format:3 描述符的发送按目标节点单独判定，
+    // 见 snapshotV3SendableToPeerLocked，避免无关离线成员阻断健康节点追赶。
     bool chunkedSnapshotSendEnabledLocked() const;
+    // 已有 format:3 描述符能否发给该目标（须持 m_mtxRaft）：只看该目标显式上报的
+    // 最大格式/分块 RPC/CF schema 能力。不读取当前生成门，也不要求其它成员可达。
+    bool snapshotV3SendableToPeerLocked(const std::string &strPeer) const;
     // 分块发送一次快照（工作线程内、锁外调用）：逐块读取同一代不可变文件，每块独立 RPC；
     // 每块之间核对任期/领导代际，失配或任一块失败即中止（下一轮从 offset 0 重传）。
     // 仅最后一块（done）收到成功应答才算安装完成。返回 true 表示对端已安装。
@@ -813,6 +837,28 @@ private:
     bool adoptConfEntryLocked(uint64_t u64Index, const RaftConfState &conf);
     bool commitConfLocked();
     bool rollbackConfLocked(uint64_t u64FromIndex);
+    // 启动期成员配置重建（须持 m_mtxRaft）：
+    // - validatePersistedConfAgainstRetainedLogLocked：持久化 conf 声称的配置条目若仍被保留，
+    //   必须能在实际日志后缀中读到且逐项一致；其 conf/committed 索引必须被 durable 提交
+    //   （或快照边界）支撑；越界、缺失、不匹配一律失败关闭。
+    // - replayRetainedConfEntriesLocked：以当前 authoritative base（快照携带配置或保留下来的
+    //   更新已提交配置）为起点，重放实际保留的配置条目；只在 durable 提交边界内提交。
+    // - adoptStartupSnapshotConfLocked：启动期采纳快照配置；inline 与 file 共享同一基线合并
+    //   核心，仅“同索引 0 冲突时谁胜”不同，避免两套逻辑漂移。
+    bool validatePersistedConfAgainstRetainedLogLocked(const RaftConfState &conf) const;
+    bool replayRetainedConfEntriesLocked(uint64_t u64CommittedBoundary);
+    bool adoptStartupSnapshotConfLocked(const std::string &strConfJson, bool bFileDescriptor);
+    // 安装/恢复共用的快照配置基线合并（须持 m_mtxRaft；conf 已解析）。
+    // - 快照配置更旧：保留持久化已提交配置；
+    // - 同索引同内容：保留本地已提交口径；
+    // - 同索引 0 异内容：bSnapshotWinsAtEqualSeed 时采纳快照本身的 cluster baseline；
+    // - 同索引 >0 异内容：视为损坏，失败关闭。
+    bool applySnapshotConfBaselineLocked(const RaftConfState &conf, bool bSnapshotWinsAtEqualSeed);
+    // 安装前检查：即将落盘的快照配置若比持久化已提交配置旧，且安装会丢弃承载该配置条目的
+    // 日志后缀，则必须在任何落盘前拒绝；不能仅按索引保留一个条目已消失的 conf。
+    bool installSnapshotWouldDropPersistedConfLocked(uint64_t u64SnapshotIndex,
+                                                     uint64_t u64SnapshotTerm,
+                                                     const std::string &strConfJson) const;
     // 须持 m_mtxRaft：lineageAppendContext() 的主体（锁外副本语义，纯读）。
     void fillLineageAppendContextLocked(LineageAppendContext *pOut) const;
     size_t majority() const;

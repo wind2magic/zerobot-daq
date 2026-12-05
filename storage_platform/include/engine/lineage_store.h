@@ -27,6 +27,20 @@ class MetaState;
 
 namespace sp::engine::lineage {
 
+/**
+ * @brief 批次登记语义。
+ *
+ * - kLegacy：保持既有 cv11/cv24 行为（默认）。批内读取只见已提交 DB，不看本批暂存；
+ *   父记录晚于子记录到达同一批时，子记录按 pending_reference 处理。
+ * - kConsistent：cv26 依赖就绪队列 + 冻结身份 winner；父先实际接受再解锁子，状态仍按
+ *   原始输入序返回。等待父的候选按确定的 first-ready 规则冻结，不做事后改判。仅 cv26
+ *   及显式调用方使用。
+ */
+enum class IngestSemantics {
+    kLegacy,
+    kConsistent,
+};
+
 /** @brief 项目功能开关与修订号；revision=0 表示尚未写入。 */
 struct FeatureState {
     bool m_bEnabled = false;
@@ -75,6 +89,12 @@ struct ProjectedRecord {
     Json m_vLinks = Json::array();
     Json m_vGaps = Json::array();
     Json m_jsPayload = Json::object();
+    /**
+     * @brief 可选的原始接收时间；空串表示使用批次级 strReceivedAt。
+     *
+     * 复核重放旧等待项时用来保留队列项里已有的 received_at；不影响事实摘要。
+     */
+    std::string m_strReceivedAt;
 };
 
 /** @brief 血缘元数据仓库；所有方法都经 MetaState 的同步写/点查。 */
@@ -102,7 +122,8 @@ public:
      */
     bool ingestFacts(const std::string &strProjectId, const std::vector<Json> &vFacts,
                      const std::string &strReceivedAt, IngestOutcome &outcome,
-                     std::string &strError);
+                     std::string &strError,
+                     IngestSemantics eSemantics = IngestSemantics::kLegacy);
 
     /**
      * @brief 原子登记一批已投影记录，并可附带同批写入（导入任务/逐项记录）。
@@ -124,7 +145,8 @@ public:
                        const std::vector<ProjectedRecord> &vRecords,
                        const std::string &strReceivedAt,
                        const std::vector<std::pair<std::string, std::string>> &vExtraPuts,
-                       IngestOutcome &outcome, std::string &strError);
+                       IngestOutcome &outcome, std::string &strError,
+                       IngestSemantics eSemantics = IngestSemantics::kLegacy);
 
     /**
      * @brief 与 ingestRecords 同义，但在事实结算之后允许额外写入进入同一 WriteBatch。
@@ -149,7 +171,8 @@ public:
                                const std::string &strReceivedAt,
                                const std::vector<std::pair<std::string, std::string>> &vExtraPuts,
                                const LineageWritePlan &plan, IngestOutcome &outcome,
-                               std::string &strError);
+                               std::string &strError,
+                               IngestSemantics eSemantics = IngestSemantics::kLegacy);
 
     /** @brief 待补引用反向索引键 lineage/pending/<project>/<sha(parent_ref)>。 */
     static std::string pendingKey(const std::string &strProjectId,
@@ -179,6 +202,31 @@ public:
      */
     bool processReviewQueue(const std::string &strProjectId, const std::string &strReceivedAt,
                             size_t &nProcessed, std::string &strError);
+
+    /**
+     * @brief 一致消费待复核队列（cv26 边界）：本批只结清实际裁决完成的条目。
+     *
+     * 与 processReviewQueue 的差别（旧方法保持原行为）：
+     *   - \p nLimit 是**每次 drain** 的上限，不是单个父记录的等待者上限；同一父记录下超过
+     *     \p nLimit 的项保留在队列中，绝不丢弃。
+     *   - 只有实际得到终态（accepted/already_received/conflict/invalid）的项才从队列重写或
+     *     删除；选中但仍是 pending_reference、CAS 不匹配、未选中以及无法解析的项原样保留。
+     *   - 事实、队列条目和进度标记在**同一个** WriteBatch 提交（经 ingestRecordsWithPlan）；
+     *     任何一步失败都不会出现「墓碑已写、事实未登记」的半批。
+     *   - 非零 \p u64ApplyIndex 写入游标型进度标记（`resume_key` + `resume_offset`，offset 是
+     *     同批重写后的位置）；同一 apply 索引重放时直接返回上次结清数，不翻页。
+     *   - 扫描预算与成功结清上限分开：已知不可处理的项不消耗 \p nLimit；非终态项保留，
+     *     游标越过它们，逐轮/绕回推进，避免前方 pending 项饿死后方可处理项。
+     *   - 复核保留等待项已有的 `source` 与 `received_at`；旧格式缺失时回退批次时间。
+     *
+     * @param nProcessed 本次实际从队列结清的条目数（非 accepted 数）。
+     * @note 旧墓碑（processReviewQueue 留下的 CONSUMED 键）不在此自动恢复；缺失的等待体
+     *       无法凭空重建，不要把它当作完整队列继续使用。
+     */
+    bool processReviewQueueConsistent(const std::string &strProjectId,
+                                      const std::string &strReceivedAt, size_t nLimit,
+                                      uint64_t u64ApplyIndex, size_t &nProcessed,
+                                      std::string &strError);
 
     /** @brief 是否还有待复核项。 */
     bool hasPendingReview(const std::string &strProjectId);

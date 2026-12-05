@@ -25,6 +25,7 @@
 #include "common/metrics.h"
 #include "common/timeutil.h"
 #include "engine/chunkgctask.h"
+#include "engine/ai_task_store.h"
 #include "engine/annotationrec.h"
 #include "engine/chunkretire.h"
 #include "engine/chunkstore.h"
@@ -1199,7 +1200,11 @@ bool buildPublishedReservationWrites(MetaState &meta, const std::string &strProj
 }
 
 std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
-                                const AuthorizeFn &fnAuthorize) {
+                                const AuthorizeFn &fnAuthorize,
+                                bool *pbLegacyNarrowRejection) {
+    if (pbLegacyNarrowRejection != nullptr) {
+        *pbLegacyNarrowRejection = false;
+    }
     const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
     // 授权在 apply 内复核：项目/用户/会话由适配层填入，不信任请求正文的自报身份。
     // - 未携带授权（旧 bearer 或直接构造命令）一律拒绝；不会因可选 workflow 开关未启用
@@ -1237,7 +1242,20 @@ std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
                                           request.m_strCollectionBatchId,
                                           request.m_i64AttemptIndex);
     const auto optExisting = meta.getGeneric(MetaState::cfMeta(), strKey);
-    const Json jsAdopt = jsCmd.value("adopt", Json());
+    // 同一份不抛异常解析器在提交前与 apply 复用：cv26 校验完整接管载荷，cv25 历史日志
+    // 只把旧实现会抛异常的窄类确定性转为 invalid_request。窄类标志只服务于解释水位，
+    // 公开响应保持普通 invalid_request。
+    const bool bStrictAdopt = commandVersionOf(jsCmd) >= kCommandVersion;
+    AdoptRequest adopt;
+    bool bLegacyNarrowRejection = false;
+    const AdoptParse eAdopt =
+        parseAdopt(jsCmd, bStrictAdopt, adopt, strError, &bLegacyNarrowRejection);
+    if (eAdopt == AdoptParse::kInvalid) {
+        if (pbLegacyNarrowRejection != nullptr && !bStrictAdopt && bLegacyNarrowRejection) {
+            *pbLegacyNarrowRejection = true;
+        }
+        return applyResult(false, "invalid_request", strError, Json::object());
+    }
 
     // 读取既有预留并核对权威版本状态；重放/接管共用。
     const auto fnReadExisting = [&](Reservation &existing) -> std::string {
@@ -1254,7 +1272,8 @@ std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
         }
         return std::string();
     };
-    const auto fnResponseExisting = [&](const Reservation &existing) -> std::string {
+    const auto fnResponseExisting = [&](const Reservation &existing,
+                                        const AdoptRequest *pStrictAdopt) -> std::string {
         const auto optVersion = meta.getPackageVersion(existing.m_strPackageId,
                                                        existing.m_u64Version);
         if (!optVersion.has_value()) {
@@ -1276,20 +1295,28 @@ std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
         } else {
             return applyResult(false, "invalid_state", "反馈预留状态无效", Json::object());
         }
+        // cv26：普通预留的登记记录在 Version 写入固定 Manifest 后摘要仍为空（响应本来就
+        // 从 Version 派生 manifest_set/digest）。因此必须用同一份已读取的 Version 核实固定
+        // 摘要：DRAFT 已写清单/摘要同样合法，摘要不符或缺少固定清单则拒绝。
+        if (pStrictAdopt != nullptr) {
+            if (!version.m_optManifest.has_value() ||
+                !isLowerHex(version.m_strManifestDigest, 64) ||
+                version.m_strManifestDigest != pStrictAdopt->m_strManifestDigest) {
+                return applyResult(false, "invalid_state",
+                                   "接管摘要与既有版本固定清单不一致", Json::object());
+            }
+        }
         return applyResult(true, "ok", "",
                            parseJsonStrict(responseForReservation(existing, &version, true),
                                            "预留响应"));
     };
 
-    if (jsAdopt.is_object() && !jsAdopt.empty()) {
+    if (eAdopt == AdoptParse::kValid) {
         // P1 旧包接管：必须有可验证的固定清单与摘要（PUBLISHED 或升级前已写清单的
-        // DRAFT）。裸 DRAFT 不接管，另建 cv25 预留后保持旧草稿未发布。
-        const std::string strAdoptPkg = stringOrEmpty(jsAdopt, "package_id");
-        const uint64_t u64AdoptVersion = jsAdopt.value("version", uint64_t{0});
-        const std::string strAdoptDigest = stringOrEmpty(jsAdopt, "manifest_digest");
-        if (strAdoptPkg.empty() || u64AdoptVersion == 0) {
-            return applyResult(false, "invalid_request", "接管载荷不完整", Json::object());
-        }
+        // DRAFT）。裸 DRAFT 不接管，另建 cv25/26 预留后保持旧草稿未发布。
+        const std::string &strAdoptPkg = adopt.m_strPackageId;
+        const uint64_t u64AdoptVersion = adopt.m_u64Version;
+        const std::string &strAdoptDigest = adopt.m_strManifestDigest;
         if (optExisting.has_value()) {
             Reservation existing;
             const std::string strReplay = fnReadExisting(existing);
@@ -1300,7 +1327,9 @@ std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
                                    "同一 episode 身份已由其他包接管",
                                    Json{{"episode_id", request.m_strEpisodeId}});
             }
-            return fnResponseExisting(existing);
+            // cv26：在 fnResponseExisting 读取的同一份 Version 上核实固定摘要；
+            // cv25 历史 replay 保持原样（不额外比较摘要）。
+            return fnResponseExisting(existing, bStrictAdopt ? &adopt : nullptr);
         }
         const auto optPackage = readPackageMetaStrict(meta, strAdoptPkg);
         if (!optPackage.has_value() ||
@@ -1375,7 +1404,7 @@ std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
         Reservation existing;
         const std::string strReplay = fnReadExisting(existing);
         if (!strReplay.empty()) return strReplay;
-        return fnResponseExisting(existing);
+        return fnResponseExisting(existing, nullptr);
     }
 
     // 新预留：包、草稿版本、episode 索引与反向索引必须同一批落盘。
@@ -1731,6 +1760,18 @@ std::string DistributedEngine::applyDeletePackageVersion(const Json &jsCmd) {
         return applyResult(false, "referenced_by_quality_flow",
                            "版本被进行中的质检流转引用（" + strHolder + "），不能删除",
                            Json::object());
+    // AI 任务 pin 与训练/质检引用同级：只检查当前 (project,package,version)，
+    // 不扫描无关 Blob；读取/解析失败 fail-closed，绝不把存储错误当成未引用。
+    const ai::AiVersionPinResult aiPin =
+        ai::checkAiVersionPinned(*m_meta, strProjectId, strPackageId, u64Version);
+    if (aiPin.m_eStatus == ai::AiVersionPinStatus::kStorageFailure) {
+        return applyStorageFailureResult("AI pin 检查失败，拒绝删除版本");
+    }
+    if (aiPin.m_eStatus == ai::AiVersionPinStatus::kPinned) {
+        return applyResult(false, "referenced_by_ai_task",
+                           "版本被 AI 任务引用（" + aiPin.m_strHolder + "），不能删除",
+                           Json::object());
+    }
     version.m_strState = "DELETED";
     version.m_strDeletedAt = strDeletedAt;
     const uint64_t u64Latest = packageFromJson(*optPkg).m_u64LatestVersion;
@@ -1833,6 +1874,9 @@ std::string DistributedEngine::applyTransitionConversion(const Json &jsCmd) {
     }
     const std::string strFrom = stringOrEmpty(js, "state");
     const std::string strTo = stringOrEmpty(jsNext, "state");
+    const uint64_t u64CommandVersion = commandVersionOf(jsCmd);
+    const bool bStateConsistent =
+        u64CommandVersion >= cmd::kStateConsistencyCommandVersion;
     const bool bRecovery = jsCmd.value("recovery", false);
     // 回收命令基于扫描时的快照（整份任务状态、当时的租约与持有者），必须在状态机内做 CAS。
     //
@@ -2019,6 +2063,43 @@ std::string DistributedEngine::applyTransitionConversion(const Json &jsCmd) {
     std::vector<MetaState::RawWrite> vWrites;
     vWrites.push_back(
         MetaState::rawPut(MetaState::cfMeta(), keyConversion(strTaskId), dumpJson(jsMerged)));
+    // cv26 成功转换：命令携带至多两条已物化事实（conversion/QC），apply 只读 MetaState
+    // 复核任务/项目/固定来源/结果/Manifest 与事实类型，然后把 outbox 条目并入同一写批。
+    // 旧 cv（<26）命令完全没有该字段，逐字节保持历史流转。
+    if (strTo == "SUCCEEDED" && bStateConsistent) {
+        std::vector<Json> vLineageFacts;
+        if (const auto iterFacts = jsCmd.find("lineage_facts");
+            iterFacts != jsCmd.end() && !iterFacts->is_null()) {
+            if (!iterFacts->is_array()) {
+                return applyResult(false, "invalid_request", "lineage_facts 必须是数组",
+                                   Json::object());
+            }
+            if (iterFacts->size() > 2) {
+                return applyResult(false, "invalid_request",
+                                   "lineage_facts 不得超过 2 条", Json::object());
+            }
+            for (const Json &jsFact : *iterFacts) {
+                vLineageFacts.push_back(jsFact);
+            }
+        }
+        std::string strLineageError;
+        bool bLineageRetryable = false;
+        bool bLineageStorageFailure = false;
+        if (!applyLineageConversionOutbox(strProjectId, jsMerged,
+                                          stringOrEmpty(jsNext, "result_package_id"),
+                                          jsNext.value("result_version", uint64_t{0}),
+                                          vLineageFacts, vWrites, bLineageRetryable,
+                                          bLineageStorageFailure, strLineageError)) {
+            if (bLineageStorageFailure) {
+                // 本地读取失败不是业务拒绝：与其它 apply 写失败同形，不推进 lastApplied。
+                return applyStorageFailureResult(strLineageError);
+            }
+            return applyResult(false,
+                               bLineageRetryable ? "lineage_projection_required"
+                                                 : "invalid_state",
+                               strLineageError, Json::object());
+        }
+    }
     // 新语义只在命令显式声明时生效（不靠 cv 判定，cv=10 只说明版本能力）：旧日志重放
     // 必须得到与当初相同的流转，不能因为新节点上线就悄悄清掉历史失败事实。字段缺失即
     // 旧命令，保持原行为。

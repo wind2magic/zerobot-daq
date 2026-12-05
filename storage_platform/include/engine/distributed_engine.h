@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "engine/ai_task_input.h"
 #include "engine/chunkstore.h"
 #include "engine/engine_components.h"
 #include "engine/metastate.h"
@@ -454,6 +455,128 @@ public:
                                       const std::string &strIdempotencyKey) override;
     EngineResult lineageGetRebuild(const std::string &strProjectId,
                                    const std::string &strTaskId) override;
+    // ---- AI 官方端点配置与能力（Pass 2）----
+    /** @brief 读取 OpenAI 配置；未配置时返回默认官方根与 revision=0。 */
+    EngineResult aiOpenAiConfigGet() override;
+    /** @brief PUT 配置；入口只做归一化/形状校验，管理员与 revision 在 apply 复核。 */
+    EngineResult aiOpenAiConfigPut(const std::string &strUserId,
+                                   const std::string &strSessionDigest,
+                                   const Json &jsRequest,
+                                   const std::string &strIdempotencyKey) override;
+    /** @brief 项目 AI 能力；任务未启用前恒为 disabled。 */
+    EngineResult aiCapability(const std::string &strProjectId) override;
+    /** @brief cv28 全局 AI 能力开关（管理员会话 + revision CAS）；默认全关。 */
+    EngineResult aiSetFeatures(const std::string &strUserId,
+                               const std::string &strSessionDigest, const Json &jsRequest,
+                               const std::string &strIdempotencyKey) override;
+    /** @brief 读取当前 AI 能力开关头（管理员 read）。 */
+    EngineResult aiGetFeatures() override;
+    /** @brief cv28 登记项目 AI Worker（服务端派生会话绑定，只收 user/project）。 */
+    EngineResult aiRegisterWorker(const std::string &strUserId,
+                                  const std::string &strSessionDigest,
+                                  const Json &jsRequest,
+                                  const std::string &strIdempotencyKey) override;
+    /** @brief cv28 更新登记（enabled 关闭立即撤销领取/写入资格）。 */
+    EngineResult aiUpdateWorker(const std::string &strUserId,
+                                const std::string &strSessionDigest,
+                                const std::string &strWorkerId, const Json &jsRequest,
+                                const std::string &strIdempotencyKey) override;
+    /** @brief 读取单条 Worker 登记（管理员 read）。 */
+    EngineResult aiGetWorker(const std::string &strWorkerId) override;
+    /** @brief 列出 Worker 登记（可按项目过滤，有界）。 */
+    EngineResult aiListWorkers(const std::string &strProjectId, int nLimit) override;
+    /** @brief 读取单项目 AI 激活（管理员）；bQc 选择独立 QC 激活族。 */
+    EngineResult aiProjectActivationGet(const std::string &strProjectId,
+                                        bool bQc = false) override;
+    /** @brief cv33/cv35 写入/更新单项目 AI 激活（管理员 + revision CAS）。 */
+    EngineResult aiProjectActivationPut(const std::string &strUserId,
+                                        const std::string &strSessionDigest,
+                                        const std::string &strProjectId,
+                                        const Json &jsRequest,
+                                        const std::string &strIdempotencyKey,
+                                        bool bQc = false) override;
+    /** @brief cv33/cv35 撤销单项目 AI 外发（管理员 + revision CAS）。 */
+    EngineResult aiProjectActivationDisable(const std::string &strUserId,
+                                            const std::string &strSessionDigest,
+                                            const std::string &strProjectId,
+                                            std::uint64_t u64ExpectedRevision,
+                                            const std::string &strIdempotencyKey,
+                                            bool bQc = false) override;
+    /** @brief 专用 QC Worker 有界队列发现；只返回 task_id/游标。 */
+    EngineResult aiNextQcTask(const std::string &strProjectId,
+                              const std::string &strUserId,
+                              const std::string &strSessionDigest,
+                              const std::string &strAfterTaskId,
+                              bool bAllowSyncClaims = false) override;
+    /** @brief cv33 签发专用 Worker 凭据；明文令牌只在创建响应出现一次。 */
+    EngineResult aiWorkerCredentialIssue(const std::string &strUserId,
+                                         const std::string &strSessionDigest,
+                                         const std::string &strWorkerId,
+                                         const Json &jsRequest,
+                                         const std::string &strIdempotencyKey) override;
+    /** @brief cv33 撤销专用 Worker 凭据（摘要 + generation CAS）。 */
+    EngineResult aiWorkerCredentialRevoke(const std::string &strUserId,
+                                          const std::string &strSessionDigest,
+                                          const std::string &strWorkerId,
+                                          const Json &jsRequest,
+                                          const std::string &strIdempotencyKey) override;
+    /** @brief 项目内任务摘要；跨项目/不存在统一 404，不返回 digest/secret。 */
+    EngineResult aiGetTask(const std::string &strProjectId,
+                           const std::string &strTaskId) override;
+    /** @brief 项目内成功结果读取；只返回规范化结果、稳定投影与 stale/applicable。 */
+    EngineResult aiGetTaskResult(const std::string &strProjectId,
+                                 const std::string &strTaskId) override;
+    /**
+     * @brief AI 任务准入入口：需项目 AI 能力（annotation/qc）开启且存在已登记 Worker。
+     *
+     * 不读 HTTP 时长；通过 prepareAiTaskInput 读取本地预览索引/Blob/chunk 后冻结输入。
+     * 不论开关如何，响应一律 execution_supported=false：任务级只读授权闸门落地之前不
+     * 声称可执行。历史 provisional 夹具仅用于单测。
+     */
+    EngineResult aiCreateTaskAdmission(const std::string &strProjectId,
+                                       const Json &jsRequest,
+                                       const std::string &strUserId,
+                                       const std::string &strSessionDigest,
+                                       const std::string &strIdempotencyKey);
+    /** @brief 仅测试：为临时项目开启 provisional 准入闸门；不暴露 HTTP。 */
+    bool enableAiAdmissionForTest(const std::string &strProjectId);
+    /** @brief 仅测试：登记绑定项目+program 会话的 AI 执行身份。 */
+    bool registerAiWorkerForTest(const std::string &strProjectId,
+                                 const std::string &strUserId,
+                                 const std::string &strSessionDigest);
+    /** @brief 专用 worker 领取任务；生产路由默认因无登记而关闭。 */
+    EngineResult aiClaimTask(const std::string &strProjectId, const std::string &strTaskId,
+                             const Json &jsRequest, const std::string &strUserId,
+                             const std::string &strSessionDigest);
+    /** @brief 隔离执行的 v2 领取：服务端生成一次性 lease token，返回冻结描述符。 */
+    EngineResult aiClaimTaskV2(const std::string &strProjectId,
+                               const std::string &strTaskId, const Json &jsRequest,
+                               const std::string &strUserId,
+                               const std::string &strSessionDigest);
+    /** @brief 仅测试/隔离服务：按任务+租约读取冻结索引/相机 Blob。 */
+    EngineResult aiReadTaskScopedBlob(const std::string &strProjectId,
+                                      const std::string &strTaskId,
+                                      const std::string &strLeaseToken,
+                                      const std::string &strBlobId,
+                                      const std::string &strRangeHeader,
+                                      const std::string &strIfNoneMatch,
+                                      const std::string &strIfRange, bool bHead,
+                                      const std::string &strUserId,
+                                      const std::string &strSessionDigest);
+    /** @brief 仅测试：开启隔离执行闸门（无 HTTP 入口，生产不可激活）。 */
+    bool enableAiIsolatedExecutionForTest(const std::string &strProjectId);
+    /** @brief 专用 worker 单次 begin-call 授权；runtime 默认关闭。 */
+    EngineResult aiBeginWindowCall(const std::string &strProjectId,
+                                   const std::string &strTaskId,
+                                   const std::string &strWindowId, const Json &jsRequest,
+                                   const std::string &strUserId,
+                                   const std::string &strSessionDigest);
+    /** @brief 专用 worker 失败/未知成本/耗尽结果与 FAILED 终结；成功语义仍关闭。 */
+    EngineResult aiRecordWindowResult(const std::string &strProjectId,
+                                      const std::string &strTaskId,
+                                      const std::string &strWindowId,
+                                      const Json &jsRequest, const std::string &strUserId,
+                                      const std::string &strSessionDigest);
     /**
      * @brief 条件更新功能开关（cv=11）。
      * @note 管理入口负责权限与幂等；本方法只提交并翻译结果。
@@ -569,6 +692,18 @@ public:
     EngineResult annotationCapability(const std::string &strProjectId,
                                       const std::string &strPackageId, int nVersion,
                                       bool bCanWrite) override;
+    /**
+     * @brief AI 任务固定输入准备（Pass 3，未接 HTTP/命令）。
+     *
+     * 入口在鉴权与用户选择之后调用：从 READY 工作区读取预览包/版本，按预览 Manifest 的
+     * `previews/index.json` 条目读取并核验索引正文，取目标集真实 `duration_us`，复核
+     * HDF5→LeRobot 派生完整性，再把冻结证据交给 `ai::readAiTaskInputWithPreviewEvidence`
+     * 做 MetaState-only 复核。不写状态、不提交命令、不接受用户自带时长。
+     *
+     * @return `kTransient` 只表示本节点本次 Blob 读取失败；业务不匹配为 stale/incomplete/
+     *         unauthorized。
+     */
+    ai::AiTaskInputResult prepareAiTaskInput(const ai::AiTaskInputRequest &request);
     EngineResult annotationPreviewSummary(const std::string &strProjectId,
                                           const std::string &strPackageId, int nVersion) override;
     EngineResult annotationPreviewEpisode(const std::string &strProjectId,
@@ -577,6 +712,8 @@ public:
     EngineResult annotationPrepare(const std::string &strProjectId,
                                    const std::string &strPackageId, int nVersion,
                                    const std::string &strIdempotencyKey) override;
+    EngineResult annotationRebindPreview(const std::string &strProjectId,
+                                         const Json &jsRequest) override;
     EngineResult annotationGetLabels(const std::string &strProjectId) override;
     EngineResult annotationPutLabels(const std::string &strProjectId, uint64_t u64ExpectedRevision,
                                      const Json &jsLabels) override;
@@ -595,6 +732,22 @@ public:
                                      const std::string &strPackageId, uint64_t u64EpisodeIndex,
                                      const std::string &strLeaseToken, uint64_t u64ExpectedRevision,
                                      const Json &jsEvents, const Json &jsEpisode) override;
+    EngineResult annotationSaveDraftAi(const std::string &strProjectId,
+                                       const std::string &strPackageId, uint64_t u64EpisodeIndex,
+                                       const std::string &strLeaseToken,
+                                       uint64_t u64ExpectedRevision, const Json &jsEvents,
+                                       const Json &jsEpisode, const Json &jsEditReasons,
+                                       const std::string &strUserId,
+                                       const Json &jsActor) override;
+    EngineResult annotationAiImport(const std::string &strProjectId,
+                                    const std::string &strPackageId, uint64_t u64EpisodeIndex,
+                                    const std::string &strLeaseToken,
+                                    uint64_t u64ExpectedDraftRevision,
+                                    const std::string &strTaskId,
+                                    const std::vector<std::string> &vSuggestionIds,
+                                    const std::string &strIdempotencyKey,
+                                    const std::string &strUserId,
+                                    const Json &jsActor) override;
     EngineResult annotationSubmit(const std::string &strProjectId, const std::string &strPackageId,
                                   uint64_t u64EpisodeIndex, const std::string &strLeaseToken,
                                   uint64_t u64DraftRevision,
@@ -644,6 +797,14 @@ public:
      * - Leader 门控、有界批（最多 max(nLimit,1)×4 条扫描、nLimit 条删除），经 Raft 提交。
      */
     int reclaimAdminOpRecords(int nLimit) override;
+    /**
+     * @brief Leader 维护：按激活记录有界扫描并提交既有 AI 任务过期 CAS。
+     *
+     * - 每轮最多处理一个激活项目，任务扫描为单页；游标有界，不累积项目/候选列表。
+     * - 只提交 `ai_task_expire_v1`（cv27）既有命令；失去领导权立即停止，不推进游标。
+     * - 激活记录含 disabled；停用项目仍可能有历史任务需要过期释放 pin。
+     */
+    int expireAiTasks(int nLimit) override;
     /**
      * @brief `admin_audit/` 审计的显式保留期回收。
      *
@@ -1519,7 +1680,8 @@ private:
      *
      * `strOp` 与 `js` 由 applyCommand 解析后传入，复用同一份解析结果，不重复解析。
      */
-    std::string applyCommandBody(uint64_t u64Index, const std::string &strOp, const Json &js);
+    std::string applyCommandBody(uint64_t u64Index, const std::string &strOp, const Json &js,
+                                 bool *pbFeedbackLegacyNarrow = nullptr);
     /**
      * @brief apply 包装：把状态机落盘失败转成异常抛出。
      *
@@ -1700,6 +1862,10 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     std::string applyRenewAnnotationLease(const Json &jsCmd);
     std::string applyReleaseAnnotationLease(const Json &jsCmd);
     std::string applyPutAnnotationDraft(const Json &jsCmd);
+    /** @brief `put_annotation_draft_ai`（cv31）：带来源草稿保存，与来源同批写入。 */
+    std::string applyPutAnnotationDraftAi(const Json &jsCmd);
+    /** @brief `ai_annotation_import_v1`（cv30）：只追加 AI 候选与草稿级来源，同批写入。 */
+    std::string applyAiAnnotationImport(const Json &jsCmd);
     std::string applyWorkflowRequest(const Json &jsCmd);
     // ---- 主动学习人工工作流（cv=14，docs/active-learning-workflow-contract.md）----
     /**
@@ -1865,18 +2031,34 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
                                              const std::string &strIdempotencyFingerprint =
                                                  std::string());
     /**
-     * @brief 版本发布成功后的血缘自动登记（补偿路径）。
+     * @brief 为成功转换构造 platform_conversion 事实（Leader 预提交；可读 Blob）。
      *
-     * 血缘启用时按适配器投影当前已发布版本并提交内部登记；失败只记日志，不影响发布结果。
-     * 与业务命令不同批，崩溃窗口由 backfill 兜底；outbox 事务化仍待后续。
+     * @param jsTask 已冻结的提议终态任务（state=SUCCEEDED，结果字段已填）。
+     * @note 只读 MetaState 与已发布版本 Blob；失败由调用方在提交前拒绝，不写任何状态。
      */
-    void maybeAutoRegisterLineagePackage(const std::string &strProjectId,
-                                         const std::string &strPackageId, int nVersion);
-    /** @brief 转换成功后按适配器自动登记（补偿路径，失败由 backfill 兜底）。 */
-    void maybeAutoRegisterLineageConversion(const std::string &strProjectId,
-                                            const std::string &strTaskId,
-                                            const std::string &strResultPackageId,
-                                            int nResultVersion);
+    bool prepareLineageConversionFact(const std::string &strProjectId, const Json &jsTask,
+                                      const std::string &strResultPackageId,
+                                      uint64_t u64ResultVersion, Json &jsFact,
+                                      bool &bReportPresent, std::string &strError);
+    /**
+     * @brief 为成功 QC 构造 platform_qc 事实（Leader 预提交；可读报告 Blob）。
+     * @param jsQualityResult verifyWorkflowQc 已核验的返回体（含 qc_ref）。
+     */
+    bool prepareLineageQcFact(const std::string &strProjectId, const Json &jsTask,
+                              const Json &jsQualityResult, Json &jsFact, std::string &strError);
+    /**
+     * @brief cv26 成功转换 apply：复核任务/结果/来源/Manifest 与事实类型，追加 outbox 写。
+     *
+     * 只读 MetaState（不读 Blob）。血缘启用时必须给出对应类型的完整事实；否则拒绝本次
+     * 成功流转，避免"业务成功但生产事实丢失"。失败返回 false 且不改 vWrites。
+     */
+    bool applyLineageConversionOutbox(const std::string &strProjectId, const Json &jsNext,
+                                      const std::string &strResultPackageId,
+                                      uint64_t u64ResultVersion,
+                                      const std::vector<Json> &vFacts,
+                                      std::vector<MetaState::RawWrite> &vWrites,
+                                      bool &bRetryable, bool &bStorageFailure,
+                                      std::string &strError);
     /** @brief 投影 outbox 中待处理事实并确认；返回成功投影条数。 */
     size_t drainLineageOutbox(const std::string &strProjectId);
     /** @brief 后台兜底扫描：对有等待项的开启项目提交内部复核命令。 */
@@ -1977,6 +2159,8 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
      */
     std::string applyPrepareAnnotationChecked(const Json &jsCmd, bool bVerifySourceHead);
     std::string applyPrepareAnnotationV2(const Json &jsCmd);
+    /** @brief `rebind_annotation_preview_v1`（cv38）：CAS 切换 READY 工作区的预览身份。 */
+    std::string applyAnnotationRebindPreviewV1(const Json &jsCmd);
     // 工作区/标签/episode 读取。
     std::optional<AnnotationWorkspaceRecord> loadAnnotationWorkspace(
         const std::string &strProjectId, const std::string &strPackageId);
@@ -2047,6 +2231,77 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
      *                 保留期回收判定日志是否已压缩越过这条命令。
      */
     std::string applyAdminCommand(uint64_t u64Index, const Json &jsCmd);
+    /**
+     * @brief cv27 `ai_config_set_v1` 的 apply：管理员复核、幂等、revision CAS 与配置落盘。
+     *
+     * 命令与幂等记录同批写入；失败返回 storage_failure，不推进 lastApplied。
+     */
+    std::string applyAiConfigSetV1(const Json &jsCmd);
+    /** @brief cv28 `ai_config_set_v2`：显式 protocol/output_mode；cv27 语义不变。 */
+    std::string applyAiConfigSetV2(const Json &jsCmd);
+    /** @brief cv34 `ai_config_set_v3`：追加 reasoning/context/output 元数据；v1/v2 语义不变。 */
+    std::string applyAiConfigSetV3(const Json &jsCmd);
+    /** @brief cv28 `ai_feature_set_v1`：管理员复核、幂等、revision CAS 与开关落盘。 */
+    std::string applyAiFeatureSetV1(const Json &jsCmd);
+    /** @brief cv28 `ai_worker_register_v1`：目标账户复核、唯一性、幂等与登记落盘。 */
+    std::string applyAiWorkerRegisterV1(const Json &jsCmd);
+    /** @brief cv28 `ai_worker_update_v1`：revision CAS、停用即撤销与登记更新。 */
+    std::string applyAiWorkerUpdateV1(const Json &jsCmd);
+    /** @brief cv33 `ai_project_activation_set_v1`：管理员、CAS、材料代际与幂等。 */
+    std::string applyAiProjectActivationSetV1(const Json &jsCmd);
+    /** @brief cv33 `ai_project_activation_disable_v1`：管理员、revision CAS 撤销。 */
+    std::string applyAiProjectActivationDisableV1(const Json &jsCmd);
+    /** @brief cv33 `ai_worker_credential_issue_v1`：登记/激活/账户复核后只落摘要。 */
+    std::string applyAiWorkerCredentialIssueV1(const Json &jsCmd);
+    /** @brief cv33 `ai_worker_credential_revoke_v1`：摘要与 generation CAS 撤销。 */
+    std::string applyAiWorkerCredentialRevokeV1(const Json &jsCmd);
+    /**
+     * @brief 计算项目 AI 能力（默认关闭）。
+     *
+     * enabled 仅在显式管理员开关、已配置且受支持的端点/Profile、以及项目内仍有
+     * `data.convert` 的已登记 Worker 同时成立时为 true；此外还要求任务级 blob 读取闸门
+     * 已落地。任一前置不满足时以 `execution_blocker` 给出稳定原因码。
+     */
+    Json aiCapabilityRecord(const std::string &strProjectId);
+    /** @brief 项目内是否存在启用且账户仍具 `data.convert` 的已登记 Worker。 */
+    bool aiHasUsableWorker(const std::string &strProjectId, bool bRequireProfileCheck);
+    /**
+     * @brief cv27 `ai_task_create_v1` apply：按任务类型复核项目权限、校验固定输入与
+     * 配置 revision/digest，调用 typed store 创建。
+     */
+    std::string applyAiTaskCreateV1(const Json &jsCmd);
+    /** @brief cv27 `ai_task_claim_v1`：专用 worker 领取，store 原子写 attempt/lease。 */
+    std::string applyAiTaskClaimV1(const Json &jsCmd);
+    /**
+     * @brief AI 执行身份的 fail-closed 判定（登记启用 + program 会话 + data.convert）。
+     *
+     * 生产路径只认 `ai/worker/reg/` 登记；`ai/admission/` provisional 闸门仅供历史单测
+     * 夹具使用，不进入运行时。now 由命令携带，apply 不读本机时钟。
+     */
+    bool aiWorkerIdentityAllowed(const std::string &strProjectId,
+                                 const std::string &strUserId,
+                                 const std::string &strSessionDigest, std::int64_t i64NowMs);
+    /**
+     * @brief QC 生产 hold 复核：同一 review 租约、creator 会话与 quality.review 仍有效。
+     * 返回 ai_lease_conflict；目标漂移由调用方按任务/流程另行返回 ai_stale。
+     */
+    bool verifyQcReviewHold(MetaState &meta, const std::string &strProjectId,
+                            const std::string &strPackageId,
+                            std::uint64_t u64EpisodeIndex,
+                            const std::string &strCreatedBy,
+                            const std::string &strLeaseDigest,
+                            const std::string &strCreatorSessionDigest,
+                            std::int64_t i64NowMs, std::string &strCode);
+    /** @brief cv33 生产 AI 管理命令的在线管理员上下文复核。 */
+    bool aiProductionAdminContext(const Json &jsCmd, std::string &strUser,
+                                  std::string &strSession, std::int64_t &i64NowMs,
+                                  std::string &strCode, std::string &strMessage);
+    /** @brief cv27 `ai_window_begin_call_v1`：store 原子扣预算并写 call marker。 */
+    std::string applyAiWindowBeginCallV1(const Json &jsCmd);
+    /** @brief cv27 `ai_window_result_v1`：失败结果 + FAILED 终结，或内联成功结果原子终结。 */
+    std::string applyAiWindowResultV1(const Json &jsCmd);
+    /** @brief cv27 `ai_task_expire_v1`：确定性过期并同批释放全部 AI pin。 */
+    std::string applyAiTaskExpireV1(const Json &jsCmd);
     /**
      * @brief 当前功能标记状态。
      *
@@ -2729,6 +2984,11 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     // 仅 lineageImportLoop 线程读写：generation 维护扫描的轮转游标。
     std::string m_strLineageMaintenanceAfterKey;
     std::string m_strQuotaReconcileAfterKey;
+    // 仅 lineage review sweep 线程读写：复核队列扫描的轮转游标，避免前三个未决项目
+    // 永久占满名额、饿死后续项目。
+    std::string m_strLineageReviewSweepAfterKey;
+    // 仅 lineage outbox sweep 线程读写：待投影 outbox 扫描的轮转游标（与 review 分离）。
+    std::string m_strLineageOutboxSweepAfterKey;
     std::thread m_threadAssemblyRecovery;
     std::atomic<bool> m_bAssemblyRecoveryRunning{false};
     /**
@@ -2827,6 +3087,13 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     // 一轮只扫有界条数。游标在"提交失败"时不推进——下一轮重试同一批，避免静默漏回收。
     std::string m_strSweepAdminOpAfterKey;
     std::string m_strSweepAdminAuditAfterKey;
+    // AI 任务过期维护游标（内存、Leader 侧，m_mtxSweepCursor 保护）：
+    // - 激活游标沿 ai/activation/ 单页推进；当前项目未扫尽时保留项目与任务游标，
+    //   下一轮继续同一项目，避免每个 tick 都从项目任务前缀头重扫。
+    std::string m_strAiTaskExpireActivationAfterKey;
+    std::string m_strAiTaskExpireActivationKey;
+    std::string m_strAiTaskExpireProjectId;
+    std::string m_strAiTaskExpireTaskAfterKey;
     // 在途上传：完成上传的合并由后台线程在锁外执行，避免阻塞 Raft 心跳。
     std::vector<std::string> m_vPendingUploads;
 };

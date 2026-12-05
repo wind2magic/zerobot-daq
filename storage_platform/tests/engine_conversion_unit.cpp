@@ -4,6 +4,8 @@
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
 
+#include "engine/lineage_store.h"
+
 
 // 3.4 心跳/取消整份覆盖任务 JSON。对同一任务交错 apply 心跳与取消，取消标记不得丢失。
 // 判别性：恢复整份覆盖（旧实现）后，"心跳不清除取消标记"与"取消不回退租约"两处失败。
@@ -743,6 +745,484 @@ void testConversionCapabilityClaim(const fs::path &pathRoot) {
     engine.stop();
 }
 
+
+// cv26 成功转换：事实与任务同批写 outbox；feature 开启但缺事实时拒绝，关闭时保持旧行为。
+void testConversionLineageOutboxCv26(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using sp::Json;
+    fs::remove_all(pathRoot / "conv-lineage-outbox");
+    sp::Config config = makeEngineConfig(pathRoot / "conv-lineage-outbox");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config);
+    check(engine.start(), "cv26 转换血缘：引擎启动");
+    waitEngineLeader(engine, "cv26 转换血缘");
+
+    const std::string strProject = "proj-cv26-lineage";
+    const std::string strResultId(32, 'a');
+    const std::string strSourceId(32, 'b');
+    const std::string strResultDigest(64, 'c');
+    const std::string strSourceDigest(64, 'd');
+    const std::string strReportSha(64, 'e');
+    const std::string strReportBlobId(32, 'f');
+    const std::string strWorker = "worker-cv26";
+    const std::string strCompleted = "2026-11-30T00:00:00Z";
+
+    auto seedPackageWithState = [&](const std::string &strId, const std::string &strDigest,
+                                    bool bWithReport, const std::string &strState) {
+        (void)applyCommandForTest(
+            engine, cmd::encodePutPackageMeta(strId, pkgMetaJson(strProject, strId, 1)));
+        Json vEntries = Json::array();
+        if (bWithReport) {
+            // 真实 SET Manifest 形状：客户端只传 path/role/blob_id，不写 sha256。
+            vEntries.push_back(Json{{"path", "conversion/report.json"},
+                                    {"role", "raw"},
+                                    {"blob_id", strReportBlobId},
+                                    {"size_bytes", uint64_t{10}}});
+            ObjectRecord object;
+            object.m_strObjectId = strReportBlobId;
+            object.m_strTenant = strProject;
+            object.m_u64Size = 10;
+            object.m_u32ChunkCount = 0;
+            object.m_u64Version = 1;
+            object.m_eState = ObjectState::kCommitted;
+            object.m_strSha256 = strReportSha;
+            (void)engine.metaForTest().putObject(object);
+        }
+        const Json jsVersion = {
+            {"package_id", strId},
+            {"version", uint64_t{1}},
+            {"state", strState},
+            {"expected_parent_version", uint64_t{0}},
+            {"created_at", "2026-11-30T00:00:00Z"},
+            {"published_at", "2026-11-30T00:00:00Z"},
+            {"manifest_digest", strDigest},
+            {"manifest", {{"metadata", Json::object()}, {"entries", vEntries}}}};
+        (void)applyCommandForTest(
+            engine, cmd::encodePutPackageVersion(strId, 1, sp::dumpJson(jsVersion)));
+    };
+    auto seedPackage = [&](const std::string &strId, const std::string &strDigest,
+                           bool bWithReport) {
+        seedPackageWithState(strId, strDigest, bWithReport, "PUBLISHED");
+    };
+    seedPackage(strResultId, strResultDigest, true);
+    seedPackage(strSourceId, strSourceDigest, false);
+
+    auto makeConversionFact = [&]() {
+        const Json jsSubject = {{"kind", "package"},
+                                {"id", strResultId},
+                                {"version", uint64_t{1}},
+                                {"digest", strResultDigest}};
+        const Json jsSourceRef = {{"package_id", strResultId},
+                                  {"version", uint64_t{1}},
+                                  {"manifest_digest", strResultDigest}};
+        const Json jsFrom = {{"kind", "package"},
+                             {"id", strSourceId},
+                             {"version", uint64_t{1}},
+                             {"digest", strSourceDigest}};
+        return Json{
+            {"schema_version", 1},
+            {"record_type", "platform_conversion"},
+            {"native_id", "platform_conversion/" + strResultId + "/v1/completed"},
+            {"subject", jsSubject},
+            {"source_ref", jsSourceRef},
+            {"native_ref", nullptr},
+            {"source",
+             {{"path", "conversion/report.json"},
+              {"sha256", strReportSha},
+              {"locator", {{"kind", "json_pointer"}, {"value", ""}}}}},
+            {"links", Json::array({Json{{"type", "converted_to"},
+                                        {"from", jsFrom},
+                                        {"to", jsSubject},
+                                        {"scope", "RECORD"},
+                                        {"input_roles", Json::array()}}})},
+            {"gaps", Json::array()}};
+    };
+    auto seedTask = [&](const std::string &strTask) {
+        Json jsTask = sp::parseJsonStrict(
+            conversionRecordJson(strProject, strTask, "RUNNING", strWorker, false,
+                                 1780200000000, 10),
+            "conversion task");
+        jsTask["source_package_id"] = strSourceId;
+        jsTask["source_version"] = uint64_t{1};
+        (void)applyCommandForTest(engine,
+                                  cmd::encodePutConversion(strTask, sp::dumpJson(jsTask)));
+    };
+    auto transition = [&](const std::string &strTask, const Json &vFacts) {
+        const Json jsNext = {{"task_id", strTask},
+                             {"project_id", strProject},
+                             {"state", "SUCCEEDED"},
+                             {"worker_id", strWorker},
+                             {"progress", uint64_t{100}},
+                             {"result_package_id", strResultId},
+                             {"result_version", uint64_t{1}},
+                             {"completed_at", strCompleted}};
+        return sp::parseJsonStrict(
+            applyCommandForTest(
+                engine, cmd::encodeTransitionConversion(
+                            strProject, strTask, sp::dumpJson(jsNext), false, -1,
+                            std::string(), -1, false, false, vFacts,
+                            cmd::kStateConsistencyCommandVersion)),
+            "cv26 transition");
+    };
+
+    lineage::LineageStore store(engine.metaForTest());
+    uint64_t u64Revision = 0;
+    check(store.writeFeature(true, 0, u64Revision), "cv26 转换血缘：功能开关开启");
+    const Json jsFact = makeConversionFact();
+    const std::string strOutboxId = sp::sha256Hex(sp::canonicalJson(jsFact)).substr(0, 32);
+    const std::string strOutboxKey = "lineage/outbox/" +
+                                     encodeSegment(strProject) + "/" + strOutboxId;
+
+    // 1) 成功转换携带事实：任务与 outbox 同批可见。
+    const std::string strTaskOk = "task-cv26-ok";
+    seedTask(strTaskOk);
+    const Json jsOk = transition(strTaskOk, Json::array({jsFact}));
+    check(jsOk.value("ok", false), "cv26 转换血缘：携带事实的成功流转受理");
+    check(sp::parseJsonStrict(conversionRawForTest(engine, strTaskOk).value_or("{}"), "task")
+                  .value("state", std::string()) == "SUCCEEDED",
+          "cv26 转换血缘：任务推进到 SUCCEEDED");
+    check(engine.metaForTest().getGeneric(MetaState::cfMeta(), strOutboxKey).has_value(),
+          "cv26 转换血缘：outbox 与任务同批落盘");
+    check(sp::parseJsonStrict(
+              engine.metaForTest().getGeneric(MetaState::cfMeta(), strOutboxKey)
+                  .value_or("{}"),
+              "outbox")
+                  .value("outbox_id", std::string()) == strOutboxId,
+          "cv26 转换血缘：outbox 条目带稳定 outbox_id");
+
+    // 2) feature 已开启但成功流转没有事实：拒绝，任务保持 RUNNING。
+    const std::string strTaskMissing = "task-cv26-missing";
+    seedTask(strTaskMissing);
+    const Json jsMissing = transition(strTaskMissing, Json::array());
+    check(!jsMissing.value("ok", false) &&
+              jsMissing.value("code", std::string()) == "lineage_projection_required",
+          "cv26 转换血缘：有报告但缺 conversion 事实被拒（可重试门）");
+    check(sp::parseJsonStrict(conversionRawForTest(engine, strTaskMissing).value_or("{}"), "task")
+                  .value("state", std::string()) == "RUNNING",
+          "cv26 转换血缘：拒绝不留半成品任务状态");
+
+    // 3) feature 关闭：cv26 成功流转仍可提交，但不要求事实。
+    uint64_t u64RevisionOff = 0;
+    check(store.writeFeature(false, u64Revision, u64RevisionOff),
+          "cv26 转换血缘：功能开关关闭");
+    const std::string strTaskOff = "task-cv26-off";
+    seedTask(strTaskOff);
+    const Json jsOff = transition(strTaskOff, Json::array());
+    check(jsOff.value("ok", false), "cv26 转换血缘：feature 关闭时无事实成功流转保持旧行为");
+
+    // 4) 合法普通转换：结果版本同项目且 PUBLISHED，但没有可选 conversion/report.json。
+    //    权威 Manifest 证明无适用 report 时应正常成功且不伪造 conversion 事实。
+    uint64_t u64RevisionNoReport = 0;
+    check(store.writeFeature(true, u64RevisionOff, u64RevisionNoReport),
+          "cv26 转换血缘：重新开启 feature 以验证无报告兼容");
+    const std::string strNoReportId(32, '6');
+    const std::string strNoReportDigest(64, '7');
+    seedPackage(strNoReportId, strNoReportDigest, false);
+    const std::string strTaskNoReport = "task-cv26-no-report";
+    seedTask(strTaskNoReport);
+    const Json jsNoReportNext = {
+        {"task_id", strTaskNoReport},
+        {"project_id", strProject},
+        {"state", "SUCCEEDED"},
+        {"worker_id", strWorker},
+        {"progress", uint64_t{100}},
+        {"source_package_id", strSourceId},
+        {"source_version", uint64_t{1}},
+        {"result_package_id", strNoReportId},
+        {"result_version", uint64_t{1}},
+        {"completed_at", strCompleted}};
+    const Json jsNoReportApplied = sp::parseJsonStrict(
+        applyCommandForTest(
+            engine, cmd::encodeTransitionConversion(
+                        strProject, strTaskNoReport, sp::dumpJson(jsNoReportNext), false, -1,
+                        std::string(), -1, false, false, Json::array(),
+                        cmd::kStateConsistencyCommandVersion)),
+        "no-report transition");
+    check(jsNoReportApplied.value("ok", false),
+          "cv26 转换血缘：无 conversion/report.json 的合法转换可成功");
+    check(sp::parseJsonStrict(
+              conversionRawForTest(engine, strTaskNoReport).value_or("{}"), "task")
+                  .value("state", std::string()) == "SUCCEEDED",
+          "cv26 转换血缘：无报告转换推进到 SUCCEEDED 且不伪造成事实");
+
+    // 5) QC 成功：platform_qc 事实固定到 QC 结果/报告/标注来源，并与任务同批写 outbox。
+    uint64_t u64RevisionQc = 0;
+    check(store.writeFeature(true, u64RevisionNoReport, u64RevisionQc),
+          "cv26 转换血缘：保持 feature 开启以验证 QC 事实");
+    const std::string strQcId(32, '1');
+    const std::string strAnnId(32, '2');
+    const std::string strQcDigest(64, '3');
+    const std::string strAnnDigest(64, '4');
+    const std::string strQcReportSha(64, '5');
+    seedPackage(strQcId, strQcDigest, false);
+    seedPackage(strAnnId, strAnnDigest, false);
+    const std::string strTaskQc = "task-cv26-qc";
+    {
+        Json jsTask = sp::parseJsonStrict(
+            conversionRecordJson(strProject, strTaskQc, "RUNNING", strWorker, false,
+                                 1780200000000, 10),
+            "qc conversion task");
+        jsTask["source_package_id"] = strAnnId;
+        jsTask["source_version"] = uint64_t{1};
+        (void)applyCommandForTest(engine,
+                                  cmd::encodePutConversion(strTaskQc, sp::dumpJson(jsTask)));
+    }
+    const Json jsQcSubject = {{"kind", "qc"},
+                              {"id", strQcId},
+                              {"version", uint64_t{1}},
+                              {"episode_index", uint64_t{0}},
+                              {"digest", strQcDigest}};
+    const Json jsQcSourceRef = {{"package_id", strQcId},
+                                {"version", uint64_t{1}},
+                                {"manifest_digest", strQcDigest}};
+    const Json jsQcAnnotation = {{"kind", "annotation"},
+                                 {"id", strAnnId},
+                                 {"version", uint64_t{1}},
+                                 {"episode_index", uint64_t{0}},
+                                 {"digest", strAnnDigest}};
+    const Json jsQcFact = {
+        {"schema_version", 1},
+        {"record_type", "platform_qc"},
+        {"native_id", "platform_qc/" + strQcId + "/v1/episode/0/completed"},
+        {"subject", jsQcSubject},
+        {"source_ref", jsQcSourceRef},
+        {"native_ref", nullptr},
+        {"source",
+         {{"path", "qc/episodes/000000.json"},
+          {"sha256", strQcReportSha},
+          {"locator", {{"kind", "json_pointer"}, {"value", ""}}}}},
+        {"links", Json::array({Json{{"type", "checked_by"},
+                                    {"from", jsQcAnnotation},
+                                    {"to", jsQcSubject},
+                                    {"scope", "RECORD"},
+                                    {"input_roles", Json::array()}}})},
+        {"gaps", Json::array()}};
+    const Json jsQcNext = {
+        {"task_id", strTaskQc},
+        {"project_id", strProject},
+        {"state", "SUCCEEDED"},
+        {"worker_id", strWorker},
+        {"progress", uint64_t{100}},
+        {"source_package_id", strAnnId},
+        {"source_version", uint64_t{1}},
+        {"result_package_id", strQcId},
+        {"result_version", uint64_t{1}},
+        {"completed_at", strCompleted},
+        {"quality_result",
+         {{"decision", "PASS"},
+          {"qc_ref",
+           {{"package_id", strQcId},
+            {"version", uint64_t{1}},
+            {"episode_index", uint64_t{0}},
+            {"source_package_id", strAnnId},
+            {"source_version", uint64_t{1}},
+            {"annotation_digest", strAnnDigest},
+            {"report_sha256", strQcReportSha}}}}}};
+    const Json jsQcApplied = sp::parseJsonStrict(
+        applyCommandForTest(
+            engine, cmd::encodeTransitionConversion(
+                        strProject, strTaskQc, sp::dumpJson(jsQcNext), false, -1,
+                        std::string(), -1, false, false, Json::array({jsQcFact}),
+                        cmd::kStateConsistencyCommandVersion)),
+        "qc transition");
+    check(jsQcApplied.value("ok", false), "cv26 转换血缘：QC 成功携带已固定 platform_qc 事实");
+    const std::string strQcOutboxId =
+        sp::sha256Hex(sp::canonicalJson(jsQcFact)).substr(0, 32);
+    check(engine.metaForTest()
+              .getGeneric(MetaState::cfMeta(),
+                          "lineage/outbox/" + encodeSegment(strProject) + "/" +
+                              strQcOutboxId)
+              .has_value(),
+          "cv26 转换血缘：QC outbox 与任务同批落盘");
+
+    // 6) 源版本墓碑（DELETED/PURGED）但保留固定 manifest digest：不得永久 503。
+    const std::string strTombSourceId(32, 'c');
+    const std::string strTombSourceDigest(64, 'd');
+    const std::string strTombResultId(32, 'e');
+    const std::string strTombResultDigest(64, 'f');
+    seedPackageWithState(strTombSourceId, strTombSourceDigest, false, "DELETED");
+    seedPackageWithState(strTombResultId, strTombResultDigest, true, "PUBLISHED");
+    const std::string strTaskTomb = "task-cv26-tombstone";
+    {
+        Json jsTask = sp::parseJsonStrict(
+            conversionRecordJson(strProject, strTaskTomb, "RUNNING", strWorker, false,
+                                 1780200000000, 10),
+            "tombstone conversion task");
+        jsTask["source_package_id"] = strTombSourceId;
+        jsTask["source_version"] = uint64_t{1};
+        (void)applyCommandForTest(engine,
+                                  cmd::encodePutConversion(strTaskTomb, sp::dumpJson(jsTask)));
+    }
+    const Json jsTombSubject = {{"kind", "package"},
+                                {"id", strTombResultId},
+                                {"version", uint64_t{1}},
+                                {"digest", strTombResultDigest}};
+    const Json jsTombFact = {
+        {"schema_version", 1},
+        {"record_type", "platform_conversion"},
+        {"native_id", "platform_conversion/" + strTombResultId + "/v1/completed"},
+        {"subject", jsTombSubject},
+        {"source_ref",
+         {{"package_id", strTombResultId},
+          {"version", uint64_t{1}},
+          {"manifest_digest", strTombResultDigest}}},
+        {"native_ref", nullptr},
+        {"source",
+         {{"path", "conversion/report.json"},
+          {"sha256", strReportSha},
+          {"locator", {{"kind", "json_pointer"}, {"value", ""}}}}},
+        {"links", Json::array({Json{{"type", "converted_to"},
+                                    {"from",
+                                     {{"kind", "package"},
+                                      {"id", strTombSourceId},
+                                      {"version", uint64_t{1}},
+                                      {"digest", strTombSourceDigest}}},
+                                    {"to", jsTombSubject},
+                                    {"scope", "RECORD"},
+                                    {"input_roles", Json::array()}}})},
+        {"gaps", Json::array()}};
+    const Json jsTombNext = {
+        {"task_id", strTaskTomb},
+        {"project_id", strProject},
+        {"state", "SUCCEEDED"},
+        {"worker_id", strWorker},
+        {"progress", uint64_t{100}},
+        {"source_package_id", strTombSourceId},
+        {"source_version", uint64_t{1}},
+        {"result_package_id", strTombResultId},
+        {"result_version", uint64_t{1}},
+        {"completed_at", strCompleted}};
+    const Json jsTombApplied = sp::parseJsonStrict(
+        applyCommandForTest(
+            engine, cmd::encodeTransitionConversion(
+                        strProject, strTaskTomb, sp::dumpJson(jsTombNext), false, -1,
+                        std::string(), -1, false, false, Json::array({jsTombFact}),
+                        cmd::kStateConsistencyCommandVersion)),
+        "tombstone transition");
+    check(jsTombApplied.value("ok", false),
+          "cv26 转换血缘：源版本墓碑但保留固定摘要时转换可成功");
+    check(engine.metaForTest()
+              .getGeneric(MetaState::cfMeta(),
+                          "lineage/outbox/" + encodeSegment(strProject) + "/" +
+                              sp::sha256Hex(sp::canonicalJson(jsTombFact)).substr(0, 32))
+              .has_value(),
+          "cv26 转换血缘：墓碑来源转换事实同批写 outbox");
+
+    // 7) 真正缺固定源证据：带未验证 converted_to 链接必须拒绝；显式 gap 才允许。
+    const std::string strMissingSourceId(32, '0');
+    const std::string strNoEvidenceResultId(32, '4');
+    const std::string strNoEvidenceDigest(64, '5');
+    seedPackage(strNoEvidenceResultId, strNoEvidenceDigest, true);
+    const auto seedNoEvidenceTask = [&](const std::string &strTask) {
+        Json jsTask = sp::parseJsonStrict(
+            conversionRecordJson(strProject, strTask, "RUNNING", strWorker, false,
+                                 1780200000000, 10),
+            "no-evidence conversion task");
+        jsTask["source_package_id"] = strMissingSourceId;
+        jsTask["source_version"] = uint64_t{1};
+        (void)applyCommandForTest(engine,
+                                  cmd::encodePutConversion(strTask, sp::dumpJson(jsTask)));
+    };
+    const Json jsNoEvidenceSubject = {{"kind", "package"},
+                                      {"id", strNoEvidenceResultId},
+                                      {"version", uint64_t{1}},
+                                      {"digest", strNoEvidenceDigest}};
+    const Json jsNoEvidenceBase = {
+        {"schema_version", 1},
+        {"record_type", "platform_conversion"},
+        {"native_id", "platform_conversion/" + strNoEvidenceResultId + "/v1/completed"},
+        {"subject", jsNoEvidenceSubject},
+        {"source_ref",
+         {{"package_id", strNoEvidenceResultId},
+          {"version", uint64_t{1}},
+          {"manifest_digest", strNoEvidenceDigest}}},
+        {"native_ref", nullptr},
+        {"source",
+         {{"path", "conversion/report.json"},
+          {"sha256", strReportSha},
+          {"locator", {{"kind", "json_pointer"}, {"value", ""}}}}},
+        {"gaps", Json::array()}};
+    const Json jsNoEvidenceNext = {
+        {"task_id", "task-cv26-no-evidence-bad"},
+        {"project_id", strProject},
+        {"state", "SUCCEEDED"},
+        {"worker_id", strWorker},
+        {"progress", uint64_t{100}},
+        {"source_package_id", strMissingSourceId},
+        {"source_version", uint64_t{1}},
+        {"result_package_id", strNoEvidenceResultId},
+        {"result_version", uint64_t{1}},
+        {"completed_at", strCompleted}};
+    seedNoEvidenceTask("task-cv26-no-evidence-bad");
+    Json jsFalseFact = jsNoEvidenceBase;
+    jsFalseFact["links"] = Json::array({Json{{"type", "converted_to"},
+                                             {"from",
+                                              {{"kind", "package"},
+                                               {"id", strMissingSourceId},
+                                               {"version", uint64_t{1}},
+                                               {"digest", std::string(64, 'a')}}},
+                                             {"to", jsNoEvidenceSubject},
+                                             {"scope", "RECORD"},
+                                             {"input_roles", Json::array()}}});
+    const Json jsFalseApplied = sp::parseJsonStrict(
+        applyCommandForTest(
+            engine, cmd::encodeTransitionConversion(
+                        strProject, "task-cv26-no-evidence-bad", sp::dumpJson(jsNoEvidenceNext),
+                        false, -1, std::string(), -1, false, false, Json::array({jsFalseFact}),
+                        cmd::kStateConsistencyCommandVersion)),
+        "false link transition");
+    check(!jsFalseApplied.value("ok", false) &&
+              jsFalseApplied.value("code", std::string()) == "invalid_state",
+          "cv26 转换血缘：来源不可用却伪造 converted_to 被拒");
+
+    const std::string strNoEvidenceOkTask = "task-cv26-no-evidence-gap";
+    seedNoEvidenceTask(strNoEvidenceOkTask);
+    Json jsGapFact = jsNoEvidenceBase;
+    jsGapFact["links"] = Json::array();
+    jsGapFact["gaps"] = Json::array({Json{{"field", "converted_to.source_digest"},
+                                          {"reason", "REFERENCE_MISSING"}}});
+    Json jsGapNext = jsNoEvidenceNext;
+    jsGapNext["task_id"] = strNoEvidenceOkTask;
+    const Json jsGapApplied = sp::parseJsonStrict(
+        applyCommandForTest(
+            engine, cmd::encodeTransitionConversion(
+                        strProject, strNoEvidenceOkTask, sp::dumpJson(jsGapNext), false, -1,
+                        std::string(), -1, false, false, Json::array({jsGapFact}),
+                        cmd::kStateConsistencyCommandVersion)),
+        "gap transition");
+    check(jsGapApplied.value("ok", false),
+          "cv26 转换血缘：确认来源不可用时显式 gap 允许成功");
+
+    // 8) 本地 feature 记录损坏：readFeature=false 必须按未施加的 storage failure 处理。
+    (void)engine.metaForTest().putGeneric(MetaState::cfMeta(),
+                                          lineage::LineageStore::featureKey(),
+                                          sp::dumpJson(Json::array()));
+    const std::string strTaskStorageFault = "task-cv26-feature-fault";
+    seedTask(strTaskStorageFault);
+    const Json jsStorageFault = transition(strTaskStorageFault, Json::array({jsFact}));
+    check(jsStorageFault.value("storage_failure", false),
+          "cv26 转换血缘：feature 读取失败按 storage_failure 不推进 apply");
+    check(sp::parseJsonStrict(
+              conversionRawForTest(engine, strTaskStorageFault).value_or("{}"), "task")
+                  .value("state", std::string()) == "RUNNING",
+          "cv26 转换血缘：storage failure 不写半成品任务");
+
+    // 9) 编码器保留 op，显式 cv26 并携带 facts。
+    const Json jsEncoded = sp::parseJsonStrict(
+        cmd::encodeTransitionConversion(strProject, "task-encode", "{}", false, -1,
+                                        std::string(), -1, false, false,
+                                        Json::array({jsFact}),
+                                        cmd::kStateConsistencyCommandVersion),
+        "encoded transition");
+    check(jsEncoded.value("op", std::string()) == cmd::kTransitionConversion &&
+              jsEncoded.value("cv", uint64_t{0}) ==
+                  cmd::kStateConsistencyCommandVersion &&
+              jsEncoded.value("lineage_facts", Json::array()).size() == 1,
+          "cv26 转换血缘：编码器保留 op、写 cv26 与 lineage_facts");
+    engine.stop();
+}
+
 int runEngineConversionUnitTests(const fs::path &pathRoot) {
     testConversionTransitionFieldMerge(pathRoot);
     // 根据当前取消标记裁决失败终态。
@@ -760,6 +1240,8 @@ int runEngineConversionUnitTests(const fs::path &pathRoot) {
     testConversionFailResponseAndMetricsFollowActualState(pathRoot);
     // §5.1：能力感知领取（过滤、不消耗 attempts、apply 复核、旧任务兼容）。
     testConversionCapabilityClaim(pathRoot);
+    // cv26：成功转换事实与任务同批写 outbox；缺事实时按 feature 状态拒绝/放行。
+    testConversionLineageOutboxCv26(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

@@ -10,11 +10,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AnnotationAiSource,
   AnnotationClaim,
   AnnotationEpisodeRecord,
   AnnotationEvent,
   ApiClient,
   SpApiError,
+  describeApiError,
 } from "../../api/client";
 import { useQualityFlow } from "../../quality/useQualityFlow";
 import { useAuth } from "../../auth/AuthProvider";
@@ -39,8 +41,22 @@ import { useAnnotationStatus } from "./useAnnotationStatus";
 import { usePreviewIndex } from "./usePreviewIndex";
 import { useReviewQueue } from "./useReviewQueue";
 import { useNavGuardState } from "../../annotation/useNavGuardState";
+import { useAiAnnotationRun } from "../../ai/useAiAnnotationRun";
+import type {
+  AiServerImportOutcome,
+  AiServerImportRequest,
+} from "../../ai/useAiAnnotationRun";
+import {
+  addAiOverlayIds,
+  clearCurrentAiOverlay,
+  emptyAiOverlayHistory,
+  resetAiOverlayHistory,
+  syncAiOverlayIds,
+} from "../../ai/aiOverlayHistory";
+
 import {
   cloneEvents,
+  makeEventId,
   resolveAnnotationKey,
   sortEvents,
   timelineDeleteAllowed,
@@ -49,6 +65,46 @@ import {
 } from "../../annotation/model";
 
 // 领取租约与续租间隔的规则见 src/annotation/model.ts（§4.2）：间隔按服务端租约动态计算。
+
+/** 单个 AI 来源编辑理由的 UTF-8 上限（与服务端 kAiProvenanceMaxReasonBytes 对齐）。 */
+const kAiReasonMaxBytes = 512;
+
+function utf8ByteLength(strValue: string): number {
+  return new TextEncoder().encode(strValue).length;
+}
+
+/** 只信服务端 `review_required`：删除/原样恢复的来源不会被当成需要理由。 */
+function reviewRequiredFromSources(
+  vSources: readonly AnnotationAiSource[] | undefined,
+): string[] {
+  if (!Array.isArray(vSources)) return [];
+  return vSources
+    .filter((source) => source.state !== "REMOVED" && source.review_required === true)
+    .map((source) => source.event_id);
+}
+
+/**
+ * 用现有浏览器 prompt 收集一条人工修改理由；取消返回 null。
+ * 仅接受非空且 UTF-8 ≤512 字节的输入，与服务端校验一致。
+ */
+function promptAiEditReason(strLabel: string): string | null {
+  if (typeof window === "undefined" || typeof window.prompt !== "function") return null;
+  for (;;) {
+    const strInput = window.prompt(
+      `AI 来源事件「${strLabel}」已被人工修改。\n` +
+      `请填写提交理由（必填，UTF-8 ≤ ${kAiReasonMaxBytes} 字节）；取消将不提交。`,
+      "",
+    );
+    if (strInput === null) return null;
+    const strReason = strInput.trim();
+    if (strReason !== "" && utf8ByteLength(strReason) <= kAiReasonMaxBytes) return strReason;
+    if (typeof window.alert === "function") {
+      window.alert(strReason === ""
+        ? "理由不能为空。"
+        : `理由超过 ${kAiReasonMaxBytes} 字节。`);
+    }
+  }
+}
 
 export interface AnnotationWorkspaceProps {
   purpose?: "annotation" | "review";
@@ -196,8 +252,72 @@ export function useAnnotationWorkspace({
   // 若此前持有过租约且本地有事件，覆盖会把未发布的草稿从眼前抹掉（0/500 假空）。
   const eventsRef = useRef(events);
   eventsRef.current = events;
+  // 服务端导入返回后要确认仍处于同一租约/编辑会话；这些值不能在 await 后读闭包。
+  const leaseTokenLiveRef = useRef(leaseToken);
+  leaseTokenLiveRef.current = leaseToken;
+  const bHasLeaseLiveRef = useRef(bHasLease);
+  bHasLeaseLiveRef.current = bHasLease;
   const bHadLeaseRef = useRef(false);
   if (bHasLease) bHadLeaseRef.current = true;
+  // 本地编辑代际与 AI 本地 overlay：
+  // - AI 结果只合入当前本地草稿的可见 overlay；现有 draft PUT 没有 ai_sources 字段，
+  //   不能把 AI 事件当作普通人工事件自动保存/提交。overlay 事件从 saver 中过滤，并在
+  //   正式提交前阻止，直到真实 provenance 写入 seam 可用。
+  const [nLocalEditGeneration, setNLocalEditGeneration] = useState(0);
+  const [bAiOverlay, setBAiOverlay] = useState(false);
+  const aiHistoryRef = useRef(emptyAiOverlayHistory());
+  const aiNoteRemovedRef = useRef<(strEventId: string) => void>(() => {});
+  const aiResetRef = useRef<() => void>(() => {});
+  // 服务端权威 AI 来源与“当前修订仍需理由”的事件；只从 claim/view/import/PUT 刷新，
+  // 不在浏览器推断内容差异，避免把删除/原样恢复误当成理由变更。
+  const aiSourcesRef = useRef<readonly AnnotationAiSource[]>([]);
+  const reviewRequiredRef = useRef<readonly string[]>([]);
+  const fnTrackAiProvenance = useCallback((jsProvenance?: {
+    ai_sources?: readonly AnnotationAiSource[] | null;
+    review_required_event_ids?: readonly string[] | null;
+  } | null) => {
+    if (jsProvenance === undefined || jsProvenance === null) return;
+    const vSources = Array.isArray(jsProvenance.ai_sources) ? jsProvenance.ai_sources : [];
+    aiSourcesRef.current = vSources;
+    reviewRequiredRef.current = Array.isArray(jsProvenance.review_required_event_ids)
+      ? jsProvenance.review_required_event_ids.filter((strId) => typeof strId === "string")
+      : reviewRequiredFromSources(vSources);
+  }, []);
+
+  const fnSyncAiOverlayIds = useCallback((vEvents: AnnotationEvent[]) => {
+    const jsNext = syncAiOverlayIds(aiHistoryRef.current, vEvents);
+    for (const strId of jsNext.removed) aiNoteRemovedRef.current(strId);
+    aiHistoryRef.current = jsNext.history;
+    setBAiOverlay(jsNext.history.current.size > 0);
+  }, []);
+
+  const fnResetAiOverlayState = useCallback(() => {
+    // 只有 undo/redo 历史也被清空时，才能丢弃 AI tombstone；否则撤销可能把
+    // 无来源的 AI 事件重新带回 events，并被当作普通人工事件保存/提交。
+    aiHistoryRef.current = resetAiOverlayHistory();
+    aiSourcesRef.current = [];
+    reviewRequiredRef.current = [];
+    undoRef.current = [];
+    redoRef.current = [];
+    gesturePushedRef.current = false;
+    setUndoDepth(0);
+    setRedoDepth(0);
+    setSelectedId(null);
+    setBAiOverlay(false);
+    aiResetRef.current();
+  }, []);
+
+  const fnClearAiOverlay = useCallback(() => {
+    // 租约丢失时只移除当前可见 overlay，保留 known tombstone：undo/redo 栈尚未清空，
+    // 若之后恢复同一事件，fnSyncAiOverlayIds 仍能识别它，继续从 saver 过滤并阻止提交。
+    const known = aiHistoryRef.current.known;
+    if (known.size > 0) {
+      setEvents((prev) => prev.filter((event) => !known.has(event.event_id)));
+    }
+    aiHistoryRef.current = clearCurrentAiOverlay(aiHistoryRef.current);
+    setBAiOverlay(false);
+    aiResetRef.current();
+  }, []);
 
   const { episodes, meta, frames, durationUs } =
     usePreviewIndex(api, status, episode, packageId, version, setError);
@@ -212,10 +332,13 @@ export function useAnnotationWorkspace({
       async (vEvents: AnnotationEvent[], vEpisode: AnnotationEpisodeRecord | null,
              nExpected: number) => {
         if (leaseToken === null) throw new Error("尚未领取该 episode");
-        return api.saveAnnotationDraft(packageId, episode, leaseToken, nExpected, vEvents,
-                                       vEpisode);
+        const jsSaved = await api.saveAnnotationDraft(
+          packageId, episode, leaseToken, nExpected, vEvents, vEpisode);
+        // 每次 PUT 都刷新服务端权威来源与 review_required；提交前用 flush 后的值。
+        fnTrackAiProvenance(jsSaved);
+        return jsSaved;
       },
-      [api, episode, leaseToken, packageId],
+      [api, episode, fnTrackAiProvenance, leaseToken, packageId],
     ),
     useCallback((strMessage: string, strCode: string) => {
       // 两种 409 都清空租约并转只读，但提示文案必须区分，避免"租约过期"被报成
@@ -235,6 +358,7 @@ export function useAnnotationWorkspace({
   // 成功领取后重置编辑会话（有草稿用草稿；没有则用服务端按最新已发布 JSONL 初始化的事件列表）。
   applyClaimRef.current = (claim) => {
     readGenerationRef.current += 1;
+    fnResetAiOverlayState();
     setBasePublishedVersion(claim.episode_published_version);
     setReadError(null);
     publishedRef.current = false;
@@ -247,8 +371,16 @@ export function useAnnotationWorkspace({
     resetSaver(claim.draft_revision, null);
     setEvents(sortEvents(cloneEvents(claim.draft ?? [])));
     setEpisodeRecord(claim.episode ?? null);
+    fnTrackAiProvenance(claim);
     setSubmitState({ kind: "idle" });
   };
+
+  // 租约失效：AI overlay 不是持久化事实，离开当前编辑权即丢弃；迟到的任务结果也
+  // 由 AI hook 的 identity 检查丢弃。
+  useEffect(() => {
+    if (bHasLease) return;
+    fnClearAiOverlay();
+  }, [bHasLease, fnClearAiOverlay]);
 
   // 释放租约与离开守卫都要读最新的客户端与保存器，但释放/守卫的生命周期不能
   // 跟着它们重建（见下方两个 effect 的说明）。
@@ -273,6 +405,8 @@ export function useAnnotationWorkspace({
     clearLease();
     setSelectedId(null);
     setEvents([]);
+    fnResetAiOverlayState();
+    setNLocalEditGeneration((n) => n + 1);
     setEpisodeRecord(null);
     setHolder(null);
     setReadOnlyReason(null);
@@ -288,7 +422,7 @@ export function useAnnotationWorkspace({
     // 上一个 episode 的审核意图键不得带到新一集（键含随机段，但意图语义已变）。
     resetReview();
     resetSaver(0, null);
-  }, [packageId, version, episode, resetSaver, resetReview, clearLease]);
+  }, [packageId, version, episode, fnResetAiOverlayState, resetSaver, resetReview, clearLease]);
 
   // 只读视图（§5/§7）：未持有领取时按指定版本读取该 episode 的已发布事件与领取者。
   //
@@ -309,8 +443,10 @@ export function useAnnotationWorkspace({
         if (!alive || nReadGeneration !== readGenerationRef.current) return;
         if (!bKeepLocalEdits) {
           setEvents(sortEvents(cloneEvents(view.events ?? [])));
+          fnResetAiOverlayState();
           setEpisodeRecord(view.episode ?? null);
         }
+        fnTrackAiProvenance(view);
         setReadError(null);
         setBasePublishedVersion(view.published_version ?? 0);
         const optLease = view.lease;
@@ -327,7 +463,8 @@ export function useAnnotationWorkspace({
     return () => {
       alive = false;
     };
-  }, [api, packageId, version, episode, bHasLease, status?.enabled]);
+  }, [api, packageId, version, episode, bHasLease, status?.enabled, fnResetAiOverlayState,
+      fnTrackAiProvenance]);
 
   // 提交锁期间的可编辑判断：state 用于渲染禁用，ref 用于事件回调内同步判定。
   // state 更新要等下一次渲染，拦不住同一 tick 内的第二次调用。
@@ -365,9 +502,15 @@ export function useAnnotationWorkspace({
         if (redoRef.current.length > 0) { redoRef.current = []; setRedoDepth(0); }
       }
       setEvents(sorted);
-      saver.markDirty(sorted, episodeRecord);
+      fnSyncAiOverlayIds(sorted);
+      setNLocalEditGeneration((n) => n + 1);
+      // AI overlay 事件不能当作普通人工事件写入草稿：现有 PUT 没有 ai_sources。
+      saver.markDirty(
+        sorted.filter((event) => !aiHistoryRef.current.current.has(event.event_id)),
+        episodeRecord,
+      );
     },
-    [bBlockedFromEditing, episodeRecord, events, saver],
+    [bBlockedFromEditing, episodeRecord, events, fnSyncAiOverlayIds, saver],
   );
 
   // episode 记录变更（§11.1）：与事件共用草稿自动保存。
@@ -378,7 +521,11 @@ export function useAnnotationWorkspace({
       if (bBlockedFromEditing()) return;
       const next = { ...(episodeRecord ?? {}), ...patch };
       setEpisodeRecord(next);
-      saver.markDirty(events, next);
+      setNLocalEditGeneration((n) => n + 1);
+      saver.markDirty(
+        events.filter((event) => !aiHistoryRef.current.current.has(event.event_id)),
+        next,
+      );
     },
     [bBlockedFromEditing, episodeRecord, events, saver],
   );
@@ -395,8 +542,13 @@ export function useAnnotationWorkspace({
     if (redoRef.current.length > 100) redoRef.current.shift();
     setRedoDepth(redoRef.current.length);
     setEvents(prev);
-    saver.markDirty(prev, episodeRecord);
-  }, [bBlockedFromEditing, episodeRecord, events, saver]);
+    fnSyncAiOverlayIds(prev);
+    setNLocalEditGeneration((n) => n + 1);
+    saver.markDirty(
+      prev.filter((event) => !aiHistoryRef.current.current.has(event.event_id)),
+      episodeRecord,
+    );
+  }, [bBlockedFromEditing, episodeRecord, events, fnSyncAiOverlayIds, saver]);
 
   const redo = useCallback(() => {
     if (bBlockedFromEditing()) return;
@@ -408,8 +560,107 @@ export function useAnnotationWorkspace({
     if (undoRef.current.length > 100) undoRef.current.shift();
     setUndoDepth(undoRef.current.length);
     setEvents(next);
-    saver.markDirty(next, episodeRecord);
-  }, [bBlockedFromEditing, episodeRecord, events, saver]);
+    fnSyncAiOverlayIds(next);
+    setNLocalEditGeneration((n) => n + 1);
+    saver.markDirty(
+      next.filter((event) => !aiHistoryRef.current.current.has(event.event_id)),
+      episodeRecord,
+    );
+  }, [bBlockedFromEditing, episodeRecord, events, fnSyncAiOverlayIds, saver]);
+
+  // AI 结果合入当前本地草稿的可见 overlay。它进入同一 events 列表，因此原生编辑/
+  // 删除/撤销都可用；但 saver 会过滤它、提交会阻止，避免把无 ai_sources 的盒子
+  // 当成普通人工事件持久化/发布。
+  const applyAiOverlay = useCallback((vEvents: readonly AnnotationEvent[]) => {
+    if (vEvents.length === 0) return true;
+    if (bBlockedFromEditing()) return false;
+    const current = eventsRef.current;
+    if (vEvents.some((event) => current.some((item) => item.event_id === event.event_id))) {
+      return false;
+    }
+    const sorted = sortEvents([...current, ...vEvents]);
+    undoRef.current.push(current);
+    if (undoRef.current.length > 100) undoRef.current.shift();
+    setUndoDepth(undoRef.current.length);
+    if (redoRef.current.length > 0) {
+      redoRef.current = [];
+      setRedoDepth(0);
+    }
+    aiHistoryRef.current = addAiOverlayIds(
+      aiHistoryRef.current, vEvents.map((event) => event.event_id));
+    setEvents(sorted);
+    fnSyncAiOverlayIds(sorted);
+    return true;
+  }, [bBlockedFromEditing, fnSyncAiOverlayIds]);
+
+  // 生产导入（capability.draft_import_enabled）：服务端按稳定 suggestion_id 原子写入
+  // 当前草稿。只在“有租约 + 无未保存草稿 + 无本地 AI overlay”时进行，并用现有 saver
+  // 的精确修订号；成功后以服务端返回的完整草稿/来源覆盖本地，不发送浏览器拼出的
+  // 事件或来源。失败/会话切换绝不触碰人工草稿。
+  const importAiOnServer = useCallback(async (
+    jsRequest: AiServerImportRequest,
+  ): Promise<AiServerImportOutcome> => {
+    if (!bHasLease || leaseToken === null) {
+      return { ok: false, reason: "当前没有 episode 编辑租约" };
+    }
+    if (submitLockRef.current || isEditingFrozen()) {
+      return { ok: false, reason: "当前正在提交或导航，暂不能导入 AI 结果" };
+    }
+    if (saver.hasPending) {
+      return { ok: false, reason: "草稿还有未保存的修改，请先保存后再导入 AI 结果" };
+    }
+    // 本地无来源 AI 盒子不能混入服务端权威草稿（否则会丢失或变成无来源事实）。
+    if (aiHistoryRef.current.known.size > 0) {
+      return { ok: false, reason: "当前页仍有本地 AI 盒子，不能混入服务端导入" };
+    }
+    const nGen = nEditGenRef.current;
+    const strLease = leaseToken;
+    const nExpectedRevision = saver.revision;
+    // 导入期间冻结编辑：避免人工在服务端事务与本地覆盖之间插入新改动。
+    const releaseFrozen = lockEditingFrozen();
+    try {
+      const jsRes = await api.importAnnotationAiSuggestions(
+        packageId, episode, strLease, nExpectedRevision, jsRequest.taskId,
+        jsRequest.suggestionIds, makeEventId(),
+      );
+      if (nGen !== nEditGenRef.current || leaseTokenLiveRef.current !== strLease ||
+          !bHasLeaseLiveRef.current) {
+        return { ok: false, reason: "导入返回前编辑会话或租约已变化，未写回本地草稿" };
+      }
+      if (!Array.isArray(jsRes.events) || !Array.isArray(jsRes.ai_sources) ||
+          !Array.isArray(jsRes.imported_ids) || !Number.isSafeInteger(jsRes.draft_revision)) {
+        return { ok: false, reason: "服务端导入响应缺少完整草稿/来源/修订号" };
+      }
+      const vNext = sortEvents(cloneEvents(jsRes.events));
+      // 服务端已写入完整草稿：以它替换本地内容，并把撤销基线设为导入前内容。
+      undoRef.current.push(eventsRef.current);
+      if (undoRef.current.length > 100) undoRef.current.shift();
+      setUndoDepth(undoRef.current.length);
+      redoRef.current = [];
+      setRedoDepth(0);
+      gesturePushedRef.current = false;
+      // 从此这些事件是普通草稿事件（来源已持久化）：不再过滤保存、不再阻止提交。
+      aiHistoryRef.current = resetAiOverlayHistory();
+      setBAiOverlay(false);
+      setEvents(vNext);
+      resetSaver(jsRes.draft_revision, null);
+      fnTrackAiProvenance(jsRes);
+      setNLocalEditGeneration((n) => n + 1);
+      return {
+        ok: true,
+        draftRevision: jsRes.draft_revision,
+        importedIds: jsRes.imported_ids,
+        events: jsRes.events,
+        sources: jsRes.ai_sources,
+      };
+    } catch (err) {
+      // 失败路径不 setEvents / 不 resetSaver：保留原人工草稿与修订号。
+      return { ok: false, reason: describeApiError(err) };
+    } finally {
+      releaseFrozen();
+    }
+  }, [api, bHasLease, episode, fnTrackAiProvenance, leaseToken, packageId, resetSaver,
+      saver.hasPending, saver.revision]);
 
   // ---- 播放与定位 ----
   // 播放与定位统一经 CameraGrid 的句柄调用，复用网格内部一致的一套实现：playAll
@@ -573,20 +824,29 @@ export function useAnnotationWorkspace({
           return false;
         }
       }
+      if (aiHistoryRef.current.current.size > 0) {
+        const bDiscard = await confirmation.request(
+          "AI 草稿尚未持久化来源，离开会丢弃这些 AI 盒子。确定放弃并离开吗？",
+        );
+        if (!bDiscard) {
+          setNote("已取消离开：AI 盒子仍保留在本页。");
+          return false;
+        }
+      }
       return bLeave;
     });
     return () => setNavigationGuard(null);
   }, []);
 
   useEffect(() => {
-    if (!bAuxDirty || typeof window.addEventListener !== "function") return;
+    if ((!bAuxDirty && !bAiOverlay) || typeof window.addEventListener !== "function") return;
     const fnBeforeUnload = (evtUnload: BeforeUnloadEvent) => {
       evtUnload.preventDefault();
       evtUnload.returnValue = "";
     };
     window.addEventListener("beforeunload", fnBeforeUnload);
     return () => window.removeEventListener("beforeunload", fnBeforeUnload);
-  }, [bAuxDirty]);
+  }, [bAuxDirty, bAiOverlay]);
 
   // ---- 提交（§6：提交前必须等待最后一次保存确认）----
   // reviewContext 非空时用于审核修正提交（C-2：ADJUST/RELABEL 走 submit 的 review）。
@@ -603,6 +863,12 @@ export function useAnnotationWorkspace({
     // 导航冻结期间不得开启新提交：否则导航事务等待保存时又插入一次提交。
     // 提交在途由 submitLockRef 拦截（上一行），故此处只需拦导航过渡的冻结。
     if (isEditingFrozen()) return false;
+    // 现有 draft PUT 没有 ai_sources：AI overlay 盒子不能当作普通人工事件进入正式
+    // 提交/审核。来源写入 seam 落地前，先要求删除或等待。
+    if (aiHistoryRef.current.current.size > 0) {
+      setNote("AI 草稿尚未持久化来源（ai_sources/event_id），不能提交；请先删除 AI 盒子或等待 provenance 写入能力。");
+      return false;
+    }
     submitLockRef.current = true;
     setBSubmitting(true);
     // 把提交在途也纳入 navGuard 冻结来源，使"导航事务在途"与"提交在途"
@@ -640,9 +906,53 @@ export function useAnnotationWorkspace({
       try {
         // flush 会持续保存到本代际 pending 清空，期间编辑入口已被锁拦截，
         // 因此提交的 revision 精确对应冻结的内容。
-        const nRevision = await saver.flush();
+        let nRevision = await saver.flush();
         // 异步返回后校验代际：期间切换了 episode/版本则丢弃结果。
         if (nGen !== nEditGenRef.current) return false;
+        // 服务端在每次 PUT 返回当前修订仍缺人工理由的 AI 来源事件。只在明确提交时
+        // 收集理由：为每个 review_required 事件填一条有界 UTF-8 理由，并用同一
+        // expected_revision 保存后再走原有提交；取消/失败都不自动提交。
+        const vReviewRequired = reviewRequiredRef.current.filter((strId) =>
+          events.some((event) => event.event_id === strId));
+        if (vReviewRequired.length > 0) {
+          const jsReasons: Record<string, string> = {};
+          for (const strEventId of vReviewRequired) {
+            const optEvent = events.find((event) => event.event_id === strEventId);
+            const strLabel = optEvent?.label_name ?? optEvent?.label_id ?? strEventId;
+            const strReason = promptAiEditReason(strLabel);
+            if (strReason === null) {
+              setNote("已取消提交：AI 来源事件的修改理由未填写。草稿保留，不会自动提交。");
+              setSubmitState({ kind: "idle" });
+              return false;
+            }
+            jsReasons[strEventId] = strReason;
+          }
+          try {
+            const jsReasonSaved = await api.saveAnnotationDraft(
+              packageId, episode, strLease, nRevision, events, episodeRecord, jsReasons);
+            if (nGen !== nEditGenRef.current) return false;
+            // 理由保存也是一次正常草稿 PUT：始终对齐 saver 修订号，避免后续保存冲突。
+            nRevision = jsReasonSaved.draft_revision;
+            saver.reset(nRevision);
+            fnTrackAiProvenance(jsReasonSaved);
+            const vStillRequired = (jsReasonSaved.review_required_event_ids ?? []).filter(
+              (strId) => events.some((event) => event.event_id === strId));
+            if (vStillRequired.length > 0) {
+              setNote("提交被拒：仍有 AI 来源事件缺少有效的修改理由，草稿已保留。");
+              setSubmitState({ kind: "idle" });
+              return false;
+            }
+          } catch (errReason) {
+            if (nGen !== nEditGenRef.current) return false;
+            if (errReason instanceof SpApiError && errReason.status === 409) {
+              const strReason = errReason.code === "lease_conflict"
+                ? `编辑权已失效（租约过期或被接管）：${errReason.message}。请重新领取该 episode。`
+                : `草稿修订号冲突：${errReason.message}。请重新领取该 episode。`;
+              clearLeaseRef.current(strReason);
+            }
+            throw errReason;
+          }
+        }
         const res = await api.submitAnnotation(
           packageId, episode, strLease, nRevision, basePublishedVersion,
           undefined, optReview as never,
@@ -694,11 +1004,22 @@ export function useAnnotationWorkspace({
       }
     }
   }, [api, basePublishedVersion, bHasLease, durationUs, episode, episodeRecord, events,
-      leaseToken, packageId, saver]);
+      fnTrackAiProvenance, leaseToken, packageId, saver]);
 
   // 提交入口：把在途提交 Promise 暴露给导航守卫（submitPromiseRef），守卫 flush 前
   // 先 await 它，保证提交完成前不卸载页面、不释放租约。Promise 在同一 tick 内同步
   // 登记，守卫随后触发的导航一定等得到它；提交结束或被拒后清空。
+  // AI overlay 不能进入正式审核：与提交一样，来源写入 seam 落地前先要求删除。
+  const doReviewSafe = useCallback(async (
+    jsReview: Parameters<typeof doReview>[0],
+  ) => {
+    if (aiHistoryRef.current.current.size > 0) {
+      setNote("AI 草稿尚未持久化来源（ai_sources/event_id），不能提交审核；请先删除 AI 盒子或等待 provenance 写入能力。");
+      return;
+    }
+    return doReview(jsReview);
+  }, [doReview, setNote]);
+
   const doSubmit = useCallback(async (
     optReview?: { decision: "ADJUST" | "RELABEL"; adjust_basis?: "visual" | "evidence" | "other";
                   reason?: string; rule_ids?: string[]; qc_ref?: unknown },
@@ -770,6 +1091,29 @@ export function useAnnotationWorkspace({
   // 同一 tick 内的调用。
   const bUiEditable = bEditable && !bSubmitting && !bNavFrozen;
 
+  const ai = useAiAnnotationRun({
+    api,
+    context: {
+      projectId: strProjectId,
+      packageId,
+      version,
+      sourceVersion: status?.source_version ?? version,
+      episode,
+      durationUs,
+      labels,
+      events,
+      leaseToken,
+      bHasLease,
+      bEditable: bEditable && !bSubmitting && !bNavFrozen,
+      localEditGeneration: nLocalEditGeneration,
+      basePublishedVersion,
+    },
+    fnApplyOverlay: applyAiOverlay,
+    fnServerImport: importAiOnServer,
+    fnNotify: setNote,
+  });
+  aiResetRef.current = ai.reset;
+  aiNoteRemovedRef.current = ai.noteOverlayRemoved;
 
   return {
     quality,
@@ -823,7 +1167,7 @@ export function useAnnotationWorkspace({
     cameraRef,
     seekTo,
     doClaim,
-    doReview,
+    doReview: doReviewSafe,
     doSubmit,
     doPrepare,
     saveLabels,
@@ -834,5 +1178,6 @@ export function useAnnotationWorkspace({
     bUiEditable,
     setAuxDirty,
     readError: strReadError,
+    ai,
   };
 }

@@ -11,6 +11,7 @@
 #include "engine/distributed_engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 #include "common/metrics.h"
 #include "common/textutil.h"
 #include "common/timeutil.h"
+#include "engine/ai_worker_credential.h"
 #include "engine/command.h"
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
@@ -47,6 +49,32 @@ engine::EngineResult authError(int nStatus, const std::string &strCode,
         jsError["audit"] = jsAudit;
     }
     return {nStatus, {{"error", jsError}}};
+}
+
+// 专用 AI Worker 会话的最小 200 形状：
+//   - 固定 session_kind=ai_worker、scope=ai.execute；
+//   - 只带 pin 定的用户/项目，permissions 显式为空、projects 为空（无通用项目权限）；
+//   - can_write=true 仅用于让白名单路由通过写前置判断，实际权限仍由专用范围闸门与
+//     引擎将来的 issuance/check 决定；
+//   - 不返回普通会话的项目列表、CSRF 或任何令牌/摘要原文，也不触发 last_seen 续期。
+Json aiWorkerSessionJson(const ai::AiWorkerCredentialSnapshot &snapshot,
+                         const std::string &strSessionDigest) {
+    return Json{
+        {"user_id", snapshot.m_strUserId},
+        {"username", std::string()},
+        {"display_name", std::string()},
+        {"admin", false},
+        {"project_id", snapshot.m_strProjectId},
+        {"can_write", true},
+        {"permissions", Json::array()},
+        {"session_kind", snapshot.m_strSessionKind},
+        {"scope", snapshot.m_strScope},
+        {"csrf_digest", std::string()},
+        {"expires_at",
+         formatRfc3339(
+             TimePoint(std::chrono::milliseconds(snapshot.m_i64ExpiresAtMs)))},
+        {"projects", Json::array()},
+        {"session_fingerprint", sp::shortFingerprint(strSessionDigest)}};
 }
 
 }  // namespace
@@ -212,17 +240,25 @@ EngineResult DistributedEngine::webLogin(const std::string &strUsername,
     }
 
 
-    const int nAbsoluteSeconds = strClient == "browser"
-                                     ? m_config.m_nWebSessionAbsoluteSeconds
-                                     : m_config.m_nWebProgramSessionSeconds;
     const std::string strSessionPlain = sp::randomSessionToken();
     const std::string strSessionDigest = sp::tokenDigest(strSessionPlain);
     const std::string strCsrfPlain = sp::randomCsrfToken();
     const std::string strCsrfDigest = sp::tokenDigest(strCsrfPlain);
     // - 会话时间戳由 Leader 取值后写入命令；apply 只读取，不读本机时钟。
+    //
+    // - 期限按会话类别分开表达（docs/ui-username-password-auth-design.md §3.4）：
+    //   程序会话仍是"创建时刻 + WEB_PROGRAM_SESSION_SECONDS"的短期绝对期限；
+    //   浏览器会话不设闲置/绝对租约——登录后只要账号未禁用/撤销、会话未登出、
+    //   未被撤销水位覆盖就长期有效，失效只由 401 撤销判定给出。
+    // - 浏览器记录写 0 表示"无绝对期限"，不是"已过期"：webSession 的过期判断
+    //   只对程序会话成立，0 若被当成过去时刻会让每个浏览器会话在下次请求即失效。
+    // - WEB_SESSION_ABSOLUTE_SECONDS/WEB_SESSION_IDLE_SECONDS 仍写入 Cookie 的
+    //   Max-Age（见 ApiService::handleAuthLogin），本函数不再读取它们。
     const int64_t i64CreatedAtMs = epochMsNow();
     const int64_t i64ExpiresAtMs =
-        i64CreatedAtMs + static_cast<int64_t>(nAbsoluteSeconds) * 1000;
+        strClient == "browser"
+            ? int64_t{0}
+            : i64CreatedAtMs + static_cast<int64_t>(m_config.m_nWebProgramSessionSeconds) * 1000;
     // - §8.3：清零失败计数必须在建立会话之前完成
     // 限流窗口记录与用户记录里的连续失败计数/锁定截止时间由一条原子命令（一个WriteBatch）清理
     // 清理未成功提交即返回 503
@@ -259,7 +295,7 @@ EngineResult DistributedEngine::webLogin(const std::string &strUsername,
     record.m_strUserId = optUser->m_strUserId;
     record.m_strKind = strClient;
     record.m_strScope = "metadata,transfer";
-    record.i64AbsoluteExpiresMs = i64ExpiresAtMs;
+    record.i64AbsoluteExpiresMs = i64ExpiresAtMs;  // 浏览器为 0：无绝对期限。
     Json jsSession = webSessionJson(record, *optUser);
     Json jsOut = {{"user",
                    {{"id", optUser->m_strUserId},
@@ -278,6 +314,26 @@ EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
                                            const std::string &strProjectId) {
     if (!ensureFreshRead()) {
         return authError(503, "service_unavailable", "元数据未跟上 Leader，请重试");
+    }
+    const int64_t i64Now = epochMsNow();
+    // 专用 AI Worker 凭据优先于普通会话读取：
+    //   - kAbsent 才继续普通 web-session（普通用户与既有隔离路径不变）；
+    //   - 已识别键的任何失败都是终态，绝不回落到普通会话/旧令牌；
+    //   - kValid 直接返回最小专用形状，不写 last_seen、不续期、不建通用项目权限。
+    const ai::AiWorkerCredentialResolution workerCredential =
+        ai::resolveAiWorkerCredential(*m_meta, strSessionDigest, i64Now);
+    if (workerCredential.m_eStatus == ai::AiWorkerCredentialStatus::kValid) {
+        if (!strProjectId.empty()) {
+            return authError(403, "forbidden", "专用会话不接受请求项目覆盖");
+        }
+        return {200, aiWorkerSessionJson(workerCredential.m_snapshot, strSessionDigest)};
+    }
+    if (workerCredential.m_eStatus == ai::AiWorkerCredentialStatus::kDenied) {
+        if (workerCredential.m_strCode == ai::kAiWorkerCredentialCodeStorageError) {
+            return authError(503, "service_unavailable", "会话元数据读取失败，请重试");
+        }
+        // 终态 generic 403：损坏/撤销/账户不符统一，不泄露具体状态。
+        return authError(403, "forbidden", "专用会话无效");
     }
     const auto optRaw = m_meta->getGeneric(MetaState::cfMeta(), keyWebSession(strSessionDigest));
     if (!optRaw.has_value()) {
@@ -299,15 +355,19 @@ EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
     if (sessionCredentialRevoked(*optSession)) {
         return authError(401, "unauthorized", "会话无效");
     }
-    const int64_t i64Now = epochMsNow();
-    const bool bAbsoluteExpired = optSession->i64AbsoluteExpiresMs <= i64Now;
-    if (bAbsoluteExpired ||
-        i64Now - optSession->i64LastSeenAtMs >
-            static_cast<int64_t>(m_config.m_nWebSessionIdleSeconds) * 1000) {
-        // - 过期类型只进审计（§8.5）：客户端只需知道"请重新登录"。
-        return authError(401, "session_expired", "会话已过期，请重新登录",
-                         {{"reason", "session_expired"},
-                          {"expiry", bAbsoluteExpired ? "absolute" : "idle"}});
+    // - 闲置/绝对过期只对程序会话生效：浏览器会话不按时间租约过期（见 webLogin 的
+    //   期限说明），否则一次闲置或一个固定的绝对期限就会把"登录后长期有效"推翻。
+    // - 浏览器会话仍受上面的撤销判定（会话撤销、用户禁用/撤销、撤销水位）约束。
+    if (optSession->m_strKind != "browser") {
+        const bool bAbsoluteExpired = optSession->i64AbsoluteExpiresMs <= i64Now;
+        if (bAbsoluteExpired ||
+            i64Now - optSession->i64LastSeenAtMs >
+                static_cast<int64_t>(m_config.m_nWebSessionIdleSeconds) * 1000) {
+            // - 过期类型只进审计（§8.5）：客户端只需知道"请重新登录"。
+            return authError(401, "session_expired", "会话已过期，请重新登录",
+                             {{"reason", "session_expired"},
+                              {"expiry", bAbsoluteExpired ? "absolute" : "idle"}});
+        }
     }
     const auto optUser = loadUserById(optSession->m_strUserId);
     if (!optUser.has_value() || optUser->m_bDisabled) {

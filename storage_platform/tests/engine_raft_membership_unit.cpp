@@ -188,6 +188,107 @@ void testRaftMembershipChange(const fs::path &pathRoot) {
     log.close();
 }
 
+// 旧内联快照 → 成员提升已提交 → 未生成新快照即重启：快照携带的历史配置不得回退
+// 已提交的投票集。重启后保留提升后的 voters/learners，并能接受该新 Leader 的合法复制。
+// 判别性：撤销“快照配置基线 + 保留配置后缀重建”后，重启会把 voters 回退到快照时的两节点、
+// node-3 重新变成 learner，随后 node-3 的 AppendEntries 被 isVoter 拒绝。
+void testRaftRestartKeepsNewerCommittedConfAfterInlineSnapshot(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathNode = pathRoot / "raft-snapshot-conf-restart";
+    fs::remove_all(pathNode);
+    sp::Config config = makeEngineConfig(pathNode);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1", "node-2"};
+    config.m_u64SnapshotThreshold = 1;
+    config.m_u64SnapshotMinIntervalMs = 0;
+
+    ControlledTransport transport;
+    RaftNode node(config, "node-1", &transport,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  []() { return std::string(R"({"format":2,"data":{}})"); },
+                  [](const std::string &) { return true; });
+    node.start();
+    for (int nWaited = 0; nWaited < 6000 && !node.isLeader(); nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(node.isLeader(), "快照后成员重启：两节点选出 Leader");
+    (void)node.propose("{\"op\":\"test\"}");
+    for (int nWaited = 0; nWaited < 6000 && node.appliedIndex() == 0; nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(node.appliedIndex() > 0, "快照后成员重启：已有已应用条目");
+    check(node.maybeSnapshot(), "快照后成员重启：在成员变更前生成旧内联快照");
+    const uint64_t u64SnapshotIndex = node.snapshotIndexForTest();
+    check(u64SnapshotIndex > 0, "快照后成员重启：快照边界已推进");
+
+    const auto waitConf = [&](const auto &fnPred) {
+        for (int nWaited = 0; nWaited < 6000; nWaited += 20) {
+            if (fnPred()) return true;
+            node.tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return fnPred();
+    };
+    std::string strError;
+    check(node.proposeMembership({"node-1", "node-2"}, {"node-3"}, strError).has_value(),
+          "快照后成员重启：加入 learner node-3（错误: " + strError + "）");
+    check(waitConf([&] { return node.committedConf().m_vLearners.size() == 1; }),
+          "快照后成员重启：learner 配置已提交");
+    check(waitConf([&] {
+              return node.matchIndexForTest("node-3") >=
+                     node.committedConf().m_u64CommittedIndex;
+          }),
+          "快照后成员重启：promote 前 learner 已追平");
+    check(node.proposeMembership({"node-1", "node-2", "node-3"}, {}, strError).has_value(),
+          "快照后成员重启：提升 node-3 为投票者");
+    check(waitConf([&] { return node.committedConf().m_vVoters.size() == 3; }),
+          "快照后成员重启：提升后的配置已提交");
+    const RaftConfState confBeforeRestart = node.committedConf();
+    check(confBeforeRestart.m_u64ConfIndex > u64SnapshotIndex,
+          "快照后成员重启：已提交配置索引晚于旧快照边界");
+    node.stop();
+
+    // 重启：旧快照仍携带 {node-1,node-2}+learner 之前的配置；持久化 conf 才是权威。
+    RaftNode recovered(config, "node-1", nullptr,
+                       [](uint64_t, const std::string &) { return std::string("{}"); },
+                       []() { return std::string(R"({"format":2,"data":{}})"); },
+                       [](const std::string &) { return true; });
+    recovered.start();
+    const RaftConfState confRecovered = recovered.committedConf();
+    check(confRecovered.m_u64ConfIndex == confBeforeRestart.m_u64ConfIndex &&
+              confRecovered.m_u64CommittedIndex == confBeforeRestart.m_u64CommittedIndex,
+          "快照后成员重启：重启保留更新的已提交配置索引");
+    check(confRecovered.m_vVoters ==
+              std::vector<std::string>({"node-1", "node-2", "node-3"}),
+          "快照后成员重启：重启后投票集不回退到旧快照");
+    check(confRecovered.m_vLearners.empty(),
+          "快照后成员重启：重启后 node-3 不再是 learner");
+    check(recovered.snapshotIndexForTest() == u64SnapshotIndex,
+          "快照后成员重启：重启未形成新快照");
+    // 合法新 Leader（node-3）的复制必须被接受；旧投票集下 node-3 仍是 learner，会被拒绝。
+    AppendEntriesArgs args;
+    args.m_u64Term = recovered.currentTerm() + 1;
+    args.m_strLeaderId = "node-3";
+    args.m_u64PrevLogIndex = recovered.lastLogIndexForTest();
+    args.m_u64PrevLogTerm = recovered.lastLogTermForTest();
+    args.m_u64LeaderCommit = recovered.lastLogIndexForTest();
+    const auto optReply = recovered.handleAppendEntries(args);
+    check(optReply.has_value() && optReply->m_bSuccess,
+          "快照后成员重启：接受提升后新 Leader 的合法 AppendEntries");
+    recovered.stop();
+    {
+        RaftLog log(config, "node-1");
+        log.openReadOnly();
+        const RaftConfState confOnDisk = log.confState();
+        check(confOnDisk.m_u64ConfIndex == confBeforeRestart.m_u64ConfIndex &&
+                  confOnDisk.m_vVoters == confBeforeRestart.m_vVoters,
+              "快照后成员重启：磁盘 conf 未被旧快照配置覆盖");
+        log.close();
+    }
+}
+
 // P3-1 W3（A12）：learner 未追平不得升票。promote 之前必须以 Leader 侧可观测的
 // matchIndex 证明目标已复制到"已提交配置的索引"；未达时拒绝且不改配置。
 // 判别性：去掉 proposeMembership 的追平检查后，本用例的"未追平 promote 被拒"断言失败
@@ -2511,6 +2612,7 @@ int runEngineRaftMembershipUnitTests(const fs::path &pathRoot) {
     testMembershipCatchupHardExit(pathRoot);
     testMembershipCatchupMultipleConfigurations(pathRoot);
     testRaftMembershipChange(pathRoot);
+    testRaftRestartKeepsNewerCommittedConfAfterInlineSnapshot(pathRoot);
     testRaftMembershipRejectsCompoundChange(pathRoot);
     testRaftMembershipPromoteRequiresCatchUp(pathRoot);
     testMembershipChangeRequiresAllVotersNewVersion(pathRoot);

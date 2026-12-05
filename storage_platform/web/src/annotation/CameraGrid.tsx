@@ -10,7 +10,7 @@
  * - 布局：1 路全幅、2 路并排、3 路主画面 + 两路辅助，分隔条可拖动。
  */
 
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   forwardRef,
   memo,
@@ -81,6 +81,8 @@ const kSyncIntervalMs = 1500; // 校正周期（毫秒）
  * - onSeek 回报播放头（约 15Hz 节流，暂停时补报最后一帧）；onPlayingChange 回报
  *   播放状态；onAutoplayBlocked 回报被拒原因。
  * - focusedKey / onFocus：主画面选择，只影响焦点与主时钟来源。
+ * - extraControls：可选的附加动作槽，渲染在「播放」按钮旁（审核工作台用它放 AI 质检入口）；
+ *   不传就不渲染，标注工作台行为不变。
  */
 export const CameraGrid = memo(forwardRef<CameraGridHandle, {
   feeds: CameraFeed[];
@@ -92,6 +94,7 @@ export const CameraGrid = memo(forwardRef<CameraGridHandle, {
   onAutoplayBlocked: (strMessage: string) => void;
   focusedKey: string;
   onFocus: (strKey: string) => void;
+  extraControls?: ReactNode;
 }>(function CameraGrid({
   feeds,
   currentUs,
@@ -102,6 +105,7 @@ export const CameraGrid = memo(forwardRef<CameraGridHandle, {
   onAutoplayBlocked,
   focusedKey,
   onFocus,
+  extraControls,
 }, ref) {
   const mapRefs = useRef(new Map<string, HTMLVideoElement>());
   const [ready, setReady] = useState<Record<string, boolean>>({});
@@ -502,6 +506,7 @@ export const CameraGrid = memo(forwardRef<CameraGridHandle, {
         <button className="primary" onClick={togglePlay} disabled={feeds.length === 0}>
           {playing ? "暂停" : "播放"}
         </button>
+        {extraControls}
         <button
           type="button"
           aria-pressed={bFill}

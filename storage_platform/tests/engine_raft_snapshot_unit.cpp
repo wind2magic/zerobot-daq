@@ -1279,6 +1279,210 @@ void testRaftLegacySnapshotDoesNotBlockApply(const fs::path &pathRoot) {
     meta.close();
 }
 
+namespace {
+
+std::string raftConfPayloadForTest(const sp::engine::RaftConfState &conf) {
+    return sp::dumpJson(
+        {{"op", "raft_conf"},
+         {"cv", 4},
+         {"conf", sp::parseJsonStrict(sp::engine::encodeConfStateJson(conf), "conf")}});
+}
+
+std::string snapshotBodyWithConfForTest(const sp::engine::RaftConfState &conf) {
+    return sp::dumpJson(
+        {{"format", 2},
+         {"data", sp::Json::object()},
+         {"membership_conf",
+          sp::parseJsonStrict(sp::engine::encodeConfStateJson(conf), "conf")}});
+}
+
+sp::engine::RaftConfState confForTest(uint64_t u64ConfIndex, uint64_t u64CommittedIndex,
+                                      std::vector<std::string> vVoters) {
+    sp::engine::RaftConfState conf;
+    conf.m_bSeeded = true;
+    conf.m_u64ConfIndex = u64ConfIndex;
+    conf.m_u64CommittedIndex = u64CommittedIndex;
+    conf.m_vVoters = std::move(vVoters);
+    return conf;
+}
+
+}  // namespace
+
+// 在线安装/重启重入：快照同源保留的后缀配置必须在清标记/ACK/服务前重建，不能依赖
+// Leader 之后重发。覆盖“已有 pending 配置”和“已提交新配置”两种后缀。
+// 判别性：撤销共同完成入口的重建后，安装完成时 committed/active 仍是快照携带的旧 conf。
+void testRaftInstallRebuildsRetainedConfigSuffix(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const RaftConfState conf2 = confForTest(2, 2, {"node-1", "node-2"});
+    const RaftConfState conf4 = confForTest(4, 0, {"node-1", "node-2", "node-3"});
+    const std::string strConf2 = encodeConfStateJson(conf2);
+    const std::string strSnapshotBody = snapshotBodyWithConfForTest(conf2);
+
+    // (a) 在线安装：快照边界 3/term 1 与本地条目 3 同源，保留后缀条目 4（pending 配置）。
+    {
+        const fs::path pathNode = pathRoot / "raft-install-retained-pending";
+        fs::remove_all(pathNode);
+        sp::Config config = makeEngineConfig(pathNode);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1", "node-2", "node-3"};
+        {
+            RaftLog log(config, "node-1");
+            log.open();
+            check(log.seedConfState({"node-1", "node-2"}), "保留后缀：播种成功");
+            check(log.append({{1, 1, "cmd-1"},
+                              {1, 2, raftConfPayloadForTest(conf2)},
+                              {1, 3, "cmd-3"},
+                              {1, 4, raftConfPayloadForTest(conf4)},
+                              {1, 5, "cmd-5"}},
+                             2),
+                  "保留后缀：预置 commit=2、config@2、pending config@4");
+            check(log.saveConfState(conf2), "保留后缀：持久化 conf@2");
+            check(log.setLastApplied(2), "保留后缀：lastApplied=2");
+            log.close();
+        }
+        RaftNode node(config, "node-1", nullptr,
+                      [](uint64_t, const std::string &) { return std::string("{}"); },
+                      []() { return std::string(); },
+                      [](const std::string &) { return true; });
+        node.start();
+        check(node.snapshotIndexForTest() == 0, "保留后缀(在线)：安装前无快照");
+        check(node.committedConf().m_u64ConfIndex == 2,
+              "保留后缀(在线)：安装前 committed conf@2");
+        check(node.voters().size() == 3, "保留后缀(在线)：启动后 active 已含 node-3");
+        const uint64_t u64LastBefore = node.lastLogIndexForTest();
+        check(u64LastBefore >= 4, "保留后缀(在线)：条目 4 仍在日志中");
+        check(node.handleInstallSnapshot(1, "node-2", 3, 1, strSnapshotBody),
+              "保留后缀(在线)：同源快照安装成功");
+        check(!node.hasPendingInstallMarkerForTest(), "保留后缀(在线)：安装标记已清除");
+        check(node.snapshotIndexForTest() == 3, "保留后缀(在线)：快照边界=3");
+        check(node.lastLogIndexForTest() >= 4,
+              "保留后缀(在线)：安装保留后缀条目 4（last_index=" +
+                  std::to_string(node.lastLogIndexForTest()) + "）");
+        check(node.committedConf().m_u64ConfIndex == 2,
+              "保留后缀(在线)：条目不高于 durable commit 时仍为 committed conf@2");
+        check(node.voters() == std::vector<std::string>({"node-1", "node-2", "node-3"}),
+              "保留后缀(在线)：pending config@4 已重建为 active（voters=" +
+                  std::to_string(node.voters().size()) + " last_index=" +
+                  std::to_string(node.lastLogIndexForTest()) + "）");
+        check(node.handleInstallSnapshot(1, "node-2", 3, 1, strSnapshotBody),
+              "保留后缀(在线)：重试同一快照按过期 ACK 幂等");
+        check(node.voters() == std::vector<std::string>({"node-1", "node-2", "node-3"}),
+              "保留后缀(在线)：重试不丢失重建的 pending 配置（voters=" +
+                  std::to_string(node.voters().size()) + "）");
+
+        // 后续心跳提交 pending config@4：证明重建结果可继续推进而非停在旧 conf。
+        AppendEntriesArgs args;
+        args.m_u64Term = 1;
+        args.m_strLeaderId = "node-2";
+        args.m_u64PrevLogIndex = 4;
+        args.m_u64PrevLogTerm = 1;
+        args.m_u64LeaderCommit = 4;
+        const auto optReply = node.handleAppendEntries(args);
+        check(optReply.has_value() && optReply->m_bSuccess,
+              "保留后缀(在线)：心跳可提交 pending 配置");
+        check(node.committedConf().m_u64ConfIndex == 4,
+              "保留后缀(在线)：pending 配置提交后 committed conf@4");
+        node.stop();
+    }
+
+    // (b) 重启重入：安装标记在盘上，快照边界 3/term 1 保留已提交的 config@4。
+    {
+        const fs::path pathNode = pathRoot / "raft-install-retained-committed";
+        fs::remove_all(pathNode);
+        sp::Config config = makeEngineConfig(pathNode);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1", "node-2", "node-3"};
+        {
+            RaftLog log(config, "node-1");
+            log.open();
+            check(log.seedConfState({"node-1", "node-2"}), "保留后缀(重入)：播种成功");
+            check(log.append({{1, 1, "cmd-1"},
+                              {1, 2, raftConfPayloadForTest(conf2)},
+                              {1, 3, "cmd-3"},
+                              {1, 4, raftConfPayloadForTest(conf4)},
+                              {1, 5, "cmd-5"}},
+                             4),
+                  "保留后缀(重入)：预置 commit=4、config@4 已提交");
+            check(log.saveConfState(conf2), "保留后缀(重入)：持久化 conf@2");
+            check(log.setLastApplied(2), "保留后缀(重入)：lastApplied=2");
+            check(log.saveSnapshotForInstall(strSnapshotBody, 3, 1),
+                  "保留后缀(重入)：写入同源安装快照与标记");
+            log.close();
+        }
+        RaftNode node(config, "node-1", nullptr,
+                      [](uint64_t, const std::string &) { return std::string("{}"); },
+                      []() { return std::string(); },
+                      [](const std::string &) { return true; });
+        node.start();
+        check(!node.hasPendingInstallMarkerForTest(), "保留后缀(重入)：启动完成安装");
+        check(node.snapshotIndexForTest() == 3, "保留后缀(重入)：快照边界=3");
+        check(node.committedConf().m_u64ConfIndex == 4,
+              "保留后缀(重入)：已提交 config@4 从保留后缀重建（conf_index=" +
+                  std::to_string(node.committedConf().m_u64ConfIndex) + " last_index=" +
+                  std::to_string(node.lastLogIndexForTest()) + "）");
+        check(node.committedConf().m_vVoters ==
+                  std::vector<std::string>({"node-1", "node-2", "node-3"}),
+              "保留后缀(重入)：投票集含 node-3（voters=" +
+                  std::to_string(node.committedConf().m_vVoters.size()) + "）");
+        node.stop();
+    }
+}
+
+// 安装落盘前验证：快照 conf 比持久化已提交 conf 旧，且快照边界覆盖/丢弃承载它的条目时
+// 必须拒绝，不能先改写日志再按索引保留一个条目已消失的 conf。
+// 判别性：撤销预检查后，安装会推进 snapshot/丢弃后缀，committed conf 变成快照旧值。
+void testRaftInstallRejectsSnapshotConfThatWouldDropSuffix(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathNode = pathRoot / "raft-install-drop-conf";
+    fs::remove_all(pathNode);
+    sp::Config config = makeEngineConfig(pathNode);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1", "node-2", "node-3"};
+    const RaftConfState conf2 = confForTest(2, 2, {"node-1", "node-2"});
+    const RaftConfState conf4 = confForTest(4, 4, {"node-1", "node-2", "node-3"});
+    {
+        RaftLog log(config, "node-1");
+        log.open();
+        check(log.seedConfState({"node-1", "node-2"}), "丢弃后缀：播种成功");
+        check(log.append({{1, 1, "cmd-1"},
+                          {1, 2, raftConfPayloadForTest(conf2)},
+                          {1, 3, "cmd-3"},
+                          {1, 4, raftConfPayloadForTest(conf4)},
+                          {1, 5, "cmd-5"}},
+                         4),
+              "丢弃后缀：预置 commit=4、config@4 已提交");
+        check(log.saveConfState(conf4), "丢弃后缀：持久化 conf@4");
+        check(log.setLastApplied(4), "丢弃后缀：lastApplied=4");
+        log.close();
+    }
+    RaftNode node(config, "node-1", nullptr,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  []() { return std::string(); },
+                  [](const std::string &) { return true; });
+    node.start();
+    check(node.committedConf().m_u64ConfIndex == 4, "丢弃后缀：启动后 conf@4");
+    const uint64_t u64LastBefore = node.lastLogIndexForTest();
+    // 窄形状判据：committed_index 非 0 且不等于 conf_index 必须在落盘前拒绝（即使
+    // index/term 与本地后缀同源、否则会先写入一个无法完成的 pending）。
+    RaftConfState confBadShape = conf4;
+    confBadShape.m_u64CommittedIndex = 3;
+    check(!node.handleInstallSnapshot(1, "node-2", 5, 1,
+                                      snapshotBodyWithConfForTest(confBadShape)),
+          "丢弃后缀：committed_index 形状在落盘前被拒绝");
+    check(!node.hasPendingInstallMarkerForTest(), "丢弃后缀：形状拒绝后无安装标记");
+    check(node.snapshotIndexForTest() == 0, "丢弃后缀：形状拒绝后快照边界未推进");
+    check(node.lastLogIndexForTest() == u64LastBefore, "丢弃后缀：形状拒绝后日志未变");
+    check(node.committedConf().m_u64ConfIndex == 4, "丢弃后缀：形状拒绝后 conf@4 不变");
+    // 快照 5/term 2 与本地条目 5(term1) 不同源，安装本会丢弃全部后缀；快照 conf 仍为 @2。
+    check(!node.handleInstallSnapshot(2, "node-2", 5, 2, snapshotBodyWithConfForTest(conf2)),
+          "丢弃后缀：旧 conf 快照在落盘前被拒绝");
+    check(!node.hasPendingInstallMarkerForTest(), "丢弃后缀：拒绝后无安装标记");
+    check(node.snapshotIndexForTest() == 0, "丢弃后缀：拒绝后快照边界未推进");
+    check(node.lastLogIndexForTest() == u64LastBefore, "丢弃后缀：拒绝后日志后缀未丢");
+    check(node.committedConf().m_u64ConfIndex == 4, "丢弃后缀：拒绝后 conf@4 不变");
+    node.stop();
+}
+
 int runEngineRaftSnapshotUnitTests(const fs::path &pathRoot) {
     testRaftLegacySnapshotDoesNotBlockApply(pathRoot);
     testRaftRestartReplaysCommittedEntriesAfterSnapshot(pathRoot);
@@ -1299,6 +1503,9 @@ int runEngineRaftSnapshotUnitTests(const fs::path &pathRoot) {
     testRaftSnapshotInstallPendingUnavailableKeepsRefusing(pathRoot);
     testRaftSnapshotExportBreaksWaitCycle(pathRoot);
     testRaftSnapshotExportSurvivesTermChangeOnly(pathRoot);
+    // 安装/重入在共同完成入口重建同源保留后缀配置；落盘前拒绝旧 conf 丢弃已提交后缀。
+    testRaftInstallRebuildsRetainedConfigSuffix(pathRoot);
+    testRaftInstallRejectsSnapshotConfThatWouldDropSuffix(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

@@ -19,6 +19,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "common/stream.h"
 
@@ -638,6 +640,45 @@ inline std::string taskJson(const TaskRecord &record, const std::string &strProj
                      {"completed_at",
                       strCompletedAt.empty() ? Json(nullptr) : Json(strCompletedAt)}});
 }
+
+/**
+ * @brief 血缘复核队列有界轮转选择结果。
+ *
+ * m_vProjects 是本轮选中的项目；m_strNextAfterKey 是下一轮扫描游标（空表示回到起点）。
+ */
+struct LineageReviewScan {
+    std::vector<std::string> m_vProjects;
+    std::string m_strNextAfterKey;
+};
+
+/**
+ * @brief 从一段 (review 键, 值) 中选出至多 nMaxProjects 个仍有等待项的项目。
+ *
+ * 纯函数，供 `lineageReviewSweep` 与聚焦单测共用：跳过 non-object/无法解析/legacy
+ * CONSUMED 墓碑，并只把 `items` 为**非空数组**的队列当作未结清；state/items 的类型先
+ * 检查，单个畸形字段只跳过该键。若达到上限提前停止，游标停在最后一个已扫描键；
+ * 若整页被截断但未凑满，也停在页尾；否则清空游标回到起点。
+ */
+LineageReviewScan selectLineageReviewProjects(
+    const std::vector<std::pair<std::string, std::string>> &vEntries, size_t nMaxProjects,
+    bool bPageTruncated);
+
+/** @brief 血缘 outbox 有界轮转选择结果；与复核队列扫描独立。 */
+struct LineageOutboxScan {
+    std::vector<std::string> m_vProjects;
+    std::string m_strNextAfterKey;
+};
+
+/**
+ * @brief 从一段 (outbox 键, 值) 中选出至多 nMaxProjects 个仍有未 ACK 条目的项目。
+ *
+ * 键形如 `lineage/outbox/<seg(project)>/<outbox_id>`。跳过 non-object/无法解析/`acked=true`
+ * 以及缺少对象 `fact` 的条目；类型先检查，单个畸形字段只跳过自身。游标推进规则与
+ * `selectLineageReviewProjects` 相同。
+ */
+LineageOutboxScan selectLineageOutboxProjects(
+    const std::vector<std::pair<std::string, std::string>> &vEntries, size_t nMaxProjects,
+    bool bPageTruncated);
 
 }  // namespace engine
 }  // namespace sp

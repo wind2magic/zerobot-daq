@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -570,6 +571,133 @@ const char *kCsvHeader =
 
 }  // namespace
 
+LineageReviewScan selectLineageReviewProjects(
+    const std::vector<std::pair<std::string, std::string>> &vEntries, size_t nMaxProjects,
+    bool bPageTruncated) {
+    LineageReviewScan scan;
+    if (nMaxProjects == 0) {
+        scan.m_strNextAfterKey.clear();
+        return scan;
+    }
+    static constexpr char kReviewPrefix[] = "lineage/review/";
+    std::set<std::string> setSeen;
+    std::string strLastScanned;
+    bool bStoppedAtLimit = false;
+    for (const auto &pairEntry : vEntries) {
+        strLastScanned = pairEntry.first;
+        if (pairEntry.first.rfind(kReviewPrefix, 0) != 0) {
+            continue;
+        }
+        const std::string strRest = pairEntry.first.substr(sizeof(kReviewPrefix) - 1);
+        const std::size_t nSlash = strRest.find('/');
+        if (nSlash == std::string::npos) {
+            continue;
+        }
+        Json jsQueue;
+        try {
+            jsQueue = parseJsonStrict(pairEntry.second, "lineage review queue");
+        } catch (const std::exception &) {
+            continue;
+        }
+        if (!jsQueue.is_object()) {
+            continue;
+        }
+        const auto iterState = jsQueue.find("state");
+        if (iterState != jsQueue.end() && iterState->is_string() &&
+            iterState->get<std::string>() == "CONSUMED") {
+            continue;
+        }
+        const auto iterItems = jsQueue.find("items");
+        if (iterItems == jsQueue.end() || !iterItems->is_array() ||
+            iterItems->empty()) {
+            continue;
+        }
+        const auto optProject = decodeSegment(strRest.substr(0, nSlash));
+        if (!optProject.has_value()) {
+            continue;
+        }
+        if (!setSeen.insert(*optProject).second) {
+            continue;
+        }
+        scan.m_vProjects.push_back(*optProject);
+        if (scan.m_vProjects.size() >= nMaxProjects) {
+            bStoppedAtLimit = true;
+            break;
+        }
+    }
+    if (bStoppedAtLimit && !strLastScanned.empty()) {
+        scan.m_strNextAfterKey = strLastScanned;
+    } else if (bPageTruncated && !vEntries.empty()) {
+        scan.m_strNextAfterKey = vEntries.back().first;
+    } else {
+        scan.m_strNextAfterKey.clear();
+    }
+    return scan;
+}
+
+LineageOutboxScan selectLineageOutboxProjects(
+    const std::vector<std::pair<std::string, std::string>> &vEntries, size_t nMaxProjects,
+    bool bPageTruncated) {
+    LineageOutboxScan scan;
+    if (nMaxProjects == 0) {
+        scan.m_strNextAfterKey.clear();
+        return scan;
+    }
+    static constexpr char kOutboxPrefix[] = "lineage/outbox/";
+    std::set<std::string> setSeen;
+    std::string strLastScanned;
+    bool bStoppedAtLimit = false;
+    for (const auto &pairEntry : vEntries) {
+        strLastScanned = pairEntry.first;
+        if (pairEntry.first.rfind(kOutboxPrefix, 0) != 0) {
+            continue;
+        }
+        const std::string strRest = pairEntry.first.substr(sizeof(kOutboxPrefix) - 1);
+        const std::size_t nSlash = strRest.find('/');
+        if (nSlash == std::string::npos) {
+            continue;
+        }
+        Json jsEntry;
+        try {
+            jsEntry = parseJsonStrict(pairEntry.second, "lineage outbox");
+        } catch (const std::exception &) {
+            continue;
+        }
+        if (!jsEntry.is_object()) {
+            continue;
+        }
+        const auto iterAcked = jsEntry.find("acked");
+        if (iterAcked != jsEntry.end() && iterAcked->is_boolean() &&
+            iterAcked->get<bool>()) {
+            continue;
+        }
+        const auto iterFact = jsEntry.find("fact");
+        if (iterFact == jsEntry.end() || !iterFact->is_object()) {
+            continue;
+        }
+        const auto optProject = decodeSegment(strRest.substr(0, nSlash));
+        if (!optProject.has_value()) {
+            continue;
+        }
+        if (!setSeen.insert(*optProject).second) {
+            continue;
+        }
+        scan.m_vProjects.push_back(*optProject);
+        if (scan.m_vProjects.size() >= nMaxProjects) {
+            bStoppedAtLimit = true;
+            break;
+        }
+    }
+    if (bStoppedAtLimit && !strLastScanned.empty()) {
+        scan.m_strNextAfterKey = strLastScanned;
+    } else if (bPageTruncated && !vEntries.empty()) {
+        scan.m_strNextAfterKey = vEntries.back().first;
+    } else {
+        scan.m_strNextAfterKey.clear();
+    }
+    return scan;
+}
+
 
 namespace {
 
@@ -972,24 +1100,23 @@ bool DistributedEngine::lineageOutboxSweep() {
         return false;
     }
     // 从 outbox 键解析项目：lineage/outbox/<seg(project)>/<id>。
-    std::set<std::string> setProjects;
-    for (const MetaState::RawEntry &entry :
-         m_meta->scanGenericWithKeys(metastate_detail::kCfMeta, "lineage/outbox/")) {
-        const std::string strRest = entry.m_strKey.substr(std::string("lineage/outbox/").size());
-        const std::size_t nSlash = strRest.find('/');
-        if (nSlash == std::string::npos) {
-            continue;
-        }
-        if (const auto optProject = decodeSegment(strRest.substr(0, nSlash));
-            optProject.has_value()) {
-            setProjects.insert(*optProject);
-        }
-        if (setProjects.size() >= 3) {
-            break;
-        }
+    //
+    // 与复核扫描同构但独立游标：跳过 ACK 墓碑与畸形条目，前三个长期投影失败的项目
+    // 不会永久占满名额。扫描有界（每轮 64 键、最多 3 个项目）。
+    const MetaState::ScanPage page = m_meta->scanGenericWithKeysFrom(
+        metastate_detail::kCfMeta, "lineage/outbox/", m_strLineageOutboxSweepAfterKey, 64);
+    if (page.m_bError) {
+        return false;
     }
+    std::vector<std::pair<std::string, std::string>> vEntries;
+    vEntries.reserve(page.m_vEntries.size());
+    for (const MetaState::RawEntry &entry : page.m_vEntries) {
+        vEntries.emplace_back(entry.m_strKey, entry.m_strValue);
+    }
+    const LineageOutboxScan scan = selectLineageOutboxProjects(vEntries, 3, page.m_bTruncated);
+    m_strLineageOutboxSweepAfterKey = scan.m_strNextAfterKey;
     bool bDrained = false;
-    for (const std::string &strProject : setProjects) {
+    for (const std::string &strProject : scan.m_vProjects) {
         if (drainLineageOutbox(strProject) > 0) {
             bDrained = true;
         }
@@ -1078,8 +1205,9 @@ bool DistributedEngine::lineageImportSweep() {
             {"now_ms", static_cast<uint64_t>(i64NowMs)},
             {"started_at", strNow}};
         const EngineResult claimed = translateLineageCommit(
-            commitLineage(cmd::encodeLineageImportState(strProjectId, strImportId, "claim",
-                                                        jsClaim, Json(), Json(), u64EpochBefore),
+            commitLineage(cmd::encodeLineageImportState(
+                              strProjectId, strImportId, "claim", jsClaim, Json(), Json(),
+                              u64EpochBefore, cmd::kStateConsistencyCommandVersion),
                           lineageInternalAuth(strProjectId)),
             "导入领取");
         if (claimed.m_nStatus != 200) {
@@ -1154,8 +1282,11 @@ bool DistributedEngine::lineageImportSweep() {
                 threadHeartbeat.join();
             }
         };
-        // 终结路径：若本 worker 实际续期过，则走 cv24 带 epoch/attempt/term/截止时间围栏的
-        // 终态命令；否则保持 cv11 旧路径（混跑 cv23 未接受 cv24 时不受影响）。
+        // 终结路径：本 worker 的新执行入口统一使用 cv26（enqueue/claim/fail/finish 同门控）。
+        //   - 实际续期过：走带 epoch/attempt/term/截止时间围栏的 complete_import_lease，
+        //     外层同为 cv26，内层 finish/fail 复用同一围栏与实际逐项裁决。
+        //   - 未续期：直接提交 cv26 finish/fail。
+        //   - 旧 cv11/cv24 日志由 apply 的版本分支按历史语义重放，不经过这里的编码。
         const auto fnCommitTerminal = [&](const std::string &strOutcome, const Json &jsTaskFinal,
                                           const Json &jsRecords, const Json &jsItems) {
             fnStopHeartbeat();
@@ -1179,15 +1310,20 @@ bool DistributedEngine::lineageImportSweep() {
                         static_cast<uint64_t>(epochMsNow())),
                     lineageInternalAuth(strProjectId));
             }
+            // 新执行入口的 fail/finish 都显式 cv26：apply 以权威当前任务 revision+1 与
+            // import_meta.epoch 落终态，不再信任 worker 读取时的物化快照。旧 cv11/cv24
+            // 历史记录仍按各自旧语义重放（不经过本分支的新编码）。
             if (strOutcome == "fail") {
                 return commitLineage(
                     cmd::encodeLineageImportState(strProjectId, strImportId, "fail", jsTaskFinal,
-                                                  Json(), Json(), u64Epoch),
+                                                  Json(), Json(), u64Epoch,
+                                                  cmd::kStateConsistencyCommandVersion),
                     lineageInternalAuth(strProjectId));
             }
             return commitLineage(
                 cmd::encodeLineageImportState(strProjectId, strImportId, "finish", jsTaskFinal,
-                                              jsRecords, jsItems, u64Epoch),
+                                              jsRecords, jsItems, u64Epoch,
+                                              cmd::kStateConsistencyCommandVersion),
                 lineageInternalAuth(strProjectId));
         };
         Json vRecords = Json::array();
@@ -1268,10 +1404,11 @@ bool DistributedEngine::lineageImportSweep() {
             jsItem["evidence_id"] = strEvidence.empty() ? Json() : Json(strEvidence);
             jsItem["registration_seq"] = nullptr;
             jsItem["revision"] = 1;
-            // record_index 关联已用完；ordinal 已折叠为 index_ordinal。两者都是物化层
-            // 临时键，import_item 契约 additionalProperties=false，必须在出厂前擦除。
+            // ordinal 已折叠为 index_ordinal，不再出厂；record_index 必须保留到 apply：
+            // cv26 finish 要用它把 ingress ordinal 映射到实际投影记录，再按 ingest 的
+            // 逐项裁决生成回执。apply 写 import_item 前会擦除该内部键（契约
+            // additionalProperties=false），legacy cv11 分支也只挑契约字段。
             jsItem.erase("ordinal");
-            jsItem.erase("record_index");
         }
         if (!bItemShapeOk) {
             // 物化层契约被破坏（缺 ordinal）：不推进半成品 item，按失败终结本任务。
@@ -1449,27 +1586,30 @@ bool DistributedEngine::lineageReviewSweep() {
         return false;
     }
     // 从 review 键解析项目：lineage/review/<seg(project)>/<seq>。
-    std::set<std::string> setProjects;
-    for (const MetaState::RawEntry &entry :
-         m_meta->scanGenericWithKeys(metastate_detail::kCfMeta, "lineage/review/")) {
-        const std::string strRest = entry.m_strKey.substr(std::string("lineage/review/").size());
-        const std::size_t nSlash = strRest.find('/');
-        if (nSlash == std::string::npos) {
-            continue;
-        }
-        const auto optProject = decodeSegment(strRest.substr(0, nSlash));
-        if (optProject.has_value()) {
-            setProjects.insert(*optProject);
-        }
-        if (setProjects.size() >= 3) {
-            break;
-        }
+    //
+    // - legacy processReviewQueue 会把整键写成 {"state":"CONSUMED"} 墓碑而仍保留键；
+    //   只按前缀收集会让已消费历史键长期占据名额。
+    // - 前三个仍有 CAS 不匹配/未决项的项目可能在多轮内都结不清；固定从头取前三个会
+    //   永久饿死后面的项目。这里用与 generation/quota 维护扫描相同的轻量游标：每轮从
+    //   上次位置继续，扫描完/无命中后回到起点。
+    // - state/items 先做类型检查，单个畸形字段只跳过该键，不中断其余扫描。
+    const MetaState::ScanPage page = m_meta->scanGenericWithKeysFrom(
+        metastate_detail::kCfMeta, "lineage/review/", m_strLineageReviewSweepAfterKey, 64);
+    if (page.m_bError) {
+        return false;
     }
-    if (setProjects.empty()) {
+    std::vector<std::pair<std::string, std::string>> vEntries;
+    vEntries.reserve(page.m_vEntries.size());
+    for (const MetaState::RawEntry &entry : page.m_vEntries) {
+        vEntries.emplace_back(entry.m_strKey, entry.m_strValue);
+    }
+    const LineageReviewScan scan = selectLineageReviewProjects(vEntries, 3, page.m_bTruncated);
+    m_strLineageReviewSweepAfterKey = scan.m_strNextAfterKey;
+    if (scan.m_vProjects.empty()) {
         return false;
     }
     bool bSubmitted = false;
-    for (const std::string &strProject : setProjects) {
+    for (const std::string &strProject : scan.m_vProjects) {
         const auto optResult = commitLineage(
             cmd::encodeLineageReviewDrain(strProject, 100, nowRfc3339()),
             lineageInternalAuth(strProject));
@@ -1480,157 +1620,692 @@ bool DistributedEngine::lineageReviewSweep() {
     return bSubmitted;
 }
 
-void DistributedEngine::maybeAutoRegisterLineageConversion(const std::string &strProjectId,
-                                                          const std::string &strTaskId,
-                                                          const std::string &strResultPackageId,
-                                                          int nResultVersion) {
-    if (m_meta == nullptr || nResultVersion <= 0) {
-        return;
+bool DistributedEngine::prepareLineageConversionFact(
+    const std::string &strProjectId, const Json &jsTask,
+    const std::string &strResultPackageId, uint64_t u64ResultVersion, Json &jsFact,
+    bool &bReportPresent, std::string &strError) {
+    jsFact = Json::object();
+    bReportPresent = false;
+    strError.clear();
+    if (m_meta == nullptr) {
+        strError = "元数据未打开";
+        return false;
+    }
+    if (u64ResultVersion == 0 || jsTask.value("project_id", "") != strProjectId ||
+        jsTask.value("state", "") != "SUCCEEDED" ||
+        jsTask.value("result_package_id", "") != strResultPackageId ||
+        jsTask.value("result_version", uint64_t{0}) != u64ResultVersion) {
+        strError = "成功转换任务与结果引用不一致";
+        return false;
+    }
+    const auto optResultPkg = readPackageMetaStrict(*m_meta, strResultPackageId);
+    if (!optResultPkg.has_value() ||
+        packageFromJson(*optResultPkg).m_strProjectId != strProjectId) {
+        strError = "结果包不存在或不属于本项目";
+        return false;
+    }
+    const auto optResultVersion =
+        m_meta->getPackageVersion(strResultPackageId, u64ResultVersion);
+    if (!optResultVersion.has_value()) {
+        strError = "结果版本不存在";
+        return false;
+    }
+    const VersionStore resultVersion = versionFromJson(*optResultVersion);
+    if (resultVersion.m_strState != "PUBLISHED" ||
+        resultVersion.m_strManifestDigest.empty()) {
+        strError = "结果版本未发布或缺少摘要";
+        return false;
+    }
+    // 先由权威 Manifest 判定"是否存在适用报告"，再决定是否物化/读取来源：
+    // 无报告是合法普通转换，来源不可用不影响成功；有报告但来源/字节失败必须拒绝。
+    {
+        const Json jsManifest = resultVersion.m_optManifest.value_or(Json::object());
+        bool bHasEntry = false;
+        if (jsManifest.is_object()) {
+            const auto iterEntries = jsManifest.find("entries");
+            if (iterEntries != jsManifest.end() && iterEntries->is_array()) {
+                for (const Json &jsEntry : *iterEntries) {
+                    if (jsEntry.is_object() &&
+                        jsEntry.value("path", "") == "conversion/report.json") {
+                        bHasEntry = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!bHasEntry) {
+            strError = "结果版本没有 conversion/report.json";
+            return false;
+        }
+        bReportPresent = true;
+    }
+    const std::string strSourcePackageId = jsTask.value("source_package_id", "");
+    const uint64_t u64SourceVersion =
+        jsTask.value("source_version", uint64_t{0});
+    if (strSourcePackageId.empty() || u64SourceVersion == 0) {
+        strError = "转换任务缺少冻结来源";
+        return false;
+    }
+    std::string strSourceManifestDigest;
+    bool bSourceDigestAvailable = false;
+    Json jsSourceManifest = Json::object();
+    const auto optSourceMeta = readPackageMetaStrict(*m_meta, strSourcePackageId);
+    if (optSourceMeta.has_value() &&
+        packageFromJson(*optSourceMeta).m_strProjectId != strProjectId) {
+        strError = "来源包不属于本项目";
+        return false;
+    }
+    if (optSourceMeta.has_value()) {
+        const auto optSourceVersion =
+            m_meta->getPackageVersion(strSourcePackageId, u64SourceVersion);
+        if (optSourceVersion.has_value()) {
+            const VersionStore sourceVersion = versionFromJson(*optSourceVersion);
+            jsSourceManifest = sourceVersion.m_optManifest.value_or(Json::object());
+            const bool bTombstoned = sourceVersion.m_strState == "DELETED" ||
+                                     sourceVersion.m_strState == "PURGED";
+            if (!sourceVersion.m_strManifestDigest.empty() &&
+                (sourceVersion.m_strState == "PUBLISHED" || bTombstoned)) {
+                strSourceManifestDigest = sourceVersion.m_strManifestDigest;
+                bSourceDigestAvailable = true;
+            } else if (!bTombstoned) {
+                strError = "来源版本状态或摘要不可用，无法证明固定来源";
+                return false;
+            }
+        }
+    }
+    std::string strReportBytes;
+    std::string strReportEntrySha;
+    bool bReportFound = false;
+    for (const Json &jsEntry :
+         resultVersion.m_optManifest.value_or(Json::object()).value("entries", Json::array())) {
+        if (jsEntry.value("path", "") != "conversion/report.json") {
+            continue;
+        }
+        bReportFound = true;
+        bReportPresent = true;
+        strReportEntrySha = jsEntry.value("sha256", "");
+        if (!readBlobFromMetadata(strProjectId, jsEntry.value("blob_id", ""), strReportBytes,
+                                  8ULL << 20)) {
+            strError = "转换报告不可读取";
+            return false;
+        }
+        break;
+    }
+    if (!bReportFound) {
+        strError = "结果版本没有 conversion/report.json";
+        return false;
+    }
+    Json jsReport;
+    try {
+        jsReport = parseJsonStrict(strReportBytes, "conversion report");
+    } catch (const std::exception &) {
+        strError = "转换报告不是合法 JSON";
+        return false;
+    }
+    const std::string strReportSha = sha256Hex(strReportBytes);
+    if (!strReportEntrySha.empty() && strReportEntrySha != strReportSha) {
+        strError = "转换报告字节摘要与 Manifest 不一致";
+        return false;
+    }
+    const Json jsResultRef = {{"package_id", strResultPackageId},
+                              {"version", u64ResultVersion},
+                              {"manifest_digest", resultVersion.m_strManifestDigest}};
+    const std::string strConverter = jsTask.value("converter", "");
+    const bool bHdf5Converter = strConverter == "hdf5-to-lerobot-v3";
+    const Json jsTaskSource = {{"package_id", strSourcePackageId},
+                               {"version", u64SourceVersion}};
+    Json jsPreparedReport;
+    std::string strPrepareError;
+    if (!lineage::prepareConversionReportSource(jsReport, jsTaskSource, bHdf5Converter,
+                                                jsPreparedReport, strPrepareError)) {
+        strError = "转换报告来源被拒：" + strPrepareError;
+        return false;
+    }
+    lineage::AdapterContext ctx;
+    ctx.m_jsConversionSources = {{"state", "SUCCEEDED"}, {"result_ref", jsResultRef}};
+    if (bSourceDigestAvailable) {
+        ctx.m_jsConversionSources["source_ref"] = Json{
+            {"package_id", strSourcePackageId},
+            {"version", u64SourceVersion},
+            {"manifest_digest", strSourceManifestDigest}};
+    }
+    ctx.m_jsSourceSha256 = {{"conversion/report.json", strReportSha}};
+    if (bHdf5Converter && jsSourceManifest.is_object() && !jsSourceManifest.empty()) {
+        lineage::AdapterContext sourceCtx;
+        lineage::OnlineFeedbackSource onlineSource;
+        std::string strOnlineError;
+        const lineage::OnlineFeedbackStatus eOnline = resolveOnlineFeedbackManifestFromState(
+            *m_meta, strProjectId, jsSourceManifest, sourceCtx, onlineSource, strOnlineError);
+        if (eOnline == lineage::OnlineFeedbackStatus::kResolved &&
+            lineage::conversionReportMatchesOnlineFeedbackSource(
+                jsPreparedReport, onlineSource.m_strPath, onlineSource.m_strSha256)) {
+            ctx.m_jsEpisodeMap = sourceCtx.m_jsEpisodeMap;
+        } else if (eOnline == lineage::OnlineFeedbackStatus::kInvalid) {
+            logWarn("engine.lineage_auto_conversion_online_feedback_invalid",
+                    {{"project_id", strProjectId}, {"error", strOnlineError}});
+        }
+    }
+    std::string strAdapterError;
+    if (!lineage::projectPlatformConversion(jsPreparedReport, {{"result_ref", jsResultRef}}, ctx,
+                                            jsFact, strAdapterError)) {
+        strError = "转换投影失败：" + strAdapterError;
+        return false;
+    }
+    if (!bSourceDigestAvailable) {
+        // 没有可核对的固定源摘要：不得采用报告里未经平台版本记录验证的 source digest。
+        // 只保留显式来源不可用 gap，并去掉 adapter 可能据报告摘要建立的 converted_to。
+        Json vKeptLinks = Json::array();
+        for (const Json &jsLink : jsFact.value("links", Json::array())) {
+            if (jsLink.value("type", "") == "converted_to") {
+                const Json jsFrom = jsLink.value("from", Json::object());
+                if (jsFrom.value("id", "") == strSourcePackageId &&
+                    jsFrom.value("version", uint64_t{0}) == u64SourceVersion) {
+                    continue;
+                }
+            }
+            vKeptLinks.push_back(jsLink);
+        }
+        jsFact["links"] = std::move(vKeptLinks);
+        Json vGaps = jsFact.value("gaps", Json::array());
+        bool bHasSourceGap = false;
+        for (const Json &jsGap : vGaps) {
+            if (jsGap.value("field", "") == "converted_to.source_digest") {
+                bHasSourceGap = true;
+                break;
+            }
+        }
+        if (!bHasSourceGap) {
+            vGaps.push_back(Json{{"field", "converted_to.source_digest"},
+                                 {"reason", "REFERENCE_MISSING"}});
+        }
+        jsFact["gaps"] = std::move(vGaps);
+        std::string strNormalizeError;
+        if (!lineage::normalizeNativeFact(jsFact, strNormalizeError)) {
+            strError = "来源不可用事实规范化失败：" + strNormalizeError;
+            return false;
+        }
+    }
+    std::string strValidateError;
+    if (!lineage::validateNativeFact(jsFact, strValidateError)) {
+        strError = "转换事实非法：" + strValidateError;
+        return false;
+    }
+    return true;
+}
+
+bool DistributedEngine::prepareLineageQcFact(const std::string &strProjectId,
+                                             const Json &jsTask,
+                                             const Json &jsQualityResult, Json &jsFact,
+                                             std::string &strError) {
+    jsFact = Json::object();
+    strError.clear();
+    if (m_meta == nullptr) {
+        strError = "元数据未打开";
+        return false;
+    }
+    if (!jsQualityResult.is_object() ||
+        !jsQualityResult.value("qc_ref", Json::object()).is_object()) {
+        strError = "质检结果缺少 qc_ref";
+        return false;
+    }
+    const Json jsQcRef = jsQualityResult.value("qc_ref", Json::object());
+    const std::string strQcPackageId = jsQcRef.value("package_id", "");
+    const uint64_t u64QcVersion = jsQcRef.value("version", uint64_t{0});
+    const uint64_t u64Episode = jsQcRef.value("episode_index", uint64_t{0});
+    const std::string strSourcePackageId = jsQcRef.value("source_package_id", "");
+    const uint64_t u64SourceVersion = jsQcRef.value("source_version", uint64_t{0});
+    const std::string strAnnotationDigest = jsQcRef.value("annotation_digest", "");
+    const std::string strReportBlobId = jsQcRef.value("report_blob_id", "");
+    const std::string strReportSha = jsQcRef.value("report_sha256", "");
+    if (strQcPackageId.empty() || u64QcVersion == 0 || strSourcePackageId.empty() ||
+        u64SourceVersion == 0 || strAnnotationDigest.size() != 64 ||
+        strReportBlobId.empty() || strReportSha.size() != 64 ||
+        jsTask.value("project_id", "") != strProjectId ||
+        jsTask.value("state", "") != "SUCCEEDED" ||
+        jsTask.value("result_package_id", "") != strQcPackageId ||
+        jsTask.value("result_version", uint64_t{0}) != u64QcVersion) {
+        strError = "质检结果或任务引用不完整";
+        return false;
+    }
+    const auto optResultPkg = readPackageMetaStrict(*m_meta, strQcPackageId);
+    if (!optResultPkg.has_value() ||
+        packageFromJson(*optResultPkg).m_strProjectId != strProjectId) {
+        strError = "QC 结果包不存在或不属于本项目";
+        return false;
+    }
+    const auto optResultVersion = m_meta->getPackageVersion(strQcPackageId, u64QcVersion);
+    if (!optResultVersion.has_value()) {
+        strError = "QC 结果版本不存在";
+        return false;
+    }
+    const VersionStore resultVersion = versionFromJson(*optResultVersion);
+    if (resultVersion.m_strState != "PUBLISHED" ||
+        resultVersion.m_strManifestDigest.empty()) {
+        strError = "QC 结果版本未发布或缺少摘要";
+        return false;
+    }
+    std::string strReportBytes;
+    if (!readBlobFromMetadata(strProjectId, strReportBlobId, strReportBytes, 4ULL << 20)) {
+        strError = "QC 报告不可读取";
+        return false;
+    }
+    if (sha256Hex(strReportBytes) != strReportSha) {
+        strError = "QC 报告字节摘要与 qc_ref 不一致";
+        return false;
+    }
+    Json jsReport;
+    try {
+        jsReport = parseJsonStrict(strReportBytes, "qc report");
+    } catch (const std::exception &) {
+        strError = "QC 报告不是合法 JSON";
+        return false;
+    }
+    char szPath[64];
+    std::snprintf(szPath, sizeof(szPath), "qc/episodes/%06llu.json",
+                  static_cast<unsigned long long>(u64Episode));
+    const Json jsIndexEntry = {
+        {"episode_index", u64Episode},
+        {"annotation_digest", strAnnotationDigest},
+        {"decision", jsQualityResult.value("decision", "")},
+        {"result_ref",
+         {{"package_id", strQcPackageId},
+          {"version", u64QcVersion},
+          {"manifest_digest", resultVersion.m_strManifestDigest}}}};
+    const Json jsAnnotationRef = {
+        {"kind", "annotation"},
+        {"id", strSourcePackageId},
+        {"version", u64SourceVersion},
+        {"episode_index", u64Episode},
+        {"digest", strAnnotationDigest}};
+    lineage::AdapterContext ctx;
+    ctx.m_jsSourceSha256[szPath] = strReportSha;
+    std::string strAdapterError;
+    if (!lineage::projectPlatformQc(jsIndexEntry, jsReport, jsAnnotationRef, ctx, jsFact,
+                                    strAdapterError)) {
+        strError = "质检投影失败：" + strAdapterError;
+        return false;
+    }
+    std::string strValidateError;
+    if (!lineage::validateNativeFact(jsFact, strValidateError)) {
+        strError = "质检事实非法：" + strValidateError;
+        return false;
+    }
+    return true;
+}
+
+bool DistributedEngine::applyLineageConversionOutbox(
+    const std::string &strProjectId, const Json &jsNext,
+    const std::string &strResultPackageId, uint64_t u64ResultVersion,
+    const std::vector<Json> &vFacts, std::vector<MetaState::RawWrite> &vWrites,
+    bool &bRetryable, bool &bStorageFailure, std::string &strError) {
+    bRetryable = false;
+    bStorageFailure = false;
+    strError.clear();
+    std::string strSourcePackageId;
+    uint64_t u64SourceVersion = 0;
+    Json jsQualityResult = Json::object();
+    Json jsQcRef = Json::object();
+    std::string strCreatedAt;
+    std::string strQcPackageId;
+    uint64_t u64QcVersion = 0;
+    uint64_t u64QcEpisode = 0;
+    std::string strQcSourceId;
+    uint64_t u64QcSourceVersion = 0;
+    std::string strQcAnnotationDigest;
+    std::string strQcReportSha;
+    try {
+        strSourcePackageId = stringOrEmpty(jsNext, "source_package_id");
+        u64SourceVersion = jsNext.value("source_version", uint64_t{0});
+        jsQualityResult = jsNext.value("quality_result", Json::object());
+        if (jsQualityResult.is_object()) {
+            const auto iterQcRef = jsQualityResult.find("qc_ref");
+            if (iterQcRef != jsQualityResult.end() && iterQcRef->is_object()) {
+                jsQcRef = *iterQcRef;
+                strQcPackageId = jsQcRef.value("package_id", std::string());
+                u64QcVersion = jsQcRef.value("version", uint64_t{0});
+                u64QcEpisode = jsQcRef.value("episode_index", uint64_t{0});
+                strQcSourceId = jsQcRef.value("source_package_id", std::string());
+                u64QcSourceVersion = jsQcRef.value("source_version", uint64_t{0});
+                strQcAnnotationDigest =
+                    jsQcRef.value("annotation_digest", std::string());
+                strQcReportSha = jsQcRef.value("report_sha256", std::string());
+            }
+        }
+        strCreatedAt = stringOrEmpty(jsNext, "completed_at");
+    } catch (const std::exception &) {
+        strError = "任务命令字段类型非法";
+        return false;
     }
     lineage::LineageStore store(*m_meta);
     lineage::FeatureState feature;
-    if (!store.readFeature(feature) || !feature.m_bEnabled) {
-        return;
+    if (!store.readFeature(feature)) {
+        bStorageFailure = true;
+        strError = "血缘功能状态读取失败";
+        return false;
     }
-    const auto optVersion = m_meta->getPackageVersion(strResultPackageId,
-                                                      static_cast<uint64_t>(nResultVersion));
-    if (!optVersion.has_value()) {
-        return;
+    if (vFacts.size() > 2) {
+        strError = "成功转换携带超过 2 条血缘事实";
+        return false;
     }
-    try {
-        const Json jsVersion = parseJsonStrict(*optVersion, "package version");
-        if (jsVersion.value("state", "") != "PUBLISHED") {
-            return;
-        }
-        Json jsReport;
-        std::string strReportSha;
-        for (const Json &jsEntry :
-             jsVersion.value("manifest", Json::object()).value("entries", Json::array())) {
-            if (jsEntry.value("path", "") != "conversion/report.json") {
-                continue;
+    const auto optResultVersion =
+        m_meta->getPackageVersion(strResultPackageId, u64ResultVersion);
+    if (!optResultVersion.has_value()) {
+        strError = "结果版本不存在";
+        return false;
+    }
+    const VersionStore resultVersion = versionFromJson(*optResultVersion);
+    if (resultVersion.m_strState != "PUBLISHED" ||
+        resultVersion.m_strManifestDigest.empty()) {
+        strError = "结果版本未发布或缺少摘要";
+        return false;
+    }
+    const Json jsManifest = resultVersion.m_optManifest.value_or(Json::object());
+    bool bConversionReportPresent = false;
+    if (jsManifest.is_object()) {
+        const auto iterEntries = jsManifest.find("entries");
+        if (iterEntries != jsManifest.end() && iterEntries->is_array()) {
+            for (const Json &jsEntry : *iterEntries) {
+                if (jsEntry.is_object() &&
+                    jsEntry.value("path", "") == "conversion/report.json") {
+                    bConversionReportPresent = true;
+                    break;
+                }
             }
-            std::string strBytes;
-            if (!readBlobFromMetadata(strProjectId, jsEntry.value("blob_id", ""), strBytes,
-                                      8ULL << 20)) {
-                return;
-            }
-            strReportSha = sha256Hex(strBytes);
-            jsReport = parseJsonStrict(strBytes, "conversion report");
         }
-        if (jsReport.is_null() || strReportSha.empty()) {
-            return;
+    }
+    if (strSourcePackageId.empty() || u64SourceVersion == 0) {
+        strError = "转换任务缺少冻结来源";
+        return false;
+    }
+    std::string strSourceManifestDigest;
+    bool bSourceFixed = false;
+    bool bSourceUnavailable = false;
+    const auto optSourceMeta = readPackageMetaStrict(*m_meta, strSourcePackageId);
+    if (optSourceMeta.has_value()) {
+        if (packageFromJson(*optSourceMeta).m_strProjectId != strProjectId) {
+            strError = "来源包不属于本项目";
+            return false;
         }
-        // 权威来源是成功任务冻结的 source_package_id/source_version；报告的声明只能
-        // 与它一致或被补齐，不能反过来覆盖任务记录。
-        const auto optTaskRaw = m_meta->getConversion(strTaskId);
-        if (!optTaskRaw.has_value()) {
-            return;
-        }
-        const Json jsTask = parseJsonStrict(*optTaskRaw, "conversion task");
-        if (jsTask.value("project_id", "") != strProjectId ||
-            jsTask.value("state", "") != "SUCCEEDED" ||
-            jsTask.value("result_package_id", "") != strResultPackageId ||
-            jsTask.value("result_version", 0) != nResultVersion) {
-            logWarn("engine.lineage_auto_conversion_task_mismatch",
-                    {{"task_id", strTaskId}, {"result_package_id", strResultPackageId}});
-            return;
-        }
-        const std::string strSourcePackageId = jsTask.value("source_package_id", "");
-        const int nSourceVersion = jsTask.value("source_version", 0);
-        if (strSourcePackageId.empty() || nSourceVersion <= 0) {
-            logWarn("engine.lineage_auto_conversion_source_missing",
-                    {{"task_id", strTaskId}});
-            return;
-        }
-        const auto optSourceMeta = readPackageMetaStrict(*m_meta, strSourcePackageId);
-        if (!optSourceMeta.has_value() ||
-            packageFromJson(*optSourceMeta).m_strProjectId != strProjectId) {
-            logWarn("engine.lineage_auto_conversion_source_package_invalid",
-                    {{"task_id", strTaskId}, {"source_package_id", strSourcePackageId}});
-            return;
-        }
-        const auto optSourceVersion = m_meta->getPackageVersion(
-            strSourcePackageId, static_cast<uint64_t>(nSourceVersion));
+        const auto optSourceVersion =
+            m_meta->getPackageVersion(strSourcePackageId, u64SourceVersion);
         if (!optSourceVersion.has_value()) {
-            logWarn("engine.lineage_auto_conversion_source_version_missing",
-                    {{"task_id", strTaskId},
-                     {"source_package_id", strSourcePackageId},
-                     {"source_version", nSourceVersion}});
-            return;
-        }
-        const Json jsSourceVersion = parseJsonStrict(*optSourceVersion, "source package version");
-        const std::string strSourceDigest = jsSourceVersion.value("manifest_digest", "");
-        if (jsSourceVersion.value("state", "") != "PUBLISHED" || strSourceDigest.empty()) {
-            logWarn("engine.lineage_auto_conversion_source_version_invalid",
-                    {{"task_id", strTaskId}, {"source_package_id", strSourcePackageId}});
-            return;
-        }
-        const Json jsResultRef = {
-            {"package_id", strResultPackageId},
-            {"version", static_cast<uint64_t>(nResultVersion)},
-            {"manifest_digest", jsVersion.value("manifest_digest", "")}};
-        const std::string strConverter = jsTask.value("converter", "");
-        const bool bHdf5Converter = strConverter == "hdf5-to-lerobot-v3";
-        const Json jsTaskSource = {{"package_id", strSourcePackageId},
-                                   {"version", static_cast<uint64_t>(nSourceVersion)}};
-        // 实际 HDF5 Worker 报告只写 hdf5_path/digest/size；在内存副本中按任务来源补齐
-        // package_id/version，不重写已发布报告字节，也不改变报告摘要。
-        Json jsPreparedReport;
-        std::string strPrepareError;
-        if (!lineage::prepareConversionReportSource(jsReport, jsTaskSource, bHdf5Converter,
-                                                    jsPreparedReport, strPrepareError)) {
-            logWarn("engine.lineage_auto_conversion_source_rejected",
-                    {{"task_id", strTaskId}, {"error", strPrepareError}});
-            return;
-        }
-        const Json jsSourceRef = {{"package_id", strSourcePackageId},
-                                  {"version", static_cast<uint64_t>(nSourceVersion)},
-                                  {"manifest_digest", strSourceDigest}};
-        lineage::AdapterContext ctx;
-        ctx.m_jsConversionSources = {
-            {"state", "SUCCEEDED"}, {"source_ref", jsSourceRef}, {"result_ref", jsResultRef}};
-        ctx.m_jsSourceSha256 = {{"conversion/report.json", strReportSha}};
-        if (bHdf5Converter) {
-            lineage::AdapterContext sourceCtx;
-            lineage::OnlineFeedbackSource onlineSource;
-            std::string strOnlineError;
-            const lineage::OnlineFeedbackStatus eOnline = resolveOnlineFeedbackManifestFromState(
-                *m_meta, strProjectId, jsSourceVersion.value("manifest", Json::object()),
-                sourceCtx, onlineSource, strOnlineError);
-            if (eOnline == lineage::OnlineFeedbackStatus::kResolved &&
-                lineage::conversionReportMatchesOnlineFeedbackSource(
-                    jsPreparedReport, onlineSource.m_strPath, onlineSource.m_strSha256)) {
-                ctx.m_jsEpisodeMap = sourceCtx.m_jsEpisodeMap;
-            } else if (eOnline == lineage::OnlineFeedbackStatus::kInvalid) {
-                logWarn("engine.lineage_auto_conversion_online_feedback_invalid",
-                        {{"task_id", strTaskId}, {"error", strOnlineError}});
+            bSourceUnavailable = true;
+        } else {
+            const VersionStore sourceVersion = versionFromJson(*optSourceVersion);
+            const bool bTombstoned = sourceVersion.m_strState == "DELETED" ||
+                                     sourceVersion.m_strState == "PURGED";
+            if (!sourceVersion.m_strManifestDigest.empty() &&
+                (sourceVersion.m_strState == "PUBLISHED" || bTombstoned)) {
+                strSourceManifestDigest = sourceVersion.m_strManifestDigest;
+                bSourceFixed = true;
+            } else if (bTombstoned) {
+                bSourceUnavailable = true;
+            } else {
+                strError = "来源版本状态或摘要不可用，无法证明固定来源";
+                return false;
             }
         }
-        Json jsFact;
-        std::string strAdapterError;
-        if (!lineage::projectPlatformConversion(jsPreparedReport, {{"result_ref", jsResultRef}},
-                                                ctx, jsFact, strAdapterError)) {
-            logWarn("engine.lineage_auto_conversion_failed",
-                    {{"task_id", strTaskId}, {"error", strAdapterError}});
-            return;
-        }
-        std::string strValidateError;
-        if (!lineage::validateNativeFact(jsFact, strValidateError)) {
-            logWarn("engine.lineage_auto_conversion_invalid",
-                    {{"task_id", strTaskId}, {"error", strValidateError}});
-            return;
-        }
-        EngineResult ingested = lineageIngest(strProjectId, {jsFact});
-        if (ingested.m_nStatus != 200) {
-            logWarn("engine.lineage_auto_conversion_deferred",
-                    {{"task_id", strTaskId}, {"status", ingested.m_nStatus}});
-        }
-    } catch (const std::exception &ex) {
-        logWarn("engine.lineage_auto_conversion_error",
-                {{"task_id", strTaskId}, {"error", ex.what()}});
+    } else {
+        bSourceUnavailable = true;
     }
-}
+    const bool bExpectQc = !jsQcRef.empty();
+    if (vFacts.empty()) {
+        if (!feature.m_bEnabled) {
+            return true;
+        }
+        if (bConversionReportPresent) {
+            bRetryable = true;
+            strError = "成功转换缺少 platform_conversion 事实";
+            return false;
+        }
+        if (bExpectQc) {
+            bRetryable = true;
+            strError = "成功质检缺少 platform_qc 事实";
+            return false;
+        }
+        // feature 开启，但权威 Manifest 证明本次没有适用转换报告：合法完成，不伪造事实。
+        return true;
+    }
+    bool bHasConversion = false;
+    bool bHasQc = false;
+    for (const Json &jsFact : vFacts) {
+        if (!jsFact.is_object()) {
+            strError = "血缘事实必须是对象";
+            return false;
+        }
+        std::string strFactError;
+        if (!lineage::validateNativeFact(jsFact, strFactError)) {
+            strError = "血缘事实非法：" + strFactError;
+            return false;
+        }
+        const std::string strType = jsFact.value("record_type", "");
+        if (strType == "platform_conversion") {
+            if (bHasConversion) {
+                strError = "platform_conversion 事实重复";
+                return false;
+            }
+            const Json jsSubject = jsFact.value("subject", Json::object());
+            const Json jsSourceRef = jsFact.value("source_ref", Json::object());
+            const Json jsSource = jsFact.value("source", Json::object());
+            const std::string strExpectedNativeId =
+                "platform_conversion/" + strResultPackageId + "/v" +
+                std::to_string(u64ResultVersion) + "/completed";
+            if (jsSubject.value("kind", "") != "package" ||
+                jsSubject.value("id", "") != strResultPackageId ||
+                jsSubject.value("version", uint64_t{0}) != u64ResultVersion ||
+                jsSubject.value("digest", "") != resultVersion.m_strManifestDigest ||
+                jsSourceRef.value("package_id", "") != strResultPackageId ||
+                jsSourceRef.value("version", uint64_t{0}) != u64ResultVersion ||
+                jsSourceRef.value("manifest_digest", "") !=
+                    resultVersion.m_strManifestDigest ||
+                jsSource.value("path", "") != "conversion/report.json" ||
+                jsFact.value("native_id", "") != strExpectedNativeId) {
+                strError = "platform_conversion 未固定到结果版本";
+                return false;
+            }
+            if (!bConversionReportPresent) {
+                strError = "结果版本没有 conversion/report.json，不接受转换事实";
+                return false;
+            }
+            bool bReportShaChecked = false;
+            if (jsManifest.is_object()) {
+                const auto iterEntries = jsManifest.find("entries");
+                if (iterEntries != jsManifest.end() && iterEntries->is_array()) {
+                    for (const Json &jsEntry : *iterEntries) {
+                        if (!jsEntry.is_object() ||
+                            jsEntry.value("path", "") != "conversion/report.json") {
+                            continue;
+                        }
+                        const std::string strBlobId =
+                            jsEntry.value("blob_id", std::string());
+                        if (strBlobId.empty()) {
+                            strError = "conversion/report.json 缺少 blob_id";
+                            return false;
+                        }
+                        // apply 不读 Blob：用同项目 COMMITTED Object 元数据里的权威
+                        // digest 复核。Manifest 允许只带 path/role/blob_id，不强制 sha。
+                        const auto optObject = m_meta->getObject(strBlobId);
+                        if (!optObject.has_value() ||
+                            optObject->m_strTenant != strProjectId ||
+                            optObject->m_eState != ObjectState::kCommitted ||
+                            !isLowerHexText(optObject->m_strSha256, 64)) {
+                            strError = "conversion/report.json 的 Object 未提交或摘要不可用";
+                            return false;
+                        }
+                        const std::string strAuthoritativeSha = optObject->m_strSha256;
+                        if (const auto iterSha = jsEntry.find("sha256");
+                            iterSha != jsEntry.end() && !iterSha->is_null()) {
+                            if (!iterSha->is_string() ||
+                                (!iterSha->get<std::string>().empty() &&
+                                 iterSha->get<std::string>() != strAuthoritativeSha)) {
+                                strError =
+                                    "conversion/report.json 显式 sha256 与 Object 摘要不一致";
+                                return false;
+                            }
+                        }
+                        if (jsSource.value("sha256", "") != strAuthoritativeSha) {
+                            strError = "platform_conversion 报告摘要与 Object 摘要不一致";
+                            return false;
+                        }
+                        bReportShaChecked = true;
+                        break;
+                    }
+                }
+            }
+            if (!bReportShaChecked) {
+                strError = "conversion/report.json 缺少可核对的 Object 摘要";
+                return false;
+            }
+            bool bSourceLink = false;
+            bool bUnverifiedSourceLink = false;
+            for (const Json &jsLink : jsFact.value("links", Json::array())) {
+                if (jsLink.value("type", "") != "converted_to") {
+                    continue;
+                }
+                const Json jsFrom = jsLink.value("from", Json::object());
+                if (jsFrom.value("kind", "") != "package" ||
+                    jsFrom.value("id", "") != strSourcePackageId ||
+                    jsFrom.value("version", uint64_t{0}) != u64SourceVersion) {
+                    continue;
+                }
+                bUnverifiedSourceLink = true;
+                if (bSourceFixed &&
+                    jsFrom.value("digest", "") == strSourceManifestDigest) {
+                    bSourceLink = true;
+                }
+            }
+            if (bSourceFixed) {
+                if (!bSourceLink) {
+                    strError = "platform_conversion 缺少固定来源 converted_to";
+                    return false;
+                }
+            } else if (bSourceUnavailable) {
+                // 来源已确认不可用：只接受显式 gap，绝不接受报告里未验证的 source digest。
+                if (bUnverifiedSourceLink) {
+                    strError = "来源不可用却携带未验证 converted_to";
+                    return false;
+                }
+                bool bSourceGap = false;
+                for (const Json &jsGap : jsFact.value("gaps", Json::array())) {
+                    if (jsGap.value("field", "") == "converted_to.source_digest") {
+                        bSourceGap = true;
+                        break;
+                    }
+                }
+                if (!bSourceGap) {
+                    strError = "来源不可用缺少显式 converted_to.source_digest gap";
+                    return false;
+                }
+            } else {
+                strError = "来源不可用状态未被确认";
+                return false;
+            }
+            bHasConversion = true;
+        } else if (strType == "platform_qc") {
+            if (bHasQc) {
+                strError = "platform_qc 事实重复";
+                return false;
+            }
+            if (!bExpectQc) {
+                strError = "非质检成功转换携带 platform_qc 事实";
+                return false;
+            }
+            const Json jsSubject = jsFact.value("subject", Json::object());
+            const Json jsSourceRef = jsFact.value("source_ref", Json::object());
+            const Json jsSource = jsFact.value("source", Json::object());
+            const uint64_t u64Episode = u64QcEpisode;
+            char szPath[64];
+            std::snprintf(szPath, sizeof(szPath), "qc/episodes/%06llu.json",
+                          static_cast<unsigned long long>(u64Episode));
+            const std::string strExpectedNativeId =
+                "platform_qc/" + strQcPackageId + "/v" + std::to_string(u64QcVersion) +
+                "/episode/" + std::to_string(u64Episode) + "/completed";
+            const std::string strQcDigest = jsSubject.value("digest", std::string());
 
+            const auto optQcSourceMeta = readPackageMetaStrict(*m_meta, strQcSourceId);
+            bool bQcSourcePublished = false;
+            if (optQcSourceMeta.has_value() &&
+                packageFromJson(*optQcSourceMeta).m_strProjectId == strProjectId) {
+                if (const auto optQcSourceVersion =
+                        m_meta->getPackageVersion(strQcSourceId, u64QcSourceVersion);
+                    optQcSourceVersion.has_value()) {
+                    bQcSourcePublished =
+                        versionFromJson(*optQcSourceVersion).m_strState == "PUBLISHED";
+                }
+            }
+            if (!bQcSourcePublished) {
+                strError = "platform_qc 的被检来源未发布或不属于本项目";
+                return false;
+            }
+            if (jsSubject.value("kind", "") != "qc" ||
+                jsSubject.value("id", "") != strQcPackageId ||
+                jsSubject.value("version", uint64_t{0}) != u64QcVersion ||
+                jsSubject.value("episode_index", uint64_t{0}) != u64Episode ||
+                !isLowerHexText(strQcDigest, 64) ||
+                jsFact.value("native_id", "") != strExpectedNativeId ||
+                jsSourceRef.value("package_id", "") != strResultPackageId ||
+                jsSourceRef.value("version", uint64_t{0}) != u64ResultVersion ||
+                jsSourceRef.value("manifest_digest", "") !=
+                    resultVersion.m_strManifestDigest ||
+                jsSource.value("path", "") != std::string(szPath) ||
+                jsSource.value("sha256", "") != strQcReportSha) {
+                strError = "platform_qc 未固定到 QC 结果版本/报告";
+                return false;
+            }
+            bool bAnnotationLink = false;
+            for (const Json &jsLink : jsFact.value("links", Json::array())) {
+                if (jsLink.value("type", "") != "checked_by") {
+                    continue;
+                }
+                const Json jsFrom = jsLink.value("from", Json::object());
+                if (jsFrom.value("kind", "") == "annotation" &&
+                    jsFrom.value("id", "") == strQcSourceId &&
+                    jsFrom.value("version", uint64_t{0}) == u64QcSourceVersion &&
+                    jsFrom.value("episode_index", uint64_t{0}) == u64Episode &&
+                    jsFrom.value("digest", "") == strQcAnnotationDigest) {
+                    bAnnotationLink = true;
+                    break;
+                }
+            }
+            bool bAnnotationGap = false;
+            for (const Json &jsGap : jsFact.value("gaps", Json::array())) {
+                if (jsGap.value("field", "") == "annotation_ref") {
+                    bAnnotationGap = true;
+                    break;
+                }
+            }
+            if (!bAnnotationLink && !bAnnotationGap) {
+                strError = "platform_qc 缺少固定标注引用或其显式 gap";
+                return false;
+            }
+            bHasQc = true;
+        } else {
+            strError = "成功转换只允许 platform_conversion/platform_qc 事实";
+            return false;
+        }
+        const std::string strOutboxId = sha256Hex(canonicalJson(jsFact)).substr(0, 32);
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(),
+            "lineage/outbox/" + encodeSegment(strProjectId) + "/" + strOutboxId,
+            dumpJson({{"outbox_id", strOutboxId},
+                      {"fact", jsFact},
+                      {"created_at", strCreatedAt}})));
+    }
+    if (feature.m_bEnabled) {
+        if (bExpectQc && !bHasQc) {
+            bRetryable = true;
+            strError = "成功质检缺少 platform_qc 事实";
+            return false;
+        }
+        // 是否期待 conversion 事实由权威 Manifest 决定，不由 hasQC/vFacts 推断。
+        if (bConversionReportPresent && !bHasConversion) {
+            bRetryable = true;
+            strError = "成功转换缺少 platform_conversion 事实";
+            return false;
+        }
+    }
+    return true;
+}
 
 size_t DistributedEngine::drainLineageOutbox(const std::string &strProjectId) {
     const std::string strPrefix = "lineage/outbox/" + encodeSegment(strProjectId) + "/";
@@ -1667,71 +2342,35 @@ size_t DistributedEngine::drainLineageOutbox(const std::string &strProjectId) {
     return vFacts.size();
 }
 
-void DistributedEngine::maybeAutoRegisterLineagePackage(const std::string &strProjectId,
-                                                       const std::string &strPackageId,
-                                                       int nVersion) {
-    if (m_meta == nullptr || nVersion <= 0) {
-        return;
+/**
+ * @brief 血缘幂等键按 (项目, op, 动作, 资源, 调用方 key) 分域。
+ *
+ * 旧实现用固定 tenant `lineage` + 调用方原始 key：不同项目/不同冲突或导入任务只要用
+ * 同一个 Idempotency-Key 就会命中彼此的回执。这里派生稳定摘要，历史未分域记录不再被
+ * 盲目命中（旧记录形状无法证明归属，宁可重新裁决）。已经按项目+资源分域的 cv24 purge
+ * 保持原 key，不经过本函数。
+ */
+std::string lineageScopedIdemKey(const std::string &strProjectId, const std::string &strOp,
+                                 const std::string &strAction, const std::string &strResource,
+                                 const std::string &strKey) {
+    if (strKey.empty()) {
+        return std::string();
     }
-    lineage::LineageStore store(*m_meta);
-    lineage::FeatureState feature;
-    if (!store.readFeature(feature) || !feature.m_bEnabled) {
-        return;
-    }
-    const auto optMeta = m_meta->getPackageMeta(strPackageId);
-    const auto optVersion = m_meta->getPackageVersion(strPackageId,
-                                                      static_cast<uint64_t>(nVersion));
-    if (!optMeta.has_value() || !optVersion.has_value()) {
-        return;
-    }
-    try {
-        const Json jsMeta = parseJsonStrict(*optMeta, "package meta");
-        const Json jsVersion = parseJsonStrict(*optVersion, "package version");
-        if (jsVersion.value("state", "") != "PUBLISHED") {
-            return;
-        }
-        const Json jsIdentity = {
-            {"package_id", jsMeta.value("package_id", "")},
-            {"version", jsVersion.value("version", uint64_t{0})},
-            {"manifest_digest", jsVersion.value("manifest_digest", "")}};
-        lineage::AdapterContext ctx;
-        lineage::OnlineFeedbackSource onlineSource;
-        std::string strOnlineError;
-        const lineage::OnlineFeedbackStatus eOnline = resolveOnlineFeedbackManifestFromState(
-            *m_meta, strProjectId, jsVersion.value("manifest", Json::object()), ctx, onlineSource,
-            strOnlineError);
-        if (eOnline == lineage::OnlineFeedbackStatus::kInvalid) {
-            logWarn("engine.lineage_online_feedback_invalid",
-                    {{"package_id", strPackageId},
-                     {"version", static_cast<uint64_t>(nVersion)},
-                     {"error", strOnlineError}});
-        }
-        Json jsFact;
-        std::string strAdapterError;
-        if (!lineage::projectPlatformPackage(jsIdentity,
-                                             jsVersion.value("manifest", Json::object()), ctx,
-                                             jsFact, strAdapterError)) {
-            logWarn("engine.lineage_auto_register_failed",
-                    {{"project_id", strProjectId}, {"package_id", strPackageId},
-                     {"version", nVersion}, {"error", strAdapterError}});
-            return;
-        }
-        std::string strValidateError;
-        if (!lineage::validateNativeFact(jsFact, strValidateError)) {
-            logWarn("engine.lineage_auto_register_invalid",
-                    {{"package_id", strPackageId}, {"error", strValidateError}});
-            return;
-        }
-        EngineResult ingested = lineageIngest(strProjectId, {jsFact});
-        if (ingested.m_nStatus != 200) {
-            logWarn("engine.lineage_auto_register_deferred",
-                    {{"project_id", strProjectId}, {"package_id", strPackageId},
-                     {"status", ingested.m_nStatus}});
-        }
-    } catch (const std::exception &ex) {
-        logWarn("engine.lineage_auto_register_error",
-                {{"package_id", strPackageId}, {"error", ex.what()}});
-    }
+    return sha256Hex(strProjectId + "\x1f" + strOp + "\x1f" + strAction + "\x1f" + strResource +
+                     "\x1f" + strKey);
+}
+
+/**
+ * @brief 幂等指纹仍覆盖完整请求正文，并把作用域一并纳入，防止同正文跨目标重放。
+ */
+std::string lineageScopedIdemFingerprint(const std::string &strProjectId,
+                                         const std::string &strOp, const std::string &strAction,
+                                         const std::string &strResource, const Json &jsRequest) {
+    return sha256Hex(canonicalJson(Json{{"project_id", strProjectId},
+                                        {"op", strOp},
+                                        {"action", strAction},
+                                        {"resource", strResource},
+                                        {"request", jsRequest}}));
 }
 
 std::optional<std::string> DistributedEngine::commitLineage(const std::string &strCommand,
@@ -1901,7 +2540,12 @@ std::string DistributedEngine::applyLineageCommand(const Json &jsCmd) {
 
 std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
     const std::string strOp = stringOrEmpty(jsCmd, "op");
-    // cv24 分页/回收的崩溃重放幂等：engine_apply 对 cv24 注入实际 apply 索引。
+    // 命令版本决定同一 op 的解释语义：11/24 = 历史语义，26 = 状态一致性整改语义
+    // （一致批内视图、实际逐项回执、公开 revision + 私有 epoch 双 CAS、同批复核排空）。
+    const uint64_t u64CommandVersion = commandVersionOf(jsCmd);
+    const bool bStateConsistent =
+        u64CommandVersion >= cmd::kStateConsistencyCommandVersion;
+    // cv24/cv26 分页/回收/复核的崩溃重放幂等：engine_apply 注入实际 apply 索引。
     const uint64_t u64ApplyIndex = jsCmd.value("apply_index", uint64_t{0});
     lineage::LineageStore store(*m_meta);
     if (strOp == cmd::kLineageAdmin) {
@@ -1962,19 +2606,24 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         std::vector<Json> vFacts(iterFacts->begin(), iterFacts->end());
         lineage::IngestOutcome outcome;
         std::string strError;
-        if (!store.ingestFacts(strProjectId, vFacts, stringOrEmpty(jsCmd, "created_at"), outcome,
-                               strError)) {
+        if (!store.ingestFacts(
+                strProjectId, vFacts, stringOrEmpty(jsCmd, "created_at"), outcome, strError,
+                bStateConsistent ? lineage::IngestSemantics::kConsistent
+                                 : lineage::IngestSemantics::kLegacy)) {
             if (strError == "血缘批次落盘失败" || strError == "登记序号读取失败") {
                 return applyStorageFailureResult(strError);
             }
             return applyResult(false, "invalid_request", strError, Json::object());
         }
-        // 批次登记后尝试排空待复核队列（父已到达的更正）。有界 100 项，best-effort：
-        // 失败不回滚已提交的事实，队列保留待下次。
+        // cv11 历史语义：批次登记后用一次独立的 best-effort 复核排空（两次写、可能漏项）。
+        // cv26：不在登记成功之后另做一次会改变状态的写；待复核项由维护扫描
+        //       `lineage_review_drain`（cv26，携带实际 apply 索引）在同批结清。
         size_t nReviewed = 0;
-        std::string strReviewError;
-        (void)store.processReviewQueue(strProjectId, stringOrEmpty(jsCmd, "created_at"),
-                                       nReviewed, strReviewError);
+        if (!bStateConsistent) {
+            std::string strReviewError;
+            (void)store.processReviewQueue(strProjectId, stringOrEmpty(jsCmd, "created_at"),
+                                           nReviewed, strReviewError);
+        }
         return applyResult(true, std::string(), std::string(),
                            Json{{"registration_seq", outcome.m_u64RegistrationSeq},
                                 {"accepted", outcome.m_nAccepted},
@@ -2005,6 +2654,23 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         Json jsTask = *optTask;
         Json jsImportMeta = *optMeta;
         const uint64_t u64Epoch = jsImportMeta.value("epoch", uint64_t{0});
+        const uint64_t u64Revision = jsTask.value("revision", uint64_t{0});
+        // cv26：同一裁决内分别 CAS 用户可见 revision 与内部 import_meta.epoch。入口按
+        // import_meta 取真值 epoch（公开 task 已剔除 epoch），不再默认 0。
+        // 幂等回执在更外层、授权之后先行命中：同一请求+key 重放不会走到这里的 revision
+        // 复查（revision 已随首次成功推进）。
+        if (bStateConsistent) {
+            const auto iterRevision = jsCmd.find("expected_revision");
+            if (iterRevision == jsCmd.end() || !iterRevision->is_number_unsigned()) {
+                return applyResult(false, "invalid_request",
+                                   "导入任务动作缺少 expected_revision", Json::object());
+            }
+            if (iterRevision->get<uint64_t>() != u64Revision) {
+                return applyResult(false, "lineage_revision_conflict",
+                                   "导入任务 revision 已变化",
+                                   Json{{"current_revision", u64Revision}});
+            }
+        }
         if (u64Epoch != iterEpoch->get<uint64_t>()) {
             return applyResult(false, "lineage_revision_conflict", "导入任务 epoch 已变化",
                                Json{{"current_epoch", u64Epoch}});
@@ -2034,19 +2700,25 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             jsTask["state"] = "QUEUED";
             jsImportMeta["epoch"] = u64Epoch + 1;
             jsImportMeta["lease_until_ms"] = 0;
-            jsTask["attempt"] = u64Attempt + 1;
+            if (!bStateConsistent) {
+                // 历史 cv11：retry 自身消耗一次 attempt（保留原字节语义）。
+                jsTask["attempt"] = u64Attempt + 1;
+            }
+            // cv26：attempt 只由实际 claim 消耗一次；retry 只重排队并推进 epoch，
+            // 让旧执行者被围栏，不预扣重试次数。
             jsTask["processed"] = 0;
             jsTask["initial_counts"] = emptyCounts();
             jsTask["current_counts"] = emptyCounts();
             jsTask["completed_at"] = nullptr;
             jsTask["last_error_code"] = nullptr;
         }
-        jsTask["revision"] = jsTask.value("revision", uint64_t{0}) + 1;
+        jsTask["revision"] = u64Revision + 1;
         Json jsQuota = readQuota(*m_meta, strProjectId);
         const uint64_t u64Active = jsQuota.value("active_imports", uint64_t{0});
         if (strAction == "cancel") {
             jsQuota["active_imports"] = u64Active > 0 ? u64Active - 1 : 0;
         } else {
+            // retry 让终结时释放的活动名额重新占用；attempt 是否预扣与配额无关。
             jsQuota["active_imports"] = u64Active + 1;
         }
         if (!m_meta->putGenericBatch(metastate_detail::kCfMeta,
@@ -2057,7 +2729,7 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
                                       {quotaKey(strProjectId), dumpJson(jsQuota)}})) {
             return applyStorageFailureResult("导入任务动作落盘失败");
         }
-        return applyResult(true, std::string(), std::string(), jsTask);
+        return applyResult(true, std::string(), std::string(), publicImportTask(jsTask));
     }
 
     if (strOp == cmd::kLineageImportState) {
@@ -2163,6 +2835,43 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             }
             return applyResult(true, std::string(), std::string(), jsClaimed);
         }
+        if (strAction == "fail" && bStateConsistent) {
+            // cv26 执行入口的失败终结：revision 取 apply 读到的权威任务 +1，epoch 已按
+            // import_meta 校验；任务、内部 meta、配额同批提交。旧 cv11 fail 载荷仍由下面
+            // 的历史分支逐字重放，两者不互相解释。
+            if (jsCurrent.value("state", "") != "RUNNING") {
+                return applyResult(false, "lineage_invalid_state", "任务不在运行状态",
+                                   Json{{"current_state", jsCurrent.value("state", "")}});
+            }
+            if (!optMetaCur.has_value()) {
+                return applyResult(false, "not_found", "导入任务内部状态不存在",
+                                   Json::object());
+            }
+            Json jsFailed = jsCurrent;
+            jsFailed["state"] = "FAILED";
+            jsFailed["revision"] = jsCurrent.value("revision", uint64_t{0}) + 1;
+            jsFailed["attempt"] = jsCurrent.value("attempt", uint64_t{0});
+            jsFailed["completed_at"] = jsTask.value("completed_at", Json());
+            jsFailed["last_error_code"] = jsTask.value("last_error_code", Json());
+            Json jsMetaFailed = *optMetaCur;
+            jsMetaFailed["lease_until_ms"] = 0;
+            jsMetaFailed["state"] = "FAILED";
+            Json jsQuotaFailed = readQuota(*m_meta, strProjectId);
+            const uint64_t u64ActiveFailed =
+                jsQuotaFailed.value("active_imports", uint64_t{0});
+            jsQuotaFailed["active_imports"] =
+                u64ActiveFailed > 0 ? u64ActiveFailed - 1 : 0;
+            if (!m_meta->putGenericBatch(
+                    metastate_detail::kCfMeta,
+                    {{importKey(strProjectId, strImportId),
+                      dumpJson(publicImportTask(jsFailed))},
+                     {importMetaKey(strProjectId, strImportId), dumpJson(jsMetaFailed)},
+                     {quotaKey(strProjectId), dumpJson(jsQuotaFailed)}})) {
+                return applyStorageFailureResult("导入失败状态落盘失败");
+            }
+            return applyResult(true, std::string(), std::string(),
+                               publicImportTask(jsFailed));
+        }
         if (strAction == "fail") {
             Json jsQuota = readQuota(*m_meta, strProjectId);
             const uint64_t u64Active = jsQuota.value("active_imports", uint64_t{0});
@@ -2178,6 +2887,260 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         }
         if (strAction != "finish") {
             return applyResult(false, "invalid_request", "未知的导入状态动作", Json::object());
+        }
+        if (bStateConsistent) {
+            // cv26 finish：用 ingress ordinal → projected record 映射，在事实/实体/边结算
+            // 之后按 **实际** 逐项裁决生成 import_item、任务计数与终态，并与任务、内部
+            // meta、配额同批提交。不接受 worker 在物化阶段预判的状态。
+            const auto iterRecords = jsCmd.find("records");
+            const auto iterItems = jsCmd.find("items");
+            if (iterRecords == jsCmd.end() || !iterRecords->is_array() ||
+                iterItems == jsCmd.end() || !iterItems->is_array()) {
+                return applyResult(false, "invalid_request", "导入结果字段缺失", Json::object());
+            }
+            if (jsCurrent.value("state", "") != "RUNNING") {
+                return applyResult(false, "lineage_invalid_state", "任务不在运行状态",
+                                   Json{{"current_state", jsCurrent.value("state", "")}});
+            }
+            if (!optMetaCur.has_value()) {
+                return applyResult(false, "not_found", "导入任务内部状态不存在",
+                                   Json::object());
+            }
+            std::vector<lineage::ProjectedRecord> vRecords;
+            vRecords.reserve(iterRecords->size());
+            for (const Json &jsRecord : *iterRecords) {
+                lineage::ProjectedRecord record;
+                record.m_strRecordType = jsRecord.value("record_type", "");
+                record.m_strRecordId = jsRecord.value("record_id", "");
+                record.m_strProducerComponent = jsRecord.value("producer_component", "");
+                record.m_strProducerVersion = jsRecord.value("producer_version", "");
+                record.m_jsOccurredAt = jsRecord.value("occurred_at", Json());
+                record.m_jsEventSeq = jsRecord.value("event_seq", Json());
+                record.m_jsCorrection = jsRecord.value("correction", Json());
+                record.m_jsSource = jsRecord.value("source", Json::object());
+                record.m_jsSubject = jsRecord.value("subject", Json());
+                record.m_vLinks = jsRecord.value("links", Json::array());
+                record.m_vGaps = jsRecord.value("gaps", Json::array());
+                record.m_jsPayload = jsRecord.value("payload", Json::object());
+                vRecords.push_back(std::move(record));
+            }
+            struct IngressItem {
+                uint64_t m_u64Ordinal = 0;
+                int64_t m_i64RecordIndex = -1;
+                std::string m_strStatus;
+                Json m_jsReason = nullptr;
+                std::string m_strRecordType;
+                std::string m_strRecordId;
+            };
+            // 每条 vRecords 必须有且只有一条 import_item 指向它；反向，-1 只表示
+            // materializer 真正产生的“无事实终态”（invalid/unsupported）。missing、
+            // 重复、越界、unsigned 溢出和“假 accepted(-1)”都在任何落盘前拒绝。
+            std::vector<size_t> vRecordMapped(vRecords.size(), 0);
+            std::vector<IngressItem> vIngress;
+            vIngress.reserve(iterItems->size());
+            std::set<uint64_t> setOrdinals;
+            for (const Json &jsItem : *iterItems) {
+                if (!jsItem.is_object()) {
+                    return applyResult(false, "invalid_request", "导入项形状非法",
+                                       Json::object());
+                }
+                const auto iterOrdinal = jsItem.find("index_ordinal");
+                if (iterOrdinal == jsItem.end() || !iterOrdinal->is_number_unsigned()) {
+                    return applyResult(false, "invalid_request", "导入项缺少 index_ordinal",
+                                       Json::object());
+                }
+                IngressItem item;
+                item.m_u64Ordinal = iterOrdinal->get<uint64_t>();
+                if (!setOrdinals.insert(item.m_u64Ordinal).second) {
+                    return applyResult(false, "invalid_request", "导入项 ordinal 重复",
+                                       Json::object());
+                }
+                const auto iterStatus = jsItem.find("status");
+                if (iterStatus == jsItem.end() || !iterStatus->is_string()) {
+                    return applyResult(false, "invalid_request", "导入项缺少 status",
+                                       Json::object());
+                }
+                item.m_strStatus = iterStatus->get<std::string>();
+                const auto iterRecordIndex = jsItem.find("record_index");
+                if (iterRecordIndex == jsItem.end()) {
+                    return applyResult(false, "invalid_request", "导入项缺少 record_index",
+                                       Json::object());
+                }
+                if (iterRecordIndex->is_number_unsigned()) {
+                    const uint64_t u64Index = iterRecordIndex->get<uint64_t>();
+                    if (u64Index >
+                        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        return applyResult(false, "invalid_request",
+                                           "导入项 record_index 溢出", Json::object());
+                    }
+                    item.m_i64RecordIndex = static_cast<int64_t>(u64Index);
+                } else if (iterRecordIndex->is_number_integer()) {
+                    item.m_i64RecordIndex = iterRecordIndex->get<int64_t>();
+                } else {
+                    return applyResult(false, "invalid_request",
+                                       "导入项 record_index 类型非法", Json::object());
+                }
+                if (item.m_i64RecordIndex < -1) {
+                    return applyResult(false, "invalid_request",
+                                       "导入项 record_index 非法", Json::object());
+                }
+                if (item.m_i64RecordIndex >= 0) {
+                    const size_t nRecord = static_cast<size_t>(item.m_i64RecordIndex);
+                    if (nRecord >= vRecords.size()) {
+                        return applyResult(false, "invalid_request",
+                                           "导入项 record_index 越界", Json::object());
+                    }
+                    ++vRecordMapped[nRecord];
+                } else if (item.m_strStatus != "invalid" &&
+                           item.m_strStatus != "unsupported") {
+                    // materializer 只为解析/校验阶段已判终态、没有投影记录的项写 -1。
+                    return applyResult(false, "invalid_request",
+                                       "未映射导入项只能是无事实终态", Json::object());
+                }
+                if (const auto iterReason = jsItem.find("reason_code");
+                    iterReason != jsItem.end() && !iterReason->is_null() &&
+                    !iterReason->is_string()) {
+                    return applyResult(false, "invalid_request",
+                                       "导入项 reason_code 类型非法", Json::object());
+                }
+                item.m_jsReason = jsItem.value("reason_code", Json());
+                if (const auto iterType = jsItem.find("record_type");
+                    iterType != jsItem.end()) {
+                    if (!iterType->is_string()) {
+                        return applyResult(false, "invalid_request",
+                                           "导入项 record_type 类型非法", Json::object());
+                    }
+                    item.m_strRecordType = iterType->get<std::string>();
+                }
+                if (const auto iterId = jsItem.find("record_id"); iterId != jsItem.end()) {
+                    if (!iterId->is_string()) {
+                        return applyResult(false, "invalid_request",
+                                           "导入项 record_id 类型非法", Json::object());
+                    }
+                    item.m_strRecordId = iterId->get<std::string>();
+                }
+                vIngress.push_back(std::move(item));
+            }
+            for (size_t nRecord = 0; nRecord < vRecordMapped.size(); ++nRecord) {
+                if (vRecordMapped[nRecord] != 1) {
+                    return applyResult(false, "invalid_request",
+                                       "投影记录缺少或重复映射", Json::object());
+                }
+            }
+            const Json jsTaskPredicted = jsCmd.value("task", Json::object());
+            const std::string strReceivedAt =
+                jsTaskPredicted.value("completed_at", std::string());
+            Json jsResponseTask = Json::object();
+            const lineage::LineageWritePlan plan = [&](const lineage::IngestOutcome &result,
+                                                       std::vector<MetaState::RawWrite> &vExtras,
+                                                       std::string &strPlanError) {
+                if (result.m_vStatuses.size() != vRecords.size()) {
+                    strPlanError = "导入逐项裁决数量与记录不一致";
+                    return false;
+                }
+                Json jsCounts = emptyCounts();
+                for (const char *pszBucket :
+                     {"accepted", "already_received", "pending_reference", "invalid", "conflict",
+                      "unsupported", "canceled"}) {
+                    jsCounts[pszBucket] = uint64_t{0};
+                }
+                for (const IngressItem &item : vIngress) {
+                    std::string strStatus =
+                        item.m_strStatus.empty() ? "invalid" : item.m_strStatus;
+                    Json jsReason = item.m_jsReason;
+                    std::string strRecordType = item.m_strRecordType;
+                    std::string strRecordId = item.m_strRecordId;
+                    std::string strSha;
+                    std::string strEvidence;
+                    if (item.m_i64RecordIndex >= 0) {
+                        const size_t nRecord = static_cast<size_t>(item.m_i64RecordIndex);
+                        const lineage::ProjectedRecord &record = vRecords[nRecord];
+                        strStatus = result.m_vStatuses[nRecord];
+                        strRecordType = record.m_strRecordType;
+                        strRecordId = record.m_strRecordId;
+                        strSha = recordShaOf(record);
+                        strEvidence = lineage::evidenceId(
+                            strProjectId, record.m_strProducerComponent, record.m_strRecordId,
+                            strSha);
+                        // 逐项终态本身即"已决/未决"的权威说明：等待父引用、异摘要冲突
+                        // 都必须给出固定 reason_code，不能沿用物化阶段的可空预判。
+                        if (strStatus == "pending_reference") {
+                            jsReason = "REFERENCE_MISSING";
+                        } else if (strStatus == "conflict") {
+                            jsReason = "IMMUTABLE_CONFLICT";
+                        } else if (strStatus == "invalid") {
+                            // 带 record_index 的 invalid 来自更正链校验（环/跨主体/伪造）；
+                            // 缺字段等整批错误在 ingest 前已拒绝。
+                            jsReason = jsReason.is_null() ? Json("INVALID_CORRECTION")
+                                                          : jsReason;
+                        } else {
+                            jsReason = nullptr;
+                        }
+                    }
+                    bumpCount(jsCounts, strStatus);
+                    Json jsItemOut = {
+                        {"import_id", strImportId},
+                        {"index_ordinal", item.m_u64Ordinal},
+                        {"record_type", strRecordType},
+                        {"record_id", strRecordId},
+                        {"initial_status", strStatus},
+                        {"status", strStatus},
+                        {"reason_code", jsReason},
+                        {"record_sha256", strSha.empty() ? Json() : Json(strSha)},
+                        {"evidence_id", strEvidence.empty() ? Json() : Json(strEvidence)},
+                        {"registration_seq", nullptr},
+                        {"revision", 1}};
+                    vExtras.push_back(MetaState::rawPut(
+                        MetaState::cfMeta(),
+                        itemKey(strProjectId, strImportId, item.m_u64Ordinal),
+                        dumpJson(jsItemOut)));
+                }
+                const bool bClean = jsCounts["invalid"].get<uint64_t>() == 0 &&
+                                    jsCounts["unsupported"].get<uint64_t>() == 0 &&
+                                    jsCounts["conflict"].get<uint64_t>() == 0 &&
+                                    jsCounts["pending_reference"].get<uint64_t>() == 0;
+                Json jsTaskDone = jsCurrent;
+                jsTaskDone["state"] = bClean ? "SUCCEEDED" : "PARTIAL";
+                jsTaskDone["processed"] = vIngress.size();
+                jsTaskDone["total"] = vIngress.size();
+                jsTaskDone["initial_counts"] = jsCounts;
+                jsTaskDone["current_counts"] = jsCounts;
+                // revision 以 apply 时读到的权威任务为基，不复用调用方的物化快照。
+                jsTaskDone["revision"] = jsCurrent.value("revision", uint64_t{0}) + 1;
+                jsTaskDone["completed_at"] =
+                    jsTaskPredicted.value("completed_at", Json());
+                jsTaskDone["last_error_code"] = nullptr;
+                vExtras.push_back(MetaState::rawPut(
+                    MetaState::cfMeta(), importKey(strProjectId, strImportId),
+                    dumpJson(publicImportTask(jsTaskDone))));
+                Json jsMetaDone = *optMetaCur;
+                jsMetaDone["lease_until_ms"] = 0;
+                jsMetaDone["state"] = jsTaskDone.value("state", "");
+                vExtras.push_back(MetaState::rawPut(
+                    MetaState::cfMeta(), importMetaKey(strProjectId, strImportId),
+                    dumpJson(jsMetaDone)));
+                Json jsQuotaDone = readQuota(*m_meta, strProjectId);
+                const uint64_t u64ActiveDone =
+                    jsQuotaDone.value("active_imports", uint64_t{0});
+                jsQuotaDone["active_imports"] = u64ActiveDone > 0 ? u64ActiveDone - 1 : 0;
+                vExtras.push_back(MetaState::rawPut(
+                    MetaState::cfMeta(), quotaKey(strProjectId), dumpJson(jsQuotaDone)));
+                jsResponseTask = publicImportTask(jsTaskDone);
+                return true;
+            };
+            lineage::IngestOutcome outcome;
+            std::string strIngestError;
+            if (!store.ingestRecordsWithPlan(strProjectId, vRecords, strReceivedAt, {}, plan,
+                                             outcome, strIngestError,
+                                             lineage::IngestSemantics::kConsistent)) {
+                if (strIngestError == "血缘批次落盘失败" ||
+                    strIngestError == "登记序号读取失败" ||
+                    strIngestError == "血缘写入计划拒绝") {
+                    return applyStorageFailureResult(strIngestError);
+                }
+                return applyResult(false, "invalid_request", strIngestError, Json::object());
+            }
+            return applyResult(true, std::string(), std::string(), jsResponseTask);
         }
         // finish：后台领取者已解析完批次，携带记录与逐项状态推进到终态。
         {
@@ -2542,12 +3505,23 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             return applyResult(true, std::string(), std::string(),
                                Json{{"reviewed", 0}, {"skipped", "lineage_disabled"}});
         }
+        const size_t nLimit = static_cast<size_t>(iterLimit->get<uint64_t>());
         size_t nProcessed = 0;
         std::string strReviewError;
-        if (!store.processReviewQueue(strProjectId, stringOrEmpty(jsCmd, "now"), nProcessed,
-                                      strReviewError)) {
+        // cv26：只结清本批实际得到终态的项，事实/队列/进度同一 WriteBatch；携带本次
+        // 实际 apply 索引时同一索引重放不翻页。cv11 历史日志仍走旧 best-effort 队列。
+        const bool bDrained =
+            bStateConsistent
+                ? store.processReviewQueueConsistent(strProjectId, stringOrEmpty(jsCmd, "now"),
+                                                     nLimit, u64ApplyIndex, nProcessed,
+                                                     strReviewError)
+                : store.processReviewQueue(strProjectId, stringOrEmpty(jsCmd, "now"), nProcessed,
+                                           strReviewError);
+        if (!bDrained) {
             if (strReviewError == "血缘批次落盘失败" || strReviewError == "登记序号读取失败" ||
-                strReviewError == "待复核队列失效失败") {
+                strReviewError == "待复核队列失效失败" ||
+                strReviewError == "待复核队列读取失败" ||
+                strReviewError == "血缘写入计划拒绝") {
                 return applyStorageFailureResult(strReviewError);
             }
             return applyResult(false, "invalid_request", strReviewError, Json::object());
@@ -3633,8 +4607,11 @@ EngineResult DistributedEngine::lineageAdmin(bool bEnabled, uint64_t u64Expected
 
 EngineResult DistributedEngine::lineageIngest(const std::string &strProjectId,
                                               const std::vector<Json> &vFacts) {
+    // 血缘登记受 cv26 一致视图整改影响：新写方显式 cv26，由 commit() 的全成员版本门控
+    // 决定能否提交；不得静默回退到 cv11（那会重新引入批内看不到暂存的问题）。
     return translateLineageCommit(
-        commitLineage(cmd::encodeLineageIngest(strProjectId, vFacts, nowRfc3339()),
+        commitLineage(cmd::encodeLineageIngest(strProjectId, vFacts, nowRfc3339(),
+                                               cmd::kStateConsistencyCommandVersion),
                       lineageInternalAuth(strProjectId)),
         "血缘事实登记");
 }
@@ -4605,15 +5582,20 @@ EngineResult DistributedEngine::lineageCreateImport(const std::string &strProjec
         {"created_at", strCreatedAt},
         {"started_at", nullptr},
         {"completed_at", nullptr}};
+    // 新执行入口统一 cv26：enqueue 与后续 claim/finish/fail 使用同一全成员版本门控。
+    // 若集群仍有只支持 11/24/25 的成员，enqueue 在进入 Raft 前即被 cluster_version_too_old
+    // 拒绝，不会出现"能入队/领取但无法 finish"的半升级窗口。
     const EngineResult enqueued = translateLineageCommit(
-        commitLineage(cmd::encodeLineageImportState(strProjectId, strImportId, "enqueue",
-                                                    jsQueuedTask, Json(), Json(), 1),
+        commitLineage(cmd::encodeLineageImportState(
+                          strProjectId, strImportId, "enqueue", jsQueuedTask, Json(), Json(), 1,
+                          cmd::kStateConsistencyCommandVersion),
                       lineageInternalAuth(strProjectId)),
         "血缘导入入队");
     if (enqueued.m_nStatus == 200) {
         return {202, publicImportTask(jsQueuedTask)};
     }
-    // 幂等重放：任务已存在时返回既有任务，不重复创建。
+    // 幂等重放：任务已存在时返回既有任务，不重复创建。import_id 由摘要派生，同 id
+    // 即同 transfer 内容，不需要额外的异摘要分支。
     if (const auto optTask = readMetaJson(*m_meta, importKey(strProjectId, strImportId));
         optTask.has_value()) {
         return {202, *optTask};
@@ -4747,7 +5729,6 @@ EngineResult DistributedEngine::lineageImportAction(const std::string &strProjec
                                                     const std::string &strUserId,
                                                     const std::string &strSessionDigest,
                                                     const std::string &strIdempotencyKey) {
-    (void)jsRequest;
     const auto optAuth =
         lineageUserAuth(strProjectId, strUserId, strSessionDigest, kLineageManagePermission);
     if (!optAuth.has_value()) {
@@ -4756,19 +5737,30 @@ EngineResult DistributedEngine::lineageImportAction(const std::string &strProjec
     if (strAction != "cancel" && strAction != "retry") {
         return lineageError(400, "invalid_request", "未知任务动作");
     }
+    const auto iterRevision = jsRequest.find("expected_revision");
+    if (iterRevision == jsRequest.end() || !iterRevision->is_number_unsigned()) {
+        return lineageError(400, "invalid_request", "导入任务动作缺少 expected_revision");
+    }
+    const uint64_t u64ExpectedRevision = iterRevision->get<uint64_t>();
     if (!ensureFreshRead()) {
         return lineageError(503, "database_unavailable", "元数据未跟上 Leader，请重试");
     }
-    const auto optTask = readMetaJson(*m_meta, importKey(strProjectId, strImportId));
-    if (!optTask.has_value()) {
+    const auto optMeta = readMetaJson(*m_meta, importMetaKey(strProjectId, strImportId));
+    if (!optMeta.has_value()) {
         return lineageError(404, "not_found", "导入任务不存在");
     }
-    const uint64_t u64Epoch = optTask->value("epoch", uint64_t{0});
+    // 公开 task 已剔除 epoch；内部真值只在 import_meta。入口据此填 expected_epoch，
+    // 不再默认 0（否则刚创建的可取消任务也会被 apply 判成 epoch 冲突）。
+    const uint64_t u64Epoch = optMeta->value("epoch", uint64_t{0});
+    const std::string strScopedKey = lineageScopedIdemKey(
+        strProjectId, cmd::kLineageImportTransition, strAction, strImportId, strIdempotencyKey);
+    const std::string strFingerprint = lineageScopedIdemFingerprint(
+        strProjectId, cmd::kLineageImportTransition, strAction, strImportId, jsRequest);
     return translateLineageCommit(
-        commitLineage(cmd::encodeLineageImportTransition(strProjectId, strImportId, strAction,
-                                                         u64Epoch, strUserId, nowRfc3339()),
-                      optAuth.value(), strIdempotencyKey,
-                      sha256Hex(canonicalJson(jsRequest))),
+        commitLineage(cmd::encodeLineageImportTransition(
+                          strProjectId, strImportId, strAction, u64ExpectedRevision, u64Epoch,
+                          strUserId, nowRfc3339()),
+                      optAuth.value(), strScopedKey, strFingerprint),
         "血缘导入任务动作");
 }
 
@@ -4856,12 +5848,17 @@ EngineResult DistributedEngine::lineageResolveConflict(const std::string &strPro
                                      ? jsRequest["expected_revision"].get<uint64_t>()
                                      : static_cast<uint64_t>(
                                            jsRequest["expected_revision"].get<int64_t>());
+    // 幂等按项目 + 冲突组 + 动作分域：不同冲突用同一个 Idempotency-Key 时不得互相回放。
+    const std::string strScopedKey = lineageScopedIdemKey(
+        strProjectId, cmd::kLineageConflictResolve, "resolve", strConflictId, strIdempotencyKey);
+    const std::string strFingerprint = lineageScopedIdemFingerprint(
+        strProjectId, cmd::kLineageConflictResolve, "resolve", strConflictId, jsRequest);
     return translateLineageCommit(
         commitLineage(cmd::encodeLineageConflictResolve(
             strProjectId, strConflictId, u64Expected, jsRequest["decision"].get<std::string>(),
             jsRequest.value("selected_record_sha256", Json()),
             jsRequest["reason"].get<std::string>(), strUserId, nowRfc3339()),
-            optAuth.value(), strIdempotencyKey, sha256Hex(canonicalJson(jsRequest))),
+            optAuth.value(), strScopedKey, strFingerprint),
         "血缘矛盾处理");
 }
 
@@ -4980,10 +5977,14 @@ EngineResult DistributedEngine::lineageCreateBackfill(const std::string &strProj
                          {"created_at", strCreatedAt},
                          {"completed_at", strCompletedAt},
                          {"error_code", bPartial ? Json("PARTIAL_HISTORY") : Json()}};
+    const std::string strScopedKey = lineageScopedIdemKey(
+        strProjectId, cmd::kLineageBackfillTask, "create", "available_history",
+        strIdempotencyKey);
+    const std::string strFingerprint = lineageScopedIdemFingerprint(
+        strProjectId, cmd::kLineageBackfillTask, "create", "available_history", jsRequest);
     EngineResult saved = translateLineageCommit(
-        commitLineage(cmd::encodeLineageBackfillTask(strProjectId, jsTask),
-                      optAuth.value(), strIdempotencyKey,
-                      sha256Hex(canonicalJson(jsRequest))),
+        commitLineage(cmd::encodeLineageBackfillTask(strProjectId, jsTask), optAuth.value(),
+                      strScopedKey, strFingerprint),
         "补登记任务");
     if (saved.m_nStatus != 200) {
         return saved;
@@ -5025,11 +6026,15 @@ EngineResult DistributedEngine::lineageSetFeature(const std::string &strUserId,
     const int64_t i64NowMs = epochMsNow();
     const std::string strUpdatedAt = formatRfc3339(
         std::chrono::system_clock::time_point(std::chrono::milliseconds(i64NowMs)));
-    const std::string strFingerprint = sha256Hex(canonicalJson(jsRequest));
+    // feature 是全局资源：仍按操作/资源分域，避免与其它管理命令共用 key 时串回执。
+    const std::string strScopedKey = lineageScopedIdemKey(
+        std::string(), cmd::kLineageAdmin, "set_feature", "feature", strIdempotencyKey);
+    const std::string strFingerprint = lineageScopedIdemFingerprint(
+        std::string(), cmd::kLineageAdmin, "set_feature", "feature", jsRequest);
     return translateLineageCommit(
         commitLineage(
             cmd::encodeLineageAdmin(bEnabled, u64Expected, strUpdatedAt, i64NowMs, "admin",
-                                    strIdempotencyKey, strFingerprint),
+                                    strScopedKey, strFingerprint),
             optAuth.value()),
         "血缘功能开关");
 }

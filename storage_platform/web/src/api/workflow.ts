@@ -76,6 +76,8 @@ export interface QualityFlow {
   progress?: number;
   annotation_version?: number;
   annotation_digest?: string;
+  /** 当前标注提交身份；AI QC baseline 用它固定 submission/round/qc_ref。 */
+  submission_id?: string;
   annotator_id?: string;
   assignee_id?: string;
   task_id?: string;

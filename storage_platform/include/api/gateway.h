@@ -157,6 +157,7 @@ private:
      * - 项目一律取认证上下文，导入/查询请求体不接受 project_id（管理端 rebuild_create 例外）。
      */
     bool handleLineage(RequestContext &ctxRequest);
+    bool handleAi(RequestContext &ctxRequest);
     /**
      * @brief 在线管理信封的公共输入。
      *

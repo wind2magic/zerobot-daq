@@ -1833,7 +1833,7 @@ int main(int argc, char **argv) {
         });
         // 共享游标与派生缓存的任务留在同一域；不同域各自计时，不相互等待。
         sp::PeriodicTasks maintenance;
-        for (const std::string strDomain : {"uploads", "gc", "sessions", "repair", "snapshot"}) {
+        for (const std::string strDomain : {"uploads", "gc", "sessions", "repair", "snapshot", "ai"}) {
             maintenance.add(std::chrono::seconds(config.m_nExpireSweepSeconds),
                 [&api, strDomain] { api.runMaintenanceDomain(strDomain); },
                 [strDomain] { sp::logWarn("maintenance.failed", {{"domain", strDomain}}); });

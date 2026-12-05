@@ -38,7 +38,94 @@ namespace cmd {
 //   （§5.8.4/§5.9.2 点名的风险）。
 // - 本常量只用于两处能力判定：apply 侧拒绝 cv 高于本值的命令（fail-stop），以及
 //   Membership 上报本节点支持的最高版本。登记表不得引用它（见下）。
-inline constexpr uint64_t kCurrentCommandVersion = 25;
+//
+// 26 = 状态一致性评审整改族（Raft 锁定追加守卫、反馈旧包接管的确定性解释等）的固定复制
+// 边界。独立字面量：Raft 锁定追加守卫与该族各显式兼容分支共用同一版本，不随未来最高支持
+// 版本漂移。登记表仍按各 op 的历史最低版本登记（反馈接管保持 25），新编码方显式写 26。
+inline constexpr uint64_t kStateConsistencyCommandVersion = 26;
+// 27 = OpenAI 官方端点配置写入（`ai_config_set_v1`）的固定复制边界。
+// - 独立字面量：只允许全体已提交 voter+learner 明确支持 27 时提交；旧节点重放该 op 因
+//   cv 高于其最高支持版本 fail-stop，而不是把配置写入当未知命令静默跳过。
+// - 12/13 仍保持休眠；26 及以下的历史 op 最低版本不变。
+inline constexpr uint64_t kAiOpenAiCommandVersion = 27;
+// 28 = AI 能力开关与 AI Worker 登记，以及带显式 protocol/output_mode 的配置写入
+// （`ai_feature_set_v1` / `ai_worker_register_v1` / `ai_worker_update_v1` /
+// `ai_config_set_v2`）的固定复制边界。
+// - 独立字面量，不复用 cv27：cv27 的既有命令体（尤其是 `ai_config_set_v1` 的五个字段与
+//   "仅 openai_response"语义）是已落盘历史，不得原地扩展解释。新 op/新字段一律走 cv28，
+//   旧二进制重放这些命令因 cv 高于其最高支持版本 fail-stop 而不是静默跳过。
+// - 26/27 的历史 op 最低版本不变；`kAiOpenAiCommandVersion` 仍固定为 27。
+inline constexpr uint64_t kAiControlCommandVersion = 28;
+// 29 = 隔离执行的任务创建（携带服务端冻结描述符）的固定复制边界；cv27/28 字节语义不变。
+inline constexpr uint64_t kAiFrozenTaskCommandVersion = 29;
+// 30 = AI 候选写入标注草稿的“来源”固定复制边界（`ai_annotation_import_v1`）。
+//
+// - 只追加：在单次 apply 内把服务端已持久化成功结果中的候选规范化为草稿事件，并同批写入
+//   草稿级 ai_sources 侧记录；旧 cv1/7/10/26 的草稿/提交命令语义保持不变。
+// - 独立字面量：全体 voter+learner 明确支持 30 才允许提交；旧节点重放该 op 因 cv 高于其
+//   最高支持版本 fail-stop，而不是把来源写入当未知命令静默跳过。
+// - cv27..29 的 AI op 最低版本不变；`kAiFrozenTaskCommandVersion` 仍固定为 29。
+inline constexpr uint64_t kAiAnnotationProvenanceCommandVersion = 30;
+// 31 = 带来源的草稿保存（`put_annotation_draft_ai`）的固定复制边界。
+//
+// - 只对已持久化 ai_sources 的草稿启用：服务端用纯对账器维护 ATTACHED/REMOVED、人工
+//   编辑理由与 review_required，客户端不能自带 ai_sources。
+// - 独立字面量：全体 voter+learner 明确支持 31 才允许提交；cv30 的来源导入语义不变，
+//   旧 cv1/7 草稿命令也不得被解释成本命令。
+inline constexpr uint64_t kAiAnnotationDraftCommandVersion = 31;
+// 32 = 带来源的正式提交（`submit_annotation_episode_ai`）的固定复制边界。
+//
+// - 复用既有发布/Manifest/流转/规则 QC/幂等事务，只额外在同一个 WriteBatch 追加来源
+//   采纳事实；不改变 cv7/10 提交语义，也不读取短生命周期 AI 任务。
+// - 独立字面量：全体 voter+learner 明确支持 32 才允许提交。
+inline constexpr uint64_t kAiAnnotationSubmitCommandVersion = 32;
+// 33 = 生产单项目 AI 激活与专用 Worker 凭据签发的固定复制边界。
+//
+// - 只接受精确 cv33：项目激活写入/撤销、专用凭据签发/撤销、生产任务创建与生产来源导入；
+//   管理写要求在线管理员授权上下文，任务/导入由各自 apply 复核 production_activation。
+// - 激活记录材料变化必须使用严格更大的 authorization generation；同代际只允许等价
+//   attestation 刷新或撤销。凭据命令只携带 SHA-256 摘要，明文令牌绝不进入 Raft/存储。
+inline constexpr uint64_t kAiProductionCommandVersion = 33;
+// 34 = 配置元数据扩展（`ai_config_set_v3`）的固定复制边界。
+//
+// - 只在配置写入显式携带 reasoning_effort / context_window_tokens /
+//   max_output_window_tokens 时使用；省略这些字段的旧配置写入仍走 cv28
+//   `ai_config_set_v2`，其字节语义保持不变。
+// - 独立字面量：全体 voter+learner 明确支持 34 才允许提交；旧节点重放该 op 因 cv 高于其
+//   最高支持版本 fail-stop，而不是把新字段当未知字段静默忽略。
+inline constexpr uint64_t kAiConfigMetadataCommandVersion = 34;
+// 35 = 独立 AI QC 项目激活与生产 QC 任务执行的固定复制边界。
+//
+// - 只接受精确 cv35：`ai_project_activation_set_qc_v1` / `ai_project_activation_disable_qc_v1`
+//   独立键族与 `profile.kind=qc`；`ai_task_create_qc_v1` 以及 QC 执行共享 op 的 cv35 分支。
+// - 标注 cv33 的 op/字节语义不变；QC 记录不可当作标注记录，反之亦然。
+// - 独立字面量：全体 voter+learner 明确支持 35 才允许提交；旧节点重放 fail-stop。
+inline constexpr uint64_t kAiQcActivationCommandVersion = 35;
+// 36 = 整段 Episode QC 的固定复制边界（显式 opt-in，最多 20 秒，冻结全部标注）。
+//
+// - 独立 op：`ai_project_activation_set_qc_episode_v1` /
+//   `ai_project_activation_disable_qc_episode_v1` / `ai_task_create_qc_episode_v1`。
+// - cv35 短窗策略（≤5 秒/≤3 段）字节语义不变；cv36 只用于 `window_us>5s` 的整段策略。
+// - 独立字面量：全体 voter+learner 明确支持 36 才允许提交；旧节点重放 fail-stop。
+inline constexpr uint64_t kAiQcEpisodeCommandVersion = 36;
+// 37 = 三路同步整段 QC 的固定复制边界（显式 opt-in，最多 20 秒、恰好 3 路相机）。
+//
+// - 独立 op：`ai_project_activation_set_qc_sync_episode_v1` /
+//   `ai_project_activation_disable_qc_sync_episode_v1` /
+//   `ai_task_create_qc_sync_episode_v1` / `ai_worker_credential_issue_qc_sync_episode_v1`。
+// - 激活记录用 `camera_keys`（恰好 3 个互不相同的 feature 名）取代 `camera`；旧 cv35/36
+//   记录与策略摘要逐字不变，不能由它们隐式放大成同步 scope。
+// - 独立字面量：全体 voter+learner 明确支持 37 才允许提交；旧节点重放 fail-stop。
+inline constexpr uint64_t kAiQcSyncEpisodeCommandVersion = 37;
+// 38 = 标注工作区预览重绑（`rebind_annotation_preview_v1`）的固定复制边界。
+//
+// - 只用于本地诊断/维护场景：把已 READY 的工作区从旧预览版本切换到同包的下一个
+//   PUBLISHED 版本，不改标注、审核、质量记录，也不删除任何历史预览版本。
+// - 只接受精确 cv38；旧节点重放该 op 时因 cv 高于其最高支持版本 fail-stop，而不会把
+//   工作区预览身份当成未知字段静默忽略。
+// - 独立字面量：最高支持版本漂移不得抬高它；cv37 及更早命令的字节语义不变。
+inline constexpr uint64_t kAnnotationRebindPreviewCommandVersion = 38;
+inline constexpr uint64_t kCurrentCommandVersion = kAnnotationRebindPreviewCommandVersion;
 // 块记录与上传分片引用原子登记；旧成员必须先升级，不能忽略新字段继续施加。
 inline constexpr uint64_t kUploadPartAtomicCommandVersion = 8;
 // 基线版本：无 cv 字段的存量日志按此处理。
@@ -92,9 +179,13 @@ inline constexpr uint64_t kLineageCommandVersion = 11;
 //   `lineage_query_purge` 的墓碑形状、`lineage_rebuild` 的阶段字段）保持字节级语义不变；
 //   维护族只**新增**动作，不改旧 op 的语义。
 inline constexpr uint64_t kLineageMaintenanceCommandVersion = 24;
-// 25 = 线上反馈 FULL raw 的复制预留/旧包接管（reserve_feedback_raw_v1）。
+// 25 = 线上反馈 FULL raw 的复制预留/旧包接管（reserve_feedback_raw_v1）的历史最低登记版本。
 //
-// - 独立字面量：登记值与编码版本固定为 25，不随 kCurrentCommandVersion 漂移。
+// - 独立字面量：登记值固定为 25，不随 kCurrentCommandVersion 漂移，旧 cv25 日志因此仍被
+//   识别为同一 op。
+// - 新编码显式写 kStateConsistencyCommandVersion（26）：cv26 才接受完整的非抛异常接管载荷
+//   校验；cv25 日志继续按历史语义解释，仅把旧实现会抛 JSON 异常的窄类确定性转为
+//   invalid_request 并把持久化解释版本抬到 26（见 docs/distributed-operations.md R01）。
 // - 预留索引在同一个 apply 内分配包/草稿版本并写入规范身份，跨 state-dir/重启/TTL
 //   仍返回同一 pin；旧节点重放该 op 因 cv 高于最高支持版本 fail-stop。
 inline constexpr uint64_t kFeedbackReservationCommandVersion = 25;
@@ -300,6 +391,8 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         {"publish_version_v2", kWorkspaceFreezeCommandVersion},
         {"publish_version_v3", 6},
         {"prepare_annotation_v2", kWorkspaceFreezeCommandVersion},
+        // cv38：标注预览重绑。独立 op 名与精确版本边界；apply 分支与登记同批提交。
+        {"rebind_annotation_preview_v1", kAnnotationRebindPreviewCommandVersion},
         // 登录失败路径统一（与 apply 分支同批提交）。
         {"record_login_failure_v2", kLoginFailureV2CommandVersion},
         // cv=3：跨节点 GC 的启用标记、批量删除、回填与完成。四条命令与各自 apply 分支
@@ -372,8 +465,55 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         {"collection_task_attribution_v2", kCollectionTaskAttributionV2CommandVersion},
         {"collection_task_order_report_v1", kCollectionTaskOrderReportCommandVersion},
         {"collection_task_completion_v1", kCollectionTaskCompletionCommandVersion},
-        // 线上反馈 FULL raw 预留/旧包接管：cv=25；登记与 apply 分支同批提交。
+        // 线上反馈 FULL raw 预留/旧包接管：登记最低版本保持 cv=25；新编码显式用 26，
+        // apply 同时接受 25（历史重放）与 26（完整校验）。
         {"reserve_feedback_raw_v1", kFeedbackReservationCommandVersion},
+        // cv27：OpenAI 官方端点配置与 AI 任务创建。独立 op 名让旧二进制在重放时
+        // fail-stop；apply 分支与登记同批提交。
+        {"ai_config_set_v1", kAiOpenAiCommandVersion},
+        {"ai_task_create_v1", kAiOpenAiCommandVersion},
+        {"ai_task_claim_v1", kAiOpenAiCommandVersion},
+        {"ai_window_begin_call_v1", kAiOpenAiCommandVersion},
+        {"ai_window_result_v1", kAiOpenAiCommandVersion},
+        {"ai_task_expire_v1", kAiOpenAiCommandVersion},
+        // cv28：AI 能力开关、AI Worker 登记与显式协议/输出模式配置。独立 op 名与独立
+        // 版本边界；apply 分支与登记同批提交。
+        {"ai_feature_set_v1", kAiControlCommandVersion},
+        {"ai_worker_register_v1", kAiControlCommandVersion},
+        {"ai_worker_update_v1", kAiControlCommandVersion},
+        {"ai_config_set_v2", kAiControlCommandVersion},
+        {"ai_task_create_v2", kAiFrozenTaskCommandVersion},
+        // cv30：AI 候选写入草稿来源。独立 op 名与独立版本边界；apply 分支与登记同批提交。
+        // 只接受精确 cv30，低版本号不得按该 op 施加，旧 op 也不会被解释成本命令。
+        {"ai_annotation_import_v1", kAiAnnotationProvenanceCommandVersion},
+        // cv31：带来源的草稿保存。独立 op 名与精确版本边界。
+        {"put_annotation_draft_ai", kAiAnnotationDraftCommandVersion},
+        {"submit_annotation_episode_ai", kAiAnnotationSubmitCommandVersion},
+        // cv33：生产单项目激活与专用凭据。只接受精确 cv33。
+        {"ai_project_activation_set_v1", kAiProductionCommandVersion},
+        {"ai_project_activation_disable_v1", kAiProductionCommandVersion},
+        {"ai_worker_credential_issue_v1", kAiProductionCommandVersion},
+        {"ai_worker_credential_revoke_v1", kAiProductionCommandVersion},
+        {"ai_task_create_prod_v1", kAiProductionCommandVersion},
+        {"ai_annotation_import_prod_v1", kAiProductionCommandVersion},
+        // cv34：配置元数据扩展（reasoning/context/output window）。只接受精确 cv34。
+        {"ai_config_set_v3", kAiConfigMetadataCommandVersion},
+        // cv35：独立 QC 激活与生产 QC 任务。只接受精确 cv35。
+        {"ai_project_activation_set_qc_v1", kAiQcActivationCommandVersion},
+        {"ai_project_activation_disable_qc_v1", kAiQcActivationCommandVersion},
+        {"ai_task_create_qc_v1", kAiQcActivationCommandVersion},
+        {"ai_worker_credential_issue_qc_v1", kAiQcActivationCommandVersion},
+        // cv36：整段 Episode QC 激活与任务创建。只接受精确 cv36。
+        {"ai_project_activation_set_qc_episode_v1", kAiQcEpisodeCommandVersion},
+        {"ai_project_activation_disable_qc_episode_v1", kAiQcEpisodeCommandVersion},
+        {"ai_task_create_qc_episode_v1", kAiQcEpisodeCommandVersion},
+        {"ai_worker_credential_issue_qc_episode_v1", kAiQcEpisodeCommandVersion},
+        // cv37：三路同步整段 QC 激活、任务创建与凭据签发。只接受精确 cv37。
+        {"ai_project_activation_set_qc_sync_episode_v1", kAiQcSyncEpisodeCommandVersion},
+        {"ai_project_activation_disable_qc_sync_episode_v1", kAiQcSyncEpisodeCommandVersion},
+        {"ai_task_create_qc_sync_episode_v1", kAiQcSyncEpisodeCommandVersion},
+        {"ai_worker_credential_issue_qc_sync_episode_v1",
+         kAiQcSyncEpisodeCommandVersion},
     };
     const auto iterMin = s_mapMinVersion.find(strOp);
     return iterMin == s_mapMinVersion.end() ? kCommandVersionBaseline : iterMin->second;
@@ -620,6 +760,8 @@ inline constexpr char kSubmitAnnotationEpisodeV3[] = "submit_annotation_episode_
 // 准备：在同一 apply 内创建 lerobot-v3-preview 转换任务、建立/推进工作区并写幂等
 // 记录（§3.1）。准备任务的幂等键由网关派生，多个浏览器同时准备只得到同一任务。
 inline constexpr char kPrepareAnnotation[] = "prepare_annotation";
+// 本地诊断/维护：把 READY 工作区切换到同预览包的下一个已发布版本（cv38）。
+inline constexpr char kRebindAnnotationPreviewV1[] = "rebind_annotation_preview_v1";
 
 // ---- （cv=10）不可变项目质量配置与项目激活 ----
 //
@@ -679,6 +821,73 @@ inline constexpr char kLineageQueryPurge[] = "lineage_query_purge";
 // cv24 报告清理：与 cv11 `lineage_query_purge` 同形输入，但在墓碑之外**同批**递减
 // reports 配额。旧 cv11 路径保持原字节语义（只写墓碑），混跑/旧日志重放不受影响。
 inline constexpr char kLineageQueryPurgeV2[] = "lineage_query_purge_v2";
+// cv27：OpenAI 官方端点配置写入。只允许管理员会话；密钥不进入命令、存储或日志。
+inline constexpr char kAiConfigSetV1[] = "ai_config_set_v1";
+// cv27：AI 任务创建。正式写要求 annotation.edit/quality.review 与项目会话；当前外部
+// POST 仍 fail-closed，命令仅供内部准入路径与测试。
+inline constexpr char kAiTaskCreateV1[] = "ai_task_create_v1";
+// cv27：AI 执行领取与单次 begin-call 授权；只接受专用项目 worker 身份。
+inline constexpr char kAiTaskClaimV1[] = "ai_task_claim_v1";
+inline constexpr char kAiWindowBeginCallV1[] = "ai_window_begin_call_v1";
+// cv27：窗口失败/未知成本/耗尽结果与任务 FAILED 终结；成功语义仍未开放。
+inline constexpr char kAiWindowResultV1[] = "ai_window_result_v1";
+inline constexpr char kAiTaskExpireV1[] = "ai_task_expire_v1";
+// cv28：全局 AI 能力开关写入（管理员会话 + revision CAS）。
+inline constexpr char kAiFeatureSetV1[] = "ai_feature_set_v1";
+// cv28：项目 AI Worker 登记与更新；服务会话身份由认证层派生，客户端只能提交 user/project。
+inline constexpr char kAiWorkerRegisterV1[] = "ai_worker_register_v1";
+inline constexpr char kAiWorkerUpdateV1[] = "ai_worker_update_v1";
+// cv28：显式选择 protocol/output_mode 的配置写入；cv27 `ai_config_set_v1` 语义保持不变。
+inline constexpr char kAiConfigSetV2[] = "ai_config_set_v2";
+// cv34：追加 reasoning_effort/context_window_tokens/max_output_window_tokens 的配置写入；
+// cv27/cv28 的既有字段与字节语义保持不变，密钥仍不进入白名单。
+inline constexpr char kAiConfigSetV3[] = "ai_config_set_v3";
+// cv29：携带服务端冻结执行描述符的隔离任务创建；cv27 形状不变。
+inline constexpr char kAiTaskCreateV2[] = "ai_task_create_v2";
+// cv30：把已持久化 AI 成功候选以服务端解析结果写入标注草稿，并同批写草稿级 ai_sources。
+// 请求只含 task_id/suggestion_ids/租约/草稿修订号；候选内容、事件 ID 与来源均由 apply 从
+// 复制状态解析，不接受客户端自带事件正文或来源。只追加，不替换人工事件。
+inline constexpr char kAiAnnotationImportV1[] = "ai_annotation_import_v1";
+// cv31：带来源的草稿保存；只接受服务端已持久化的 ai_sources，客户端只能提交事件、
+// 可选 closed ai_edit_reasons 与租约/修订。对非 AI 草稿不使用本 op。
+inline constexpr char kPutAnnotationDraftAi[] = "put_annotation_draft_ai";
+// cv32：带来源的正式提交；复用既有 publish/QC/幂等，并在同一批追加采纳事实。
+inline constexpr char kSubmitAnnotationEpisodeAi[] = "submit_annotation_episode_ai";
+// cv33：生产单项目 AI 激活写入/撤销；记录材料变化需新 authorization generation。
+inline constexpr char kAiProjectActivationSetV1[] = "ai_project_activation_set_v1";
+inline constexpr char kAiProjectActivationDisableV1[] = "ai_project_activation_disable_v1";
+// cv33：专用 Worker 凭据签发/撤销；命令只带摘要，明文令牌仅在创建响应出现一次。
+inline constexpr char kAiWorkerCredentialIssueV1[] = "ai_worker_credential_issue_v1";
+inline constexpr char kAiWorkerCredentialRevokeV1[] = "ai_worker_credential_revoke_v1";
+// cv35：QC 专用 Worker 凭据签发；与标注 cv33 op 分离，避免混合版本错误接受 QC-only 记录。
+inline constexpr char kAiWorkerCredentialIssueQcV1[] = "ai_worker_credential_issue_qc_v1";
+// cv36：整段 QC 专用凭据签发；只在当前 QC 记录为宽策略时使用。
+inline constexpr char kAiWorkerCredentialIssueQcEpisodeV1[] =
+    "ai_worker_credential_issue_qc_episode_v1";
+// cv37：三路同步整段 QC 专用凭据签发；只在当前 QC 记录为 camera_keys 策略时使用。
+inline constexpr char kAiWorkerCredentialIssueQcSyncEpisodeV1[] =
+    "ai_worker_credential_issue_qc_sync_episode_v1";
+// cv33：生产任务创建；绑定激活记录的材料摘要与 authorization generation。
+inline constexpr char kAiTaskCreateProductionV1[] = "ai_task_create_prod_v1";
+// cv33：生产 AI 来源导入；复用 applyAiAnnotationImport 的精确生产政策复核。
+inline constexpr char kAiAnnotationImportProdV1[] = "ai_annotation_import_prod_v1";
+// cv35：独立 QC 项目激活写入/撤销与生产 QC 任务创建；不与标注 cv33 op 共用。
+inline constexpr char kAiProjectActivationSetQcV1[] = "ai_project_activation_set_qc_v1";
+inline constexpr char kAiProjectActivationDisableQcV1[] = "ai_project_activation_disable_qc_v1";
+inline constexpr char kAiTaskCreateQcV1[] = "ai_task_create_qc_v1";
+// cv36：整段 Episode QC（window_us>5s）激活/停用与任务创建。
+inline constexpr char kAiProjectActivationSetQcEpisodeV1[] =
+    "ai_project_activation_set_qc_episode_v1";
+inline constexpr char kAiProjectActivationDisableQcEpisodeV1[] =
+    "ai_project_activation_disable_qc_episode_v1";
+inline constexpr char kAiTaskCreateQcEpisodeV1[] = "ai_task_create_qc_episode_v1";
+// cv37：三路同步整段 QC（camera_keys，最多 20s，冻结全部标注）激活/停用与任务创建。
+inline constexpr char kAiProjectActivationSetQcSyncEpisodeV1[] =
+    "ai_project_activation_set_qc_sync_episode_v1";
+inline constexpr char kAiProjectActivationDisableQcSyncEpisodeV1[] =
+    "ai_project_activation_disable_qc_sync_episode_v1";
+inline constexpr char kAiTaskCreateQcSyncEpisodeV1[] =
+    "ai_task_create_qc_sync_episode_v1";
 // 血缘维护族（cv=24）。单个 op、多 action：报告配额校正、导入租约续期与退役 building
 // 代回收共用同一 apply 分支，未知 action 在 apply 内拒绝。
 inline constexpr char kLineageMaintenanceV1[] = "lineage_maintenance_v1";
@@ -724,11 +933,14 @@ std::string encodeLineageAdmin(bool bEnabled, uint64_t u64ExpectedRevision,
                                const std::string &strIdempotencyKey = std::string(),
                                const std::string &strIdempotencyFingerprint = std::string());
 /**
- * @brief 登记一批已规范化的 native_fact（cv=11，内部命令）。
+ * @brief 登记一批已规范化的 native_fact（内部命令）。
  * @param vFacts 已通过 lineage::normalizeNativeFact 的事实；apply 再次校验。
+ * @param u64CommandVersion 编码版本：缺省保持历史 cv=11；传
+ *        cmd::kStateConsistencyCommandVersion 时显式写 cv=26，apply 走批内一致视图。
  */
 std::string encodeLineageIngest(const std::string &strProjectId, const std::vector<Json> &vFacts,
-                                const std::string &strCreatedAt);
+                                const std::string &strCreatedAt,
+                                uint64_t u64CommandVersion = kLineageCommandVersion);
 /**
  * @brief 提交一次导入批（cv=11）：任务、逐项初始状态与已解析记录同批写入。
  * @param vRecords 已由 Leader 读取文件并解析出的记录（payload/subject/links）。
@@ -749,22 +961,37 @@ std::string encodeLineageConflictResolve(const std::string &strProjectId,
                                          const std::string &strReason,
                                          const std::string &strActorId,
                                          const std::string &strRecordedAt);
-/** @brief 外部取消/重试导入任务（cv=11）：action=cancel|retry。 */
+/**
+ * @brief 外部取消/重试导入任务：action=cancel|retry。
+ *
+ * 新编码显式写 cv=26，并同时携带用户观察到的 expected_revision 与内部
+ * import_meta.epoch；apply 在同一裁决内分别 CAS。历史 cv11 日志仍按旧语义重放。
+ */
 std::string encodeLineageImportTransition(const std::string &strProjectId,
                                           const std::string &strImportId,
-                                          const std::string &strAction, uint64_t u64ExpectedEpoch,
+                                          const std::string &strAction,
+                                          uint64_t u64ExpectedRevision,
+                                          uint64_t u64ExpectedEpoch,
                                           const std::string &strActorId, const std::string &strNow);
 /**
- * @brief 导入任务状态推进（cv=11，内部）：enqueue / finish / fail。
+ * @brief 导入任务状态推进（内部）：enqueue / claim / finish / fail。
  * @param strAction enqueue 写 QUEUED；finish 写 SUCCEEDED/PARTIAL 并落记录与逐项；
  *                  fail 写 FAILED。
+ * @param u64CommandVersion 缺省保持历史 cv=11；finish 的新写方传
+ *        cmd::kStateConsistencyCommandVersion，apply 以实际逐项裁决生成回执。
  */
 std::string encodeLineageImportState(const std::string &strProjectId,
                                      const std::string &strImportId,
                                      const std::string &strAction, const Json &jsTask,
                                      const Json &jsRecords, const Json &jsItems,
-                                     uint64_t u64ExpectedEpoch);
-/** @brief 内部排空待复核队列（cv=11）：项目 + 本轮上限 + 触发时刻。 */
+                                     uint64_t u64ExpectedEpoch,
+                                     uint64_t u64CommandVersion = kLineageCommandVersion);
+/**
+ * @brief 内部排空待复核队列：项目 + 本轮上限 + 触发时刻。
+ *
+ * 新编码显式写 cv=26，apply 走只结清实际裁决项、同批持久化的 consistent 路径；
+ * 历史 cv11 日志仍走旧 processReviewQueue。
+ */
 std::string encodeLineageReviewDrain(const std::string &strProjectId, size_t nLimit,
                                      const std::string &strNow);
 /** @brief 确认已投影的 outbox 条目（cv=11，内部维护）；写入已处理墓碑。 */
@@ -928,6 +1155,22 @@ std::string encodePutAnnotationWorkspace(const std::string &strProjectId,
                                          const std::string &strWorkspaceJson,
                                          const std::string &strExpectedRawDigest,
                                          uint64_t u64ExpectedPrepRevision);
+/**
+ * @brief 预览重绑（cv38）：把 READY 工作区从旧预览版本切到同包的下一个已发布版本。
+ *
+ * - 命令携带 Leader 已核验的不可变摘要与 CAS 期望值；apply 只复核状态机元数据与摘要字段，
+ *   不读取 Blob 正文。
+ * - 只覆盖工作区的 preview_version/index_blob_id/updated_at/prep_revision，其余字段原样保留。
+ */
+std::string encodeRebindAnnotationPreviewV1(
+    const std::string &strProjectId, const std::string &strPackageId,
+    const std::string &strPreviewPackageId, uint64_t u64ExpectedPreviewVersion,
+    uint64_t u64PreviewVersion, const std::string &strExpectedIndexBlobId,
+    const std::string &strNewIndexBlobId, uint64_t u64ExpectedPrepRevision,
+    const std::string &strExpectedRawDigest, const std::string &strSourcePackageId,
+    uint64_t u64SourceVersion, const std::string &strOldManifestDigest,
+    const std::string &strNewManifestDigest, const std::string &strOldIndexSha256,
+    const std::string &strNewIndexSha256, int64_t i64NowMs);
 /** @brief 标签集 CAS 写入：expected_revision 必须等于当前 revision（§5）。 */
 std::string encodePutAnnotationLabels(const std::string &strProjectId, uint64_t u64ExpectedRevision,
                                       const std::string &strLabelsJson);
@@ -953,6 +1196,38 @@ std::string encodePutAnnotationDraft(const std::string &strProjectId,
                                      const std::string &strLeaseDigest, uint64_t u64ExpectedRevision,
                                      const std::string &strEventsJson,
                                      const std::string &strEpisodeJson, int64_t i64NowMs);
+/**
+ * @brief AI 候选写入草稿（cv30，`ai_annotation_import_v1`）。
+ *
+ * 请求只带任务 ID 与候选 ID；事件正文、确定性事件 ID、来源记录与合并后的草稿都由 apply
+ * 从复制状态（任务/窗口/成功结果/标签/草稿）解析，不接受客户端自带。时间与限额由 Leader
+ * 放进命令，apply 不读时钟与本机配置。
+ *
+ * @param vSuggestionIds 1..100 个唯一 32 位小写十六进制候选 ID。
+ * @param u64MaxEvents 合并后事件数上限（Leader 取本机配置后固化）。
+ * @param u64MaxNoteBytes 备注字节上限（同上）。
+ * @param u64MaxDraftBytes 合并后草稿 JSON 字节上限（同上）。
+ * @param u64EpisodeDurationUs episode 时长；0 表示未知。
+ */
+std::string encodeAiAnnotationImport(
+    const std::string &strProjectId, const std::string &strPackageId,
+    uint64_t u64EpisodeIndex, const std::string &strLeaseDigest, uint64_t u64ExpectedRevision,
+    const std::string &strTaskId, const std::vector<std::string> &vSuggestionIds,
+    uint64_t u64MaxEvents, uint64_t u64MaxNoteBytes, uint64_t u64MaxDraftBytes,
+    uint64_t u64EpisodeDurationUs, const std::string &strIdempotencyKey,
+    const std::string &strFingerprint, int64_t i64IdempotencyCreatedAtMs, int64_t i64NowMs);
+/**
+ * @brief 带来源的草稿保存（cv31，`put_annotation_draft_ai`）。
+ *
+ * 不接受客户端 ai_sources；apply 读取该 episode 已持久化来源并用纯对账器维护状态。
+ * `strEditReasonsJson` 是可选 `{event_id:reason}` 对象文本。
+ */
+std::string encodePutAnnotationDraftAi(
+    const std::string &strProjectId, const std::string &strPackageId,
+    uint64_t u64EpisodeIndex, const std::string &strLeaseDigest, uint64_t u64ExpectedRevision,
+    const std::string &strEventsJson, const std::string &strEpisodeJson,
+    const std::string &strEditReasonsJson, uint64_t u64MaxEvents, uint64_t u64MaxNoteBytes,
+    uint64_t u64MaxDraftBytes, uint64_t u64EpisodeDurationUs, int64_t i64NowMs);
 /**
  * @brief 独立审核记录：Leader 填好正文（review_id、reviewer_id、decision 等），apply 校验
  *        租约与 qc_stale 后分配 review_seq 并落盘（与 episode 记录的 review_seq 同一次
@@ -1464,7 +1739,9 @@ std::string encodeTransitionConversion(const std::string &strProjectId,
                                        const std::string &strExpectedWorkerId = std::string(),
                                        int64_t i64NowMs = -1,
                                        bool bClearStaleFailure = false,
-                                       bool bIssueSetExceededReviewLimit = false);
+                                       bool bIssueSetExceededReviewLimit = false,
+                                       const Json &jsLineageFacts = Json::array(),
+                                       uint64_t u64CommandVersion = 0);
 
 // ---- 共用管理命令层（cv=2） ----
 /**

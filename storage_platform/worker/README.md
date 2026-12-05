@@ -191,3 +191,128 @@ parameters.episodes 固定本次已提交集，不能扩成整包；规则/本�
 集号、标注和报告摘要后才进入人工确认。执行失败仅为检查未完成；重试不计标注返工轮次。
 使用既有 claim/heartbeat/complete/fail 与严格沙箱，源码不访问 DB。
 完整契约见[标注质检与交付流程](../docs/annotation-quality-delivery-workflow.md)。
+
+## AI 网关合成验收（不启用工作台）
+
+以下命令从仓库根目录运行。每次只发送一张内置合成图和一条短提示词，最多发出一次可能计费的
+请求；不读取平台项目，不保存原始响应，不重试，也不在两个协议之间自动切换。
+
+先在本机终端创建临时密钥文件。配置命令通过终端无回显读取密钥；不要把密钥放在命令行、环境变量或日志里。
+
+```bash
+key_dir=$(mktemp -d "${TMPDIR:-/tmp}/sp-ai-probe.XXXXXX")
+key_file="$key_dir/key"
+trap 'rm -f -- "$key_file"; rmdir -- "$key_dir"' EXIT
+PYTHONPATH=worker python3 -m sp_worker.ai_configure_key --key-file "$key_file"
+```
+
+R4 的 [Responses](https://r4.codes/docs/openresponses/text-generation) 和
+[Chat Completions](https://r4.codes/docs/openai-chat-completions/chat-completions) 文档未承诺接收
+服务端 JSON Schema 约束。下面先用 `prompt_json`，由本地执行严格校验，不把它误报成服务端保证。分别运行：
+
+```bash
+PYTHONPATH=worker python3 -m sp_worker.ai_responses_probe \
+  --base-url https://api.r4.codes/v1 --approve-base-url \
+  --model deepseek-v4.1-flash --expected-response-model deepseek-v4.1-flash \
+  --key-file "$key_file" --output-mode prompt_json --shape circle --confirm-billable-synthetic
+
+PYTHONPATH=worker python3 -m sp_worker.ai_chat_completions_probe \
+  --base-url https://api.r4.codes/v1 --approve-base-url \
+  --model deepseek-v4.1-flash --expected-response-model deepseek-v4.1-flash \
+  --key-file "$key_file" --output-mode prompt_json --shape circle --confirm-billable-synthetic
+```
+
+对每个候选协议，把 `--shape circle` 改为 `--shape square` 单独验收第二张图。两张图均须通过
+模型名、响应结构、闭合 JSON Schema 及视觉答案校验。HTTP 200 或合法 JSON 本身不等于通过。
+如需比较服务端约束，可单独运行 `--output-mode json_schema`（两种协议）或 `json_object`（Chat）。
+探针通过不能证明网关转发了这些约束。模式由操作者显式选择，不是失败后的自动回退。
+
+Responses 只对已批准的 `r4.codes` 允许在顶层 `status=completed` 时省略 assistant 消息的
+`status`；显式 `null`、未完成、拒答和不合格输出仍失败。Chat 使用 `finish_reason` 核验完成性。
+即使两个探针均通过，也只建立协议和合成读图证据，不代替隔离项目的标注和逐段质检验收。
+
+`episode_386` 隔离试点只发单路相机抽帧，没有独立的离桌证据。对试点标签「提起插排」，
+模型的 `SUPPORTED` 会在写回前改为 `INSUFFICIENT_EVIDENCE`，保留证据跳转供人工核对，
+但不展示模型的确定性结论或置信度。明确矛盾的 `PROBLEM`、其他标签和规则 QC 不变。
+这是试点的保守结果规则，不代表模型能稳定识别离桌，也不用于自动审批。
+
+### 单项目辅助标注
+
+正式标注默认关闭，不使用 `--serve-recorded` 或隔离夹具开关启用。升级到新版服务和 Worker 后，
+管理员在网页 **AI 模型设置 → AI 项目激活** 中按名称选项目，配置或停用该项目的 AI 标注权限。
+启用前须确认所选相机的图像可以发往 R4；页面登记 Worker 不会启动进程，也不签发凭据。
+管理员在 **AI 模型设置** 里选择 OpenAI 官方或 R4 命名端点，手填模型名（例如 `deepseek-v4.1-flash`）、
+响应模型与可选容量；页面不接收任何供应商 key，也不查询网关目录。模型是否具备图像或结构化输出
+能力不在页面验证，也不等同于已经批准用于项目。供应商 key 由运维在部署机用 `ai_configure_key`
+本地文件配置，不经过浏览器或服务端配置。保存的上下文长度和最大输出窗口以 token 为单位，表示
+模型容量而非单次任务预算；项目实际输出仍受项目授权与 Worker 上限约束。
+下面是对应的运维接口及同机执行方法（写请求均带 `Idempotency-Key`）：
+
+1. 用 `/v1/admin/ai/openai-config` 配置具名 R4 端点、`deepseek-v4.1-flash`（模型和期望模型一致）、
+   `chat_completions`、`prompt_json`、`max_tokens`。随后 GET 取得当前 `revision` 与 `activation_sha256`。
+2. 用 `/v1/admin/ai-workers` 登记该项目的非管理员专用账号（需要 `data.convert`）。
+   `PUT /v1/admin/projects/{id}/ai-activation` 绑定该配置及其摘要、Worker 登记及 revision、单个相机键、
+   项目的真实标签 ID 与类型，以及人工批准记录。首次 `expected_revision` 为 `0`，
+   `authorization_generation` 为 `"1"`；后续改变外发范围必须使用新的授权代际。
+3. `POST /v1/admin/ai-workers/{id}/credential` 接收 `expected_registration_revision` 和 `expires_at_ms`。
+   仅首次成功响应有 `token`；把它直接放入 Worker 所有者专用的 `0600` 文件。供应商 key 仍由
+   `ai_configure_key` 单独放入另一个本地文件，不把任一明文写入命令行或日志。
+4. 标注员在工作台领取、确认 AI 外发后取得任务 ID。首版由操作员给同机 Worker 指定该任务，不自动扫队列：
+
+   ```bash
+   PYTHONPATH=python:worker python3 -m sp_worker.ai_task_cli \
+     --production --live --api-url http://127.0.0.1:18080 --protocol chat \
+     --task-id "$task_id" --project-id "$project_id" --user-id "$worker_user_id" \
+     --session-file "$worker_token_file" --r4-key-file "$r4_key_file" \
+     --data-dir "$worker_private_dir"
+   ```
+
+   单任务最多一个 5 秒窗口和一次调用。结果只进入带来源的草稿；人可调整、说明修改理由再明确提交。
+   标注激活不开放 AI 质检；已有规则质检与人工审核照旧。
+
+需要停止时，调用 `POST /v1/admin/projects/{id}/ai-activation/disable`（`expected_revision` 为当前值），
+并可撤销专用 Worker 凭据。关闭阻止新的模型调用，不删除已保存的草稿来源，也不能撤回已经发出的请求。
+
+### 单项目 AI 分段质检
+
+先把服务端集群全部升级到支持正式 QC 命令的版本；不要用旧二进制打开已写入新命令的数据目录。
+通过 API 配置时，使用新登录且未选择当前项目的管理员会话，目标项目由激活路径和登记请求指定。
+继续使用标注所用的具名 R4 Chat 模型配置，不为质检切换模型。另为目标项目登记专用 Worker，确认
+获准外发的相机、窗口、调用预算和有效期，并通过 `PUT /v1/admin/projects/{id}/ai-qc-activation`
+保存 `profile.kind=qc` 的独立授权。然后使用该登记的凭据签发接口发送 `purpose: "qc"`。
+Worker 令牌和模型密钥分别使用
+Worker 所有者专用的 `0600` 文件，不能写进环境示例、浏览器或命令参数。
+
+在后端同机以专用账号运行持续消费模式（由部署系统管理进程与凭据到期）：
+
+```bash
+PYTHONPATH=python:worker python3 -m sp_worker.ai_task_cli \
+  --production --live --serve-qc --api-url http://127.0.0.1:18080 --protocol chat \
+  --project-id "$project_id" --user-id "$worker_user_id" \
+  --session-file "$worker_token_file" --r4-key-file "$r4_key_file" \
+  --data-dir "$worker_private_dir"
+```
+
+`--serve-qc` 与 `--task-id` 互斥，且必须同时给出 `--production --live`。它只轮询项目专用凭据可读的
+`GET /v1/ai-tasks/next-qc`（无查询参数、无项目覆盖），候选用 `x-ai-queue-after` 游标推进，到队尾
+（204）后重置游标；精确 claim 状态冲突会跳过该候选，避免饿死后续任务。每次轮询只发一次 GET，
+标注/质检任务都只做一次 begin 和一次模型调用，不自动补发；lease、授权、replay 或不确定结果会
+停止本次运行。默认常驻轮询、每 2 秒一次；`--serve-qc-max-polls` 设为正数只用于有界测试
+（0 表示常驻直到 SIGTERM/Ctrl+C），`--serve-qc-poll-interval-ms` 可调间隔，0 仅为测试用途。
+
+审核员打开有规则报告的待审核工作台，取得审核租约后，在左侧播放器旁点 **AI 质检**。确认默认窗口
+（也可在时间轴下方切换窗口）后，Worker 自动领取任务。点击播放器旁的 **查看 AI 质检结果**，可在
+时间轴下方查看逐段结论、建议和定位证据。未检查的段不算通过，AI 证据不替代人工决定。
+停用使用 `POST /v1/admin/projects/{id}/ai-qc-activation/disable`，然后停止质检 Worker；不影响标注授权。
+
+旧单路整集模式需要 cv=36 和新的项目批准：`window.window_us` 设为大于 5 秒且不超过 20 秒，审核台一次
+确认整集，一个请求包含固定提交的全部标注，并为每段返回独立结论。Worker 对批准的相机按约 0.5 秒取样，最多 40 张，
+仍受 2 MiB 请求预算限制；相机没有覆盖某个标注段或超出预算时停止，不裁掉段落重发。夹持看夹爪与物体，
+拔出看插头相对插座的位移；只有标注确实是提起物体时才用离面证据。不把片段标签当成完整、已验证的任务说明。
+
+三路同步整集模式需要 cv=37 和支持领取协议 3 的 QC Worker。升级服务端和 Worker 后，由管理员在独立 QC
+授权里用 `camera_keys`（恰好三个预览相机键）取代 `camera`，批准可覆盖目标集的时长（最多 20 秒），并签发
+新的授权代际。审核台应显示三路相机、整集范围与全部已发布段落。Worker 对共同预览时基上的
+采样时刻各取三路实帧，与所有标注合入同一个模型请求；不是上传视频，也不承诺独立相机曝光时钟同步。
+缺路、时序不一致、段落未覆盖或请求超过 2 MiB 时停止，不切回旧单路策略、不补发请求。
+两种整集均不再使用固定试点段数，请先升级 QC Worker 再开放扩大后的整集任务；共享任务协议容量与模型预算仍有效。

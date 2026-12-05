@@ -653,23 +653,37 @@ public:
                                               const std::string &strValue);
 
     // ---- 有界 Seek 分页（§4.1） ----
-    // 真分页：Seek 到 strStartKey（含；空串表示前缀首键）后按下标逐条读取，同时限定条目数、
-    // 累计读取字节与迭代器错误。审计与回填据此在有限静态数据集上推进游标，既不先全量
+    // 真分页：Seek 到 strStartKey（默认含端，可切换为排他；空串表示前缀首键）后按下标
+    // 逐条读取，同时限定条目数、累计读取字节与迭代器错误。审计与回填据此在有限静态数据集上推进游标，既不先全量
     // listObjects 或扫描成 vector 再截断，也不会把读不到当成没有更多键。
     /**
      * @brief 一页有界扫描结果。
      *
-     * `m_bOk` 为 false 表示迭代器出错：结果不完整，调用方必须保留块、阻止完成并报告原因。
+     * `m_bOk` 为 false 表示迭代器出错或严格模式下首条记录超预算：结果不完整/不可接受，
+     * 调用方必须保留块、阻止完成并报告原因。`m_bOversizedFirst` 区分二者。
      */
     struct BoundedScanResult {
         std::vector<RawEntry> m_vEntries;
         bool m_bHasMore = false;   // 达到上限且后面还有条目（需要继续 Seek）
         uint64_t m_u64BytesRead = 0;
         bool m_bOk = false;
+        // 严格字节模式下，首条记录本身超过预算：本页为空、游标不得前进，且不能当成
+        // "前缀已扫尽"（m_bOk 同时为 false 以强制调用方区分读取失败/超限与 EOF）。
+        bool m_bOversizedFirst = false;
     };
+    /**
+     * @brief 有界 Seek 分页；默认保持历史语义（起点含端、首条超预算仍接受）。
+     *
+     * @param bStartKeyExclusive 为真时把 strStartKey 当排他游标：跳过恰好等于它的键。
+     * @param bStrictBytes       为真时在复制键值之前用 RocksDB Slice 长度判断预算；首条
+     *                           记录本身超预算时返回空页、m_bOversizedFirst=true、不前进。
+     *                           默认 false，保持既有调用方的 inclusive/首条接受行为。
+     */
     BoundedScanResult scanPrefixBounded(const std::string &strCf, const std::string &strPrefix,
                                         const std::string &strStartKey, size_t nMaxEntries,
-                                        uint64_t u64MaxBytes);
+                                        uint64_t u64MaxBytes,
+                                        bool bStartKeyExclusive = false,
+                                        bool bStrictBytes = false);
 
     /**
      * @brief 本地恢复代次；每次成功的快照恢复后自增。

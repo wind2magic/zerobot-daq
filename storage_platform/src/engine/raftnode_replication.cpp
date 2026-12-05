@@ -41,7 +41,7 @@ void RaftNode::dispatchReplication(bool bProgressed) {
     uint64_t u64SnapIndex = 0;
     uint64_t u64SnapTerm = 0;
     SnapshotFileDescriptor descFileSnapshot;
-    bool bChunkedSnapshot = false;
+    bool bStoredV3Snapshot = false;
     uint64_t u64TermAtStart = 0;
     uint64_t u64EpochAtStart = 0;
     {
@@ -65,8 +65,6 @@ void RaftNode::dispatchReplication(bool bProgressed) {
         u64EpochAtStart = m_u64LeaderEpoch;
         const uint64_t u64SnapshotIndex = m_pRaftLog->snapshotIndex();
         bool bAnySnapshot = false;
-        // 分块发送门控：配置允许且全体成员确认支持 format:3，才走 v3 分块路径。
-        bChunkedSnapshot = chunkedSnapshotSendEnabledLocked();
         for (const std::string &strPeer : replicationPeersLocked()) {
             if (strPeer == m_strNodeId) {
                 continue;
@@ -135,20 +133,18 @@ void RaftNode::dispatchReplication(bool bProgressed) {
                 vRequests.push_back(std::move(request));
             }
         }
-        // 有对端需要快照时，在同一锁内成组捕获快照来源；分块路径只取不可变描述符。
+        // 有对端需要快照时，在同一锁内成组捕获快照来源。已有 format:3 描述符优先；
+        // 只有没有描述符时才读取旧内联正文。绝不把描述符“转换/发明”成内联快照。
         if (bAnySnapshot) {
             u64SnapIndex = m_pRaftLog->snapshotIndex();
             u64SnapTerm = m_pRaftLog->snapshotTerm();
-            if (bChunkedSnapshot) {
-                if (const auto optRecord = m_pRaftLog->loadSnapshotFile();
-                    optRecord.has_value() && optRecord->m_desc.m_u64Index == u64SnapIndex &&
-                    optRecord->m_desc.m_u64Term == u64SnapTerm) {
-                    descFileSnapshot = optRecord->m_desc;
-                } else {
-                    bChunkedSnapshot = false;  // 无文件描述符：回退旧正文路径
-                }
-            }
-            if (!bChunkedSnapshot) {
+            if (const auto optRecord = m_pRaftLog->loadSnapshotFile();
+                optRecord.has_value() && !optRecord->m_desc.m_strPath.empty() &&
+                optRecord->m_desc.m_u64Index == u64SnapIndex &&
+                optRecord->m_desc.m_u64Term == u64SnapTerm) {
+                descFileSnapshot = optRecord->m_desc;
+                bStoredV3Snapshot = true;
+            } else {
                 const auto optSnapshot = m_pRaftLog->loadSnapshot();
                 if (optSnapshot.has_value()) {
                     strSnapshot = *optSnapshot;
@@ -156,21 +152,27 @@ void RaftNode::dispatchReplication(bool bProgressed) {
             }
         }
         // 快照追赶异步入队：同一 peer 同时最多一个在途任务。
-        {
-            const bool bSourceReady = bChunkedSnapshot ? !descFileSnapshot.m_strPath.empty()
-                                                       : !strSnapshot.empty();
-            for (PeerRequest &request : vRequests) {
-                if (!request.m_bNeedSnapshot) {
-                    continue;
-                }
-                if (!bSourceReady || m_setSnapshotInFlight.contains(request.m_strPeer)) {
-                    continue;
-                }
-                m_setSnapshotInFlight.insert(request.m_strPeer);
-                enqueueSnapshotSendLocked(request.m_strPeer, u64TermAtStart, u64EpochAtStart,
-                                          u64SnapIndex, u64SnapTerm, bChunkedSnapshot,
-                                          descFileSnapshot, strSnapshot);
+        for (PeerRequest &request : vRequests) {
+            if (!request.m_bNeedSnapshot) {
+                continue;
             }
+            if (m_setSnapshotInFlight.contains(request.m_strPeer)) {
+                continue;
+            }
+            // 已有 v3 描述符没有内联正文：只发给该目标明确确认支持 v3 的节点；
+            // 其它目标（未升级/未知）不得收到 v3，也绝不为此发明内联快照。
+            const bool bChunked = bStoredV3Snapshot &&
+                                  snapshotV3SendableToPeerLocked(request.m_strPeer);
+            if (bStoredV3Snapshot && !bChunked) {
+                continue;
+            }
+            if (!bStoredV3Snapshot && strSnapshot.empty()) {
+                continue;
+            }
+            m_setSnapshotInFlight.insert(request.m_strPeer);
+            enqueueSnapshotSendLocked(request.m_strPeer, u64TermAtStart, u64EpochAtStart,
+                                      u64SnapIndex, u64SnapTerm, bChunked, descFileSnapshot,
+                                      bStoredV3Snapshot ? std::string() : strSnapshot);
         }
     }
     // 锁外覆盖式入队：每 peer 只保留最新参数，被覆盖的旧参数已被新状态取代。

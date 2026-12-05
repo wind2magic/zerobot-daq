@@ -411,6 +411,10 @@ int DistributedEngine::sweepWebSessions(int nLimit) {
     // - 与会话解析同源判定（cfMeta 的 web-session/），避免解析已失效而状态机仍永久留存
     // 并进入快照。过期只影响存储：回收后旧 Cookie 由 401 session_expired 变为
     // 401 unauthorized（会话无效），对客户端都是重新登录。
+    // - 浏览器会话不按时间回收（docs/ui-username-password-auth-design.md §3.4）：
+    //   它没有闲置/绝对租约，未撤销就长期有效。若仍按 last_seen/absolute 判定，
+    //   长期不打开的标签页会被自动回收，绕过"只有登出/禁用/撤销才失效"的语义。
+    //   浏览器会话因此只按撤销状态回收；程序会话仍是"到期 + 宽限期后回收"。
     if (m_meta == nullptr || m_raft == nullptr || nLimit <= 0 || !m_raft->isLeader()) {
         return 0;
     }
@@ -441,6 +445,12 @@ int DistributedEngine::sweepWebSessions(int nLimit) {
         }
         const bool bRevoked = jsRecord.value("revoked", false);
         if (!bRevoked) {
+            // - 缺 session_kind 的存量记录按浏览器处理：新版浏览器会话没有租约，
+            //   旧数据的 absolute/last_seen 也不代表可回收。
+            const std::string strKind = jsRecord.value("session_kind", "browser");
+            if (strKind != "program") {
+                continue;
+            }
             const int64_t i64DeadAt = std::max(i64Absolute, i64LastSeen + i64IdleMs);
             if (i64Now - i64DeadAt < i64GraceMs) {
                 continue;

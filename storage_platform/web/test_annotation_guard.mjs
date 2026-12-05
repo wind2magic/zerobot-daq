@@ -199,6 +199,18 @@ async function runReclaimScenario(strReadRace = null) {
         PlaybackTimeline: function EventTimeline(props) { return { type: "EventTimeline", props }; },
       };
       if (name.includes("useQualityFlow")) return { useQualityFlow: () => ({ bEnabled: false, jsFlow: null, refresh: async () => {}, accept: () => {} }) };
+      if (name.includes("ai/aiOverlayHistory")) return load("ai/aiOverlayHistory.ts");
+      if (name.includes("ai/useAiAnnotationRun")) return {
+        useAiAnnotationRun: () => ({
+          bFeatureAvailable: false,
+          readiness: { kind: "not_ready", reason: "测试未接入 AI" },
+          lifecycle: { kind: "idle" },
+          authorizeRun: async () => {},
+          noteOverlayRemoved: () => {},
+          reset: () => {},
+          hasOverlay: false,
+        }),
+      };
       if (name.includes("useAnnotationWorkspace")) return load("pages/annotation/useAnnotationWorkspace.ts");
       if (name.includes("useLabels")) return load("pages/annotation/useLabels.ts");
       if (name.includes("useAnnotationStatus")) return load("pages/annotation/useAnnotationStatus.ts");
@@ -425,6 +437,18 @@ async function runEndpointScenario() {
         PlaybackTimeline: function EventTimeline(props) { return { type: "EventTimeline", props }; },
       };
       if (name.includes("useQualityFlow")) return { useQualityFlow: () => ({ bEnabled: false, jsFlow: null, refresh: async () => {}, accept: () => {} }) };
+      if (name.includes("ai/aiOverlayHistory")) return load("ai/aiOverlayHistory.ts");
+      if (name.includes("ai/useAiAnnotationRun")) return {
+        useAiAnnotationRun: () => ({
+          bFeatureAvailable: false,
+          readiness: { kind: "not_ready", reason: "测试未接入 AI" },
+          lifecycle: { kind: "idle" },
+          authorizeRun: async () => {},
+          noteOverlayRemoved: () => {},
+          reset: () => {},
+          hasOverlay: false,
+        }),
+      };
       if (name.includes("useAnnotationWorkspace")) return load("pages/annotation/useAnnotationWorkspace.ts");
       if (name.includes("useLabels")) return load("pages/annotation/useLabels.ts");
       if (name.includes("useAnnotationStatus")) return load("pages/annotation/useAnnotationStatus.ts");

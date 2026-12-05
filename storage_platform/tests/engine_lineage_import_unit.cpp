@@ -7,17 +7,32 @@
  *   - 断言对应 docs/data-lineage-design.md §5.1、§10、§11.2、§12 的交付/状态判据。
  */
 
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "common/crypto.h"
+#include "engine/command.h"
+#include "engine/distributed_engine.h"
+#include "engine/engine_internal.h"
+#include "engine/keycodec.h"
+#include "engine/lineage.h"
+#include "engine/lineage_auth.h"
 #include "engine/lineage_import.h"
+#include "engine/lineage_store.h"
+#include "engine/metastate.h"
+#include "support/engine_unit_fixtures.h"
 #include "support/engine_unit_support.h"
 
 namespace {
 
+namespace fs = std::filesystem;
 using sp::Json;
 using sp::engine::lineage::ImportItemStatus;
 using sp::engine::lineage::ImportPlan;
@@ -717,6 +732,803 @@ void testDeterminism() {
     check(plan.m_vItems.empty() && plan.m_strTransferId.empty(), "复用计划：旧结果清空");
 }
 
+// ---------------------------------------------------------------------------
+// cv26 状态一致性：引擎 apply 级行为回归（#4–5 一致视图、#6 回执、#7/#8 幂等/动作）
+// ---------------------------------------------------------------------------
+
+constexpr char kCv26ProjectA[] = "11111111111111111111111111111111";
+constexpr char kCv26ProjectB[] = "22222222222222222222222222222222";
+constexpr char kCv26Transfer[] = "transfer-cv26-001";
+
+Json cv26PackageRef(const std::string &strId, uint64_t u64Version) {
+    return Json{{"kind", "package"}, {"id", strId}, {"version", u64Version}};
+}
+
+// 同 native_id、不同 source 摘要 → 同一身份异内容的两条原生事实。
+Json cv26PackageFact(char cDigest) {
+    const std::string strPackageId = "0123456789abcdef0123456789abcdef";
+    return Json{
+        {"schema_version", 1},
+        {"record_type", "platform_package"},
+        {"native_id", "platform_package/" + strPackageId + "/v1"},
+        {"subject", cv26PackageRef(strPackageId, 1)},
+        {"source_ref", nullptr},
+        {"native_ref", Json{{"kind", "PACKAGE_MANIFEST"},
+                            {"package_id", strPackageId},
+                            {"version", 1},
+                            {"manifest_digest", sha('a')},
+                            {"sha256", sha('b')}}},
+        {"source", Json{{"path", "manifest.json"},
+                        {"sha256", sha(cDigest)},
+                        {"locator", Json{{"kind", "json_pointer"}, {"value", ""}}}}},
+        {"links", Json::array()},
+        {"gaps", Json::array()},
+    };
+}
+
+std::string cv26ApplyInternal(DistributedEngine &engine, const std::string &strCommand,
+                              const std::string &strProject) {
+    Json jsCommand = sp::parseJsonStrict(strCommand, "cv26 internal command");
+    jsCommand[sp::engine::lineage::kAuthField] = sp::engine::lineage::makeAuth(
+        strProject, sp::engine::lineage::kActorInternal, std::string(), std::string(),
+        std::string(), 0, 0);
+    return applyCommandForTest(engine, sp::dumpJson(jsCommand));
+}
+
+bool cv26SeedAdmin(DistributedEngine &engine, const std::string &strProject,
+                   const std::string &strUser, const std::string &strSession) {
+    sp::engine::MetaState &meta = engine.metaForTest();
+    sp::engine::WebUserRecord user;
+    user.m_strUserId = strUser;
+    user.m_strUsername = strUser;
+    user.m_strUsernameNormalized = strUser;
+    user.m_strDisplayName = "cv26 lineage admin";
+    user.m_bAdmin = true;
+    sp::engine::WebSessionRecord session;
+    session.m_strDigest = strSession;
+    session.m_strUserId = strUser;
+    session.m_strProjectId = strProject;
+    session.m_strKind = "program";
+    session.i64AbsoluteExpiresMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count() +
+        3600000;
+    sp::engine::WebUserProjectRecord grant;
+    grant.m_strUserId = strUser;
+    grant.m_strProjectId = strProject;
+    grant.m_bCanWrite = true;
+    (void)meta.putProject(strProject,
+                          sp::dumpJson(Json{{"project_name", "cv26-lineage-project"}}));
+    return meta.putGeneric(sp::engine::MetaState::cfMeta(), sp::engine::keyUser(strUser),
+                           sp::engine::encodeWebUser(user)) &&
+           meta.putGeneric(sp::engine::MetaState::cfMeta(),
+                           sp::engine::keyWebSession(strSession),
+                           sp::engine::encodeWebSession(session)) &&
+           meta.putGeneric(sp::engine::MetaState::cfMeta(),
+                           sp::engine::keyUserProject(strUser, strProject),
+                           sp::engine::encodeUserProject(grant));
+}
+
+Json cv26ReadMeta(DistributedEngine &engine, const std::string &strKey) {
+    const auto optValue = engine.metaForTest().getGeneric(sp::engine::MetaState::cfMeta(), strKey);
+    if (!optValue.has_value()) {
+        return Json::object();
+    }
+    try {
+        return sp::parseJsonStrict(*optValue, strKey);
+    } catch (const std::exception &) {
+        return Json::object();
+    }
+}
+
+bool cv26EnqueueAndClaim(DistributedEngine &engine, const std::string &strProject,
+                         const std::string &strImport, uint64_t u64NowMs) {
+    const Json jsTask = {{"import_id", strImport},
+                         {"project_id", strProject},
+                         {"revision", 1},
+                         {"state", "QUEUED"},
+                         {"attempt", 0},
+                         {"max_attempts", 3},
+                         {"created_at", "2026-11-30T00:00:00Z"}};
+    const std::string strEnqueue = cv26ApplyInternal(
+        engine,
+        sp::engine::cmd::encodeLineageImportState(
+            strProject, strImport, "enqueue", jsTask, Json(), Json(), 0,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        strProject);
+    if (!sp::parseJsonStrict(strEnqueue, "enqueue").value("ok", false)) {
+        return false;
+    }
+    const Json jsClaim = {{"import_id", strImport},
+                          {"project_id", strProject},
+                          {"revision", 1},
+                          {"state", "RUNNING"},
+                          {"attempt", 0},
+                          {"now_ms", u64NowMs},
+                          {"started_at", "2026-11-30T00:00:01Z"}};
+    const std::string strClaim = cv26ApplyInternal(
+        engine,
+        sp::engine::cmd::encodeLineageImportState(
+            strProject, strImport, "claim", jsClaim, Json(), Json(), 1,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        strProject);
+    return sp::parseJsonStrict(strClaim, "claim").value("ok", false);
+}
+
+Json cv26CorrectionRecord(const std::string &strParent, const std::string &strChild) {
+    return Json{{"record_type", "training_run"},
+                {"record_id", strChild},
+                {"producer_component", "external/export"},
+                {"producer_version", "v1"},
+                {"occurred_at", "2026-11-30T00:00:00Z"},
+                {"event_seq", nullptr},
+                {"correction",
+                 Json{{"supersedes_record_id", strParent}, {"corrected_by", strChild}}},
+                {"source", Json::object()},
+                {"subject", cv26PackageRef("0123456789abcdef0123456789abcdef", 1)},
+                {"links", Json::array()},
+                {"gaps", Json::array()},
+                {"payload", Json{{"kind", "correction"}}}};
+}
+
+Json cv26PlainRecord(const std::string &strRecord) {
+    return Json{{"record_type", "training_run"},
+                {"record_id", strRecord},
+                {"producer_component", "external/export"},
+                {"producer_version", "v1"},
+                {"occurred_at", "2026-11-30T00:00:00Z"},
+                {"event_seq", nullptr},
+                {"correction", nullptr},
+                {"source", Json::object()},
+                {"subject", cv26PackageRef("0123456789abcdef0123456789abcdef", 1)},
+                {"links", Json::array()},
+                {"gaps", Json::array()},
+                {"payload", Json{{"kind", "plain"}}}};
+}
+
+Json cv26Item(uint64_t u64Ordinal, int64_t i64RecordIndex, const std::string &strRecordId) {
+    return Json{{"index_ordinal", u64Ordinal},
+                {"record_index", i64RecordIndex},
+                {"record_type", "training_run"},
+                {"record_id", strRecordId},
+                {"status", "accepted"},
+                {"reason_code", nullptr}};
+}
+
+std::string cv26ItemKey(const std::string &strProject, const std::string &strImport,
+                        uint64_t u64Ordinal) {
+    std::string strOrdinal = std::to_string(u64Ordinal);
+    while (strOrdinal.size() < 6) {
+        strOrdinal.insert(strOrdinal.begin(), '0');
+    }
+    return "lineage/item/" + sp::engine::encodeSegment(strProject) + "/" + strImport + "/" +
+           strOrdinal;
+}
+
+sp::Config cv26EngineConfig(const fs::path &pathRoot, const char *szName) {
+    const fs::path pathDb = pathRoot / szName;
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    return config;
+}
+
+// #4–5：cv26 ingest 走一致批内视图；同批同身份异摘要不再都计 accepted。
+void testCv26IngestConsistent(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-ingest");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 ingest：引擎启动");
+    waitEngineLeader(engine, "cv26 ingest");
+    const std::string strUser = "cv26-ingest-admin";
+    const std::string strSession(64, 'a');
+    check(cv26SeedAdmin(engine, kCv26ProjectA, strUser, strSession), "cv26 ingest：管理员会话");
+    check(engine.lineageAdmin(true, 0, int64_t{1764460800000}, strUser, strSession).m_nStatus ==
+              200,
+          "cv26 ingest：启用血缘");
+
+    const EngineResult ingested =
+        engine.lineageIngest(kCv26ProjectA, {cv26PackageFact('c'), cv26PackageFact('d')});
+    check(ingested.m_nStatus == 200, "cv26 ingest：批次受理");
+    check(ingested.m_jsBody.value("accepted", size_t{0}) == 1,
+          "cv26 ingest：同批同身份异摘要只接受首条");
+    check(ingested.m_jsBody.value("conflicts", size_t{0}) == 1,
+          "cv26 ingest：后一条按实际裁决计 conflict");
+    check(ingested.m_jsBody.value("registration_seq", uint64_t{0}) == 1,
+          "cv26 ingest：登记序号只推进一次");
+    const auto vReview = engine.metaForTest().scanGeneric(
+        sp::engine::MetaState::cfMeta(),
+        "lineage/review/" + sp::engine::encodeSegment(kCv26ProjectA) + "/");
+    check(vReview.empty(), "cv26 ingest：登记成功后不再另做 best-effort 复核写");
+    engine.stop();
+}
+
+Json emptyCountsForTest() {
+    return Json{{"accepted", uint64_t{1}},       {"already_received", uint64_t{0}},
+                {"pending_reference", uint64_t{0}}, {"invalid", uint64_t{0}},
+                {"conflict", uint64_t{0}},        {"unsupported", uint64_t{0}},
+                {"canceled", uint64_t{0}}};
+}
+
+// #6：cv26 finish 用 ingress ordinal→record 映射与实际逐项裁决写回执；pending 有明确原因。
+// #4–5：同批父记录晚于子记录也能落终态，而不是把子记录错误留在 waiting。
+void testCv26FinishActualStatuses(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-finish");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 finish：引擎启动");
+    waitEngineLeader(engine, "cv26 finish");
+
+    // 任务 A：父记录缺失 → 实际 pending_reference，任务 PARTIAL。
+    const std::string strImportA = std::string(32, '1');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportA, uint64_t{1000000}),
+          "cv26 finish：任务 A 入队并领取");
+    const std::string strFinishA = cv26ApplyInternal(
+        engine,
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImportA, "finish",
+            Json{{"import_id", strImportA}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:03Z"}, {"revision", 999}},
+            Json::array({cv26CorrectionRecord("missing-parent", "child-1")}),
+            Json::array({cv26Item(uint64_t{0}, 0, "child-1")}), 2,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        kCv26ProjectA);
+    const Json jsFinishA = sp::parseJsonStrict(strFinishA, "finish A");
+    if (!jsFinishA.value("ok", false)) {
+        std::cerr << "finish A result: " << strFinishA << "\n";
+    }
+    check(jsFinishA.value("ok", false), "cv26 finish：任务 A 完成命令受理");
+    const Json jsTaskA =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImportA);
+    check(jsTaskA.value("state", "") == "PARTIAL", "cv26 finish：等待项使任务为 PARTIAL");
+    check(jsTaskA.value("processed", uint64_t{0}) == 1,
+          "cv26 finish：processed 取实际项数");
+    check(jsTaskA["current_counts"].value("pending_reference", uint64_t{0}) == 1,
+          "cv26 finish：current_counts 取实际 pending");
+    check(jsTaskA.value("revision", uint64_t{0}) == 3,
+          "cv26 finish：revision 从权威当前状态单调推进");
+    const Json jsItemA = cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImportA, 0));
+    check(jsItemA.value("status", "") == "pending_reference",
+          "cv26 finish：物化预判 accepted 被实际裁决覆盖");
+    check(jsItemA.value("reason_code", std::string()) == "REFERENCE_MISSING",
+          "cv26 finish：pending 原因显式落盘");
+    check(!jsItemA.contains("record_index") && !jsItemA.contains("ordinal"),
+          "cv26 finish：内部映射键不写入 import_item");
+    check(cv26ReadMeta(engine, "lineage/quota/" + sp::engine::encodeSegment(kCv26ProjectA))
+                  .value("active_imports", uint64_t{1}) == 0,
+          "cv26 finish：活动导入配额与终态同批释放");
+
+    // 任务 B：同批 child 在前、parent 在后；一致视图应让两条都落终态。
+    const std::string strImportB = std::string(32, '2');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportB, uint64_t{2000000}),
+          "cv26 finish：任务 B 入队并领取");
+    const std::string strFinishB = cv26ApplyInternal(
+        engine,
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImportB, "finish",
+            Json{{"import_id", strImportB}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:04Z"}},
+            Json::array({cv26CorrectionRecord("parent-1", "child-2"),
+                         cv26PlainRecord("parent-1")}),
+            Json::array({cv26Item(uint64_t{0}, 0, "child-2"),
+                         cv26Item(uint64_t{1}, 1, "parent-1")}),
+            2, sp::engine::cmd::kStateConsistencyCommandVersion),
+        kCv26ProjectA);
+    check(sp::parseJsonStrict(strFinishB, "finish B").value("ok", false),
+          "cv26 finish：任务 B 完成命令受理");
+    const Json jsTaskB =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImportB);
+    check(jsTaskB.value("state", "") == "SUCCEEDED",
+          "cv26 finish：同批父记录使子更正落终态");
+    check(jsTaskB["current_counts"].value("accepted", uint64_t{0}) == 2,
+          "cv26 finish：父子两条均计 accepted");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImportB, 0))
+                  .value("status", "") == "accepted",
+          "cv26 finish：同批后到的父记录不把子项留在 pending");
+
+    // 历史 cv11 finish 保持旧解释：默认编码不写 cv，apply 走 legacy 分支。
+    const std::string strImportC = std::string(32, '7');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportC, uint64_t{3000000}),
+          "cv26 finish：历史任务入队并领取");
+    // 历史 cv11 的 finish 载荷自带 worker 预判的终态与计数（apply 逐字落盘）。
+    const Json jsLegacyTask = {{"import_id", strImportC},
+                               {"state", "SUCCEEDED"},
+                               {"processed", uint64_t{1}},
+                               {"total", uint64_t{1}},
+                               {"initial_counts", emptyCountsForTest()},
+                               {"current_counts", emptyCountsForTest()},
+                               {"completed_at", "2026-11-30T00:00:08Z"},
+                               {"revision", 3}};
+    const Json jsLegacyItem = {{"ordinal", uint64_t{0}},
+                               {"record_index", 0},
+                               {"record_type", "training_run"},
+                               {"record_id", "legacy-1"},
+                               {"status", "accepted"},
+                               {"reason_code", nullptr}};
+    check(sp::parseJsonStrict(
+              cv26ApplyInternal(
+                  engine,
+                  sp::engine::cmd::encodeLineageImportState(
+                      kCv26ProjectA, strImportC, "finish", jsLegacyTask,
+                      Json::array({cv26PlainRecord("legacy-1")}),
+                      Json::array({jsLegacyItem}), 2),
+                  kCv26ProjectA),
+              "legacy finish")
+              .value("ok", false),
+          "历史 cv11 finish：旧编码仍可施加");
+    const Json jsLegacyDone =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) +
+                                 "/" + strImportC);
+    if (jsLegacyDone.value("state", "") != "SUCCEEDED") {
+        std::cerr << "legacy finish task: " << sp::dumpJson(jsLegacyDone) << "\n";
+    }
+    check(jsLegacyDone.value("state", "") == "SUCCEEDED",
+          "历史 cv11 finish：旧语义终态保持");
+    engine.stop();
+}
+
+// #6：cv24 风格续租后的终结复用同一围栏，但 cv26 仍按实际逐项裁决写回执。
+void testCv26RenewedLeaseCompletion(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-renewed");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 续租终结：引擎启动");
+    waitEngineLeader(engine, "cv26 续租终结");
+    const std::string strImport = std::string(32, '3');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImport, uint64_t{1000000}),
+          "cv26 续租终结：入队并领取");
+    check(sp::parseJsonStrict(
+              cv26ApplyInternal(
+                  engine,
+                  sp::engine::cmd::encodeLineageRenewImportLease(kCv26ProjectA, strImport, 2, 1,
+                                                                 7, 1030000, 120000),
+                  kCv26ProjectA),
+              "renew")
+              .value("ok", false),
+          "cv26 续租终结：cv24 续租成功");
+    const std::string strDone = cv26ApplyInternal(
+        engine,
+        sp::engine::cmd::encodeLineageCompleteImportLease(
+            kCv26ProjectA, strImport, "finish",
+            Json{{"import_id", strImport}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:05Z"}},
+            Json::array({cv26CorrectionRecord("missing-parent", "child-3")}),
+            Json::array({cv26Item(uint64_t{0}, 0, "child-3")}), 2, 1, 7, 1150000, 1100000),
+        kCv26ProjectA);
+    check(sp::parseJsonStrict(strDone, "complete").value("ok", false),
+          "cv26 续租终结：带围栏终结成功");
+    const Json jsTask =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImport);
+    check(jsTask.value("state", "") == "PARTIAL", "cv26 续租终结：实际 pending 使任务 PARTIAL");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImport, 0))
+                  .value("reason_code", std::string()) == "REFERENCE_MISSING",
+          "cv26 续租终结：逐项原因与直接 finish 一致");
+    engine.stop();
+}
+
+// #7/#8：公开动作按项目/任务/动作分域幂等；expected_revision 与私有 epoch 双 CAS；
+// 同请求同 key 重放不再复查已推进的 revision；旧全局回执不被盲目复用。
+void testCv26ImportActions(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-actions");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 动作：引擎启动");
+    waitEngineLeader(engine, "cv26 动作");
+    const std::string strUserA = "cv26-action-a";
+    const std::string strSessionA(64, 'b');
+    const std::string strUserB = "cv26-action-b";
+    const std::string strSessionB(64, 'c');
+    check(cv26SeedAdmin(engine, kCv26ProjectA, strUserA, strSessionA), "cv26 动作：A 会话");
+    check(cv26SeedAdmin(engine, kCv26ProjectB, strUserB, strSessionB), "cv26 动作：B 会话");
+
+    const std::string strImportA = std::string(32, '4');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportA, uint64_t{1000000}),
+          "cv26 动作：A 任务领取（revision=2, epoch=2）");
+
+    // 旧全局幂等回执：tenant=lineage + 原始 key。新作用域不得命中它。
+    (void)engine.metaForTest().putGeneric(
+        sp::engine::MetaState::cfIdempotency(),
+        sp::engine::keyIdempotency("lineage", "legacy-import-key"),
+        sp::dumpJson(Json{{"status", 200},
+                          {"response", Json{{"state", "FAKE_LEGACY_REPLAY"}}},
+                          {"fingerprint", "legacy"}}));
+    const Json jsCancel = {{"expected_revision", uint64_t{2}}, {"reason", "operator cancel"}};
+    const EngineResult cancelled = engine.lineageImportAction(
+        kCv26ProjectA, strImportA, "cancel", jsCancel, strUserA, strSessionA,
+        "legacy-import-key");
+    check(cancelled.m_nStatus == 200, "cv26 动作：刚创建的 RUNNING 任务可按 revision 取消");
+    check(cancelled.m_jsBody.value("state", "") != "FAKE_LEGACY_REPLAY",
+          "cv26 动作：旧全局回执不被盲目重放");
+    check(cancelled.m_jsBody.value("state", "") == "CANCELED", "cv26 动作：取消落到 CANCELED");
+    const Json jsTaskA =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImportA);
+    check(jsTaskA.value("state", "") == "CANCELED" && jsTaskA.value("revision", uint64_t{0}) == 3,
+          "cv26 动作：取消推进权威 revision");
+
+    const EngineResult replayed = engine.lineageImportAction(
+        kCv26ProjectA, strImportA, "cancel", jsCancel, strUserA, strSessionA,
+        "legacy-import-key");
+    check(replayed.m_nStatus == 200 && replayed.m_jsBody.value("replayed", false),
+          "cv26 动作：同请求同 key 在 revision 已推进后仍回放");
+
+    const EngineResult stale = engine.lineageImportAction(
+        kCv26ProjectA, strImportA, "cancel", jsCancel, strUserA, strSessionA, "stale-key");
+    check(stale.m_nStatus == 409 &&
+              stale.m_jsBody["error"].value("code", "") == "lineage_revision_conflict",
+          "cv26 动作：过期 revision 被拒");
+
+    // 同名 key 在另一个项目上不得复用 A 的回执。
+    const std::string strImportB = std::string(32, '5');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectB, strImportB, uint64_t{1000000}),
+          "cv26 动作：B 任务领取");
+    const EngineResult cancelledB = engine.lineageImportAction(
+        kCv26ProjectB, strImportB, "cancel", jsCancel, strUserB, strSessionB,
+        "legacy-import-key");
+    check(cancelledB.m_nStatus == 200 && !cancelledB.m_jsBody.value("replayed", false),
+          "cv26 动作：同 key/正文跨项目不共享回执");
+    check(cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectB) + "/" +
+                                   strImportB)
+                  .value("state", "") == "CANCELED",
+          "cv26 动作：B 实际执行取消");
+
+    // retry：attempt 只在真实 claim 时消耗一次；retry 自身不预扣次数。
+    const std::string strImportC = std::string(32, '6');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportC, uint64_t{3000000}),
+          "cv26 动作：C 任务领取（attempt=1）");
+    check(sp::parseJsonStrict(
+              cv26ApplyInternal(
+                  engine,
+                  sp::engine::cmd::encodeLineageImportState(
+                      kCv26ProjectA, strImportC, "fail",
+                      Json{{"import_id", strImportC}, {"state", "FAILED"},
+                           {"attempt", 1},
+                           {"completed_at", "2026-11-30T00:00:06Z"}, {"revision", 999}},
+                      Json(), Json(), 2,
+                      sp::engine::cmd::kStateConsistencyCommandVersion),
+                  kCv26ProjectA),
+              "fail C")
+              .value("ok", false),
+          "cv26 动作：C 失败终结（cv26 实际路径）");
+    const Json jsFailedC =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImportC);
+    check(jsFailedC.value("state", "") == "FAILED" &&
+              jsFailedC.value("revision", uint64_t{0}) == 3,
+          "cv26 动作：fail 用权威当前 revision+1，忽略载荷 revision");
+    check(cv26ReadMeta(engine, "lineage/import_meta/" +
+                                   sp::engine::encodeSegment(kCv26ProjectA) + "/" + strImportC)
+                  .value("state", "") == "FAILED",
+          "cv26 动作：fail 同时更新内部 meta 状态");
+    const EngineResult retried = engine.lineageImportAction(
+        kCv26ProjectA, strImportC, "retry",
+        Json{{"expected_revision", uint64_t{3}}, {"reason", "retry transient"}}, strUserA,
+        strSessionA, "retry-key");
+    check(retried.m_nStatus == 200, "cv26 动作：FAILED 任务可重试");
+    Json jsMetaC =
+        cv26ReadMeta(engine, "lineage/import_meta/" +
+                                 sp::engine::encodeSegment(kCv26ProjectA) + "/" + strImportC);
+    check(jsMetaC.value("epoch", uint64_t{0}) == 3,
+          "cv26 动作：retry 推进私有 epoch 以围栏旧执行者");
+    Json jsTaskC =
+        cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" +
+                                 strImportC);
+    check(jsTaskC.value("attempt", uint64_t{0}) == 1,
+          "cv26 动作：retry 不预扣 attempt");
+    check(jsTaskC.value("revision", uint64_t{0}) == 4, "cv26 动作：retry revision 单调推进");
+    Json jsClaimC = {{"import_id", strImportC},
+                     {"project_id", kCv26ProjectA},
+                     {"revision", 4},
+                     {"state", "RUNNING"},
+                     {"attempt", 1},
+                     {"now_ms", uint64_t{4000000}},
+                     {"started_at", "2026-11-30T00:00:07Z"}};
+    check(sp::parseJsonStrict(
+              cv26ApplyInternal(
+                  engine,
+                  sp::engine::cmd::encodeLineageImportState(kCv26ProjectA, strImportC, "claim",
+                                                            jsClaimC, Json(), Json(), 3),
+                  kCv26ProjectA),
+              "claim C again")
+              .value("ok", false),
+          "cv26 动作：retry 后按新 epoch 可再次领取");
+    jsTaskC = cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) +
+                                       "/" + strImportC);
+    check(jsTaskC.value("attempt", uint64_t{0}) == 2,
+          "cv26 动作：attempt 只在真实 claim 时消耗一次");
+    engine.stop();
+}
+
+// A：新执行入口 enqueue/claim/fail 都显式 cv26，走同一实际 Raft 版本门控；
+// 旧默认仍 cv11，历史日志不受影响。
+void testCv26ExecutionEntryVersions() {
+    const auto fnVersion = [](const std::string &strCommand) -> uint64_t {
+        return sp::parseJsonStrict(strCommand, "lineage cmd").value("cv", uint64_t{1});
+    };
+    const std::string strProject(32, '9');
+    const std::string strImport(32, 'a');
+    const Json jsTask = {{"import_id", strImport}, {"state", "QUEUED"}};
+    check(fnVersion(sp::engine::cmd::encodeLineageImportState(
+              strProject, strImport, "enqueue", jsTask, Json(), Json(), 0,
+              sp::engine::cmd::kStateConsistencyCommandVersion)) == 26,
+          "cv26 入口：enqueue 显式 cv26");
+    check(fnVersion(sp::engine::cmd::encodeLineageImportState(
+              strProject, strImport, "claim", jsTask, Json(), Json(), 1,
+              sp::engine::cmd::kStateConsistencyCommandVersion)) == 26,
+          "cv26 入口：claim 显式 cv26");
+    check(fnVersion(sp::engine::cmd::encodeLineageImportState(
+              strProject, strImport, "fail", jsTask, Json(), Json(), 2,
+              sp::engine::cmd::kStateConsistencyCommandVersion)) == 26,
+          "cv26 入口：fail 显式 cv26");
+    check(fnVersion(sp::engine::cmd::encodeLineageImportState(strProject, strImport, "finish",
+                                                              jsTask, Json(), Json(), 2)) ==
+              sp::engine::cmd::kLineageCommandVersion,
+          "历史默认：未指定版本仍编码 cv11");
+}
+
+// B：cv26 finish 的 ingress 映射必须一一对应；非法形状在写任何事实/回执前拒绝。
+void testCv26FinishRejectsBadMapping(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-bad-map");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 映射：引擎启动");
+    waitEngineLeader(engine, "cv26 映射");
+    const std::string strImportA(32, 'b');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportA, uint64_t{1000000}),
+          "cv26 映射：任务 A 领取");
+    const auto fnFinish = [&](const std::string &strImport, const Json &jsRecords,
+                              const Json &jsItems) {
+        const std::string strEncoded = sp::engine::cmd::encodeLineageImportState(
+                    kCv26ProjectA, strImport, "finish",
+                    Json{{"import_id", strImport},
+                         {"state", "RUNNING"},
+                         {"completed_at", "2026-11-30T00:00:09Z"}},
+                    jsRecords, jsItems, 2,
+                    sp::engine::cmd::kStateConsistencyCommandVersion);
+        return sp::parseJsonStrict(cv26ApplyInternal(engine, strEncoded, kCv26ProjectA),
+                                   "bad-mapping finish");
+    };
+    const Json jsRecord = cv26PlainRecord("rec-map-1");
+    Json jsMissing = fnFinish(strImportA, Json::array({jsRecord}), Json::array());
+    check(!jsMissing.value("ok", false), "cv26 映射：缺少投影项映射被拒");
+    Json jsDuplicate = fnFinish(
+        strImportA, Json::array({jsRecord}),
+        Json::array({cv26Item(uint64_t{0}, 0, "rec-map-1"),
+                     cv26Item(uint64_t{1}, 0, "rec-map-1")}));
+    check(!jsDuplicate.value("ok", false), "cv26 映射：重复映射同一记录被拒");
+    Json jsOutOfRange = fnFinish(strImportA, Json::array({jsRecord}),
+                                 Json::array({cv26Item(uint64_t{0}, 1, "rec-map-1")}));
+    check(!jsOutOfRange.value("ok", false), "cv26 映射：越界 record_index 被拒");
+    Json jsWrapped = cv26Item(uint64_t{0}, 0, "rec-map-1");
+    jsWrapped["record_index"] = std::numeric_limits<uint64_t>::max();
+    Json jsWrappedResult = fnFinish(strImportA, Json::array({jsRecord}),
+                                    Json::array({jsWrapped}));
+    check(!jsWrappedResult.value("ok", false), "cv26 映射：unsigned 溢出被拒");
+    Json jsFakeAccepted = {{"index_ordinal", uint64_t{0}},
+                           {"record_index", -1},
+                           {"record_type", "training_run"},
+                           {"record_id", "fake"},
+                           {"status", "accepted"},
+                           {"reason_code", nullptr}};
+    Json jsFake = fnFinish(strImportA, Json::array(), Json::array({jsFakeAccepted}));
+    check(!jsFake.value("ok", false), "cv26 映射：未映射项伪 accepted 被拒");
+    Json jsNoRecordIndex = cv26Item(uint64_t{0}, 0, "rec-map-1");
+    jsNoRecordIndex.erase("record_index");
+    Json jsMissingField =
+        fnFinish(strImportA, Json::array({jsRecord}), Json::array({jsNoRecordIndex}));
+    check(!jsMissingField.value("ok", false), "cv26 映射：缺少 record_index 被拒");
+
+    // 所有拒绝都发生在落盘前：任务 revision、登记序号与事实/逐项记录均未改变。
+    check(cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) +
+                                   "/" + strImportA)
+                  .value("revision", uint64_t{0}) == 2,
+          "cv26 映射：拒绝不推进任务 revision");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImportA, 0)).empty(),
+          "cv26 映射：拒绝不写 import_item");
+    sp::engine::lineage::LineageStore store(engine.metaForTest());
+    uint64_t u64Seq = 1;
+    check(store.readRegistrationSeq(kCv26ProjectA, u64Seq) && u64Seq == 0,
+          "cv26 映射：拒绝不推进登记序号");
+    std::vector<Json> vFacts;
+    check(store.listFacts(kCv26ProjectA, vFacts) && vFacts.empty(),
+          "cv26 映射：拒绝不留事实");
+
+    // materializer 真正产生的无事实终态（invalid/unsupported）允许 -1。
+    const std::string strImportB(32, 'c');
+    check(cv26EnqueueAndClaim(engine, kCv26ProjectA, strImportB, uint64_t{2000000}),
+          "cv26 映射：任务 B 领取");
+    Json jsNoFact = {{"index_ordinal", uint64_t{0}},
+                     {"record_index", -1},
+                     {"record_type", "training_run"},
+                     {"record_id", "ignored"},
+                     {"status", "invalid"},
+                     {"reason_code", "INVALID_PAYLOAD"}};
+    Json jsAllowed = fnFinish(strImportB, Json::array(), Json::array({jsNoFact}));
+    check(jsAllowed.value("ok", false), "cv26 映射：无事实终态项仍可完成");
+    check(cv26ReadMeta(engine, "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) +
+                                   "/" + strImportB)
+                  .value("state", "") == "PARTIAL",
+          "cv26 映射：无事实 invalid 项使任务 PARTIAL");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImportB, 0))
+                  .value("reason_code", std::string()) == "INVALID_PAYLOAD",
+          "cv26 映射：无事实终态保留 materializer 原因");
+    engine.stop();
+}
+
+// #7：真实 conflict resolve 入口按项目+冲突组分域；同 key/正文跨冲突不串回执。
+void testCv26ConflictResolveScopedIdem(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-conflict-idem");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 矛盾幂等：引擎启动");
+    waitEngineLeader(engine, "cv26 矛盾幂等");
+    const std::string strSubjectA(32, 'a');
+    const std::string strSubjectB(32, 'b');
+    const std::string strUser = "cv26-conflict-admin";
+    const std::string strSession(64, 'd');
+    check(cv26SeedAdmin(engine, kCv26ProjectA, strUser, strSession),
+          "cv26 矛盾幂等：管理员会话");
+
+    sp::engine::lineage::LineageStore store(engine.metaForTest());
+    const auto fnRecord = [](const std::string &strId, const std::string &strSubject,
+                             const std::string &strVariant) {
+        sp::engine::lineage::ProjectedRecord record;
+        record.m_strRecordType = "training_run";
+        record.m_strRecordId = strId;
+        record.m_strProducerComponent = "external/export";
+        record.m_strProducerVersion = "v1";
+        record.m_jsOccurredAt = "2026-11-30T00:00:00Z";
+        record.m_jsSubject = cv26PackageRef(strSubject, 1);
+        record.m_vLinks = Json::array();
+        record.m_vGaps = Json::array();
+        record.m_jsPayload = Json{{"variant", strVariant}};
+        return record;
+    };
+    sp::engine::lineage::IngestOutcome outcome;
+    std::string strError;
+    check(store.ingestRecords(kCv26ProjectA, {fnRecord("conf-a", strSubjectA, "1")},
+                              "2026-11-30T00:00:01Z", {}, outcome, strError),
+          "cv26 矛盾幂等：冲突 A 首条接收");
+    check(store.ingestRecords(kCv26ProjectA, {fnRecord("conf-a", strSubjectA, "2")},
+                              "2026-11-30T00:00:02Z", {}, outcome, strError),
+          "cv26 矛盾幂等：冲突 A 异摘要生成矛盾组");
+    check(store.ingestRecords(kCv26ProjectA, {fnRecord("conf-b", strSubjectB, "3")},
+                              "2026-11-30T00:00:03Z", {}, outcome, strError),
+          "cv26 矛盾幂等：冲突 B 首条接收");
+    check(store.ingestRecords(kCv26ProjectA, {fnRecord("conf-b", strSubjectB, "4")},
+                              "2026-11-30T00:00:04Z", {}, outcome, strError),
+          "cv26 矛盾幂等：冲突 B 异摘要生成矛盾组");
+    std::vector<Json> vConflicts;
+    check(store.listConflicts(kCv26ProjectA, vConflicts) && vConflicts.size() == 2,
+          "cv26 矛盾幂等：两个独立矛盾组");
+    const auto fnFind = [&](const std::string &strSubjectId) -> Json {
+        for (const Json &jsConflict : vConflicts) {
+            if (jsConflict["subject"].value("id", "") == strSubjectId) {
+                return jsConflict;
+            }
+        }
+        return Json::object();
+    };
+    const Json jsConflictA = fnFind(strSubjectA);
+    const Json jsConflictB = fnFind(strSubjectB);
+    check(!jsConflictA.empty() && !jsConflictB.empty() &&
+              jsConflictA.value("revision", uint64_t{0}) ==
+                  jsConflictB.value("revision", uint64_t{0}),
+          "cv26 矛盾幂等：两组 revision 相同，可复用同一正文");
+    const Json jsBody = {{"expected_revision", jsConflictA.value("revision", uint64_t{0})},
+                         {"decision", "REJECT_ALL"},
+                         {"selected_record_sha256", nullptr},
+                         {"reason", "same body scoped idem"}};
+    const EngineResult resolvedA = engine.lineageResolveConflict(
+        kCv26ProjectA, jsConflictA.value("conflict_id", ""), jsBody, strUser, strSession,
+        "conflict-shared-key");
+    check(resolvedA.m_nStatus == 200, "cv26 矛盾幂等：冲突 A 处理成功");
+    const EngineResult resolvedB = engine.lineageResolveConflict(
+        kCv26ProjectA, jsConflictB.value("conflict_id", ""), jsBody, strUser, strSession,
+        "conflict-shared-key");
+    check(resolvedB.m_nStatus == 200 && !resolvedB.m_jsBody.value("replayed", false),
+          "cv26 矛盾幂等：同 key/正文的冲突 B 实际执行而非回放 A");
+    check(store.readConflict(kCv26ProjectA, jsConflictB.value("conflict_id", ""))
+                  .value_or(Json::object())
+                  .value("state", "") == "RESOLVED",
+          "cv26 矛盾幂等：冲突 B 落为 RESOLVED");
+    const EngineResult replayA = engine.lineageResolveConflict(
+        kCv26ProjectA, jsConflictA.value("conflict_id", ""), jsBody, strUser, strSession,
+        "conflict-shared-key");
+    check(replayA.m_nStatus == 200 && replayA.m_jsBody.value("replayed", false),
+          "cv26 矛盾幂等：同作用域同请求正常回放");
+    engine.stop();
+}
+
+// C：复核扫描有界轮转 + 类型安全；前三项目未决时后续项目不会被永久饿死。
+void testLineageReviewScanRotation() {
+    const auto fnEntry = [](char cProject, const std::string &strValue) {
+        return std::make_pair(
+            "lineage/review/" + sp::engine::encodeSegment(std::string(32, cProject)) + "/1",
+            strValue);
+    };
+    const Json jsLive = {{"items", Json::array({Json{{"record", Json::object()}}})}};
+    std::vector<std::pair<std::string, std::string>> vEntries;
+    vEntries.push_back(fnEntry('1', sp::dumpJson(Json{{"state", "CONSUMED"}})));
+    vEntries.push_back(fnEntry('2', "not-json"));
+    vEntries.push_back(fnEntry('3', sp::dumpJson(Json{{"items", "not-array"}})));
+    vEntries.push_back(fnEntry('4', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('5', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('6', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('7', sp::dumpJson(jsLive)));
+    const sp::engine::LineageReviewScan scan =
+        sp::engine::selectLineageReviewProjects(vEntries, 3, true);
+    check(scan.m_vProjects.size() == 3, "复核轮转：一轮最多 3 个项目");
+    check(scan.m_vProjects.size() == 3 && scan.m_vProjects[0] == std::string(32, '4') &&
+              scan.m_vProjects[1] == std::string(32, '5') &&
+              scan.m_vProjects[2] == std::string(32, '6'),
+          "复核轮转：跳过墓碑/畸形键并选中前三个真实等待项目");
+    check(scan.m_strNextAfterKey == vEntries[5].first,
+          "复核轮转：受限停下时游标停在最后扫描键");
+
+    std::vector<std::pair<std::string, std::string>> vAfter(vEntries.begin() + 6,
+                                                            vEntries.end());
+    const sp::engine::LineageReviewScan scanNext =
+        sp::engine::selectLineageReviewProjects(vAfter, 3, false);
+    check(scanNext.m_vProjects.size() == 1 && scanNext.m_vProjects[0] == std::string(32, '7'),
+          "复核轮转：下一轮从游标继续，后续项目不被饿死");
+    check(scanNext.m_strNextAfterKey.empty(), "复核轮转：扫描结束回到起点");
+
+    const auto entryOnlyLive = fnEntry('8', sp::dumpJson(jsLive));
+    const sp::engine::LineageReviewScan scanTruncated =
+        sp::engine::selectLineageReviewProjects({entryOnlyLive}, 3, true);
+    check(scanTruncated.m_vProjects.size() == 1 &&
+              scanTruncated.m_strNextAfterKey == entryOnlyLive.first,
+          "复核轮转：截断页即使未凑满也推进游标");
+    const sp::engine::LineageReviewScan scanEmpty =
+        sp::engine::selectLineageReviewProjects({}, 3, false);
+    check(scanEmpty.m_vProjects.empty() && scanEmpty.m_strNextAfterKey.empty(),
+          "复核轮转：空页清空游标");
+}
+
+
+// C：outbox 扫描与 review 独立；跳过 ACK 墓碑，游标轮转保证后续项目不被饿死。
+void testLineageOutboxScanRotation() {
+    const auto fnEntry = [](char cProject, const std::string &strValue) {
+        return std::make_pair(
+            "lineage/outbox/" + sp::engine::encodeSegment(std::string(32, cProject)) + "/" +
+                std::string(32, '0'),
+            strValue);
+    };
+    const Json jsLive = {{"outbox_id", std::string(32, '0')},
+                         {"fact", Json{{"schema_version", 1}}}};
+    std::vector<std::pair<std::string, std::string>> vEntries;
+    vEntries.push_back(fnEntry('1', sp::dumpJson(Json{{"acked", true}})));
+    vEntries.push_back(fnEntry('2', "not-json"));
+    vEntries.push_back(fnEntry('3', sp::dumpJson(Json{{"fact", "not-object"}})));
+    vEntries.push_back(fnEntry('4', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('5', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('6', sp::dumpJson(jsLive)));
+    vEntries.push_back(fnEntry('7', sp::dumpJson(jsLive)));
+    const sp::engine::LineageOutboxScan scan =
+        sp::engine::selectLineageOutboxProjects(vEntries, 3, true);
+    check(scan.m_vProjects.size() == 3, "outbox 轮转：一轮最多 3 个项目");
+    check(scan.m_vProjects.size() == 3 && scan.m_vProjects[0] == std::string(32, '4') &&
+              scan.m_vProjects[1] == std::string(32, '5') &&
+              scan.m_vProjects[2] == std::string(32, '6'),
+          "outbox 轮转：跳过 ACK 墓碑/畸形键并选中前三个待投影项目");
+    check(scan.m_strNextAfterKey == vEntries[5].first,
+          "outbox 轮转：受限停下时游标停在最后扫描键");
+
+    std::vector<std::pair<std::string, std::string>> vAfter(vEntries.begin() + 6,
+                                                            vEntries.end());
+    const sp::engine::LineageOutboxScan scanNext =
+        sp::engine::selectLineageOutboxProjects(vAfter, 3, false);
+    check(scanNext.m_vProjects.size() == 1 && scanNext.m_vProjects[0] == std::string(32, '7'),
+          "outbox 轮转：下一轮从游标继续，后续项目不被饿死");
+    check(scanNext.m_strNextAfterKey.empty(), "outbox 轮转：扫描结束回到起点");
+
+    const auto entryOnlyLive = fnEntry('8', sp::dumpJson(jsLive));
+    const sp::engine::LineageOutboxScan scanTruncated =
+        sp::engine::selectLineageOutboxProjects({entryOnlyLive}, 3, true);
+    check(scanTruncated.m_vProjects.size() == 1 &&
+              scanTruncated.m_strNextAfterKey == entryOnlyLive.first,
+          "outbox 轮转：截断页即使未凑满也推进游标");
+}
 }  // namespace
 
 int main() {
@@ -731,6 +1543,49 @@ int main() {
     testLocators();
     testRecordShape();
     testDeterminism();
+    const char *szRoot = std::getenv("SP_ENGINE_UNIT_ROOT");
+    const fs::path pathRoot = (szRoot != nullptr && *szRoot != '\0')
+                                  ? fs::path(szRoot)
+                                  : fs::path("/tmp/sp-engine-lineage-import");
+    try {
+        testCv26IngestConsistent(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26IngestConsistent: " << error.what() << "\n";
+        return 2;
+    }
+    try {
+        testCv26FinishActualStatuses(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26FinishActualStatuses: " << error.what() << "\n";
+        return 2;
+    }
+    try {
+        testCv26RenewedLeaseCompletion(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26RenewedLeaseCompletion: " << error.what() << "\n";
+        return 2;
+    }
+    try {
+        testCv26ImportActions(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26ImportActions: " << error.what() << "\n";
+        return 2;
+    }
+    testCv26ExecutionEntryVersions();
+    try {
+        testCv26FinishRejectsBadMapping(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26FinishRejectsBadMapping: " << error.what() << "\n";
+        return 2;
+    }
+    try {
+        testCv26ConflictResolveScopedIdem(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26ConflictResolveScopedIdem: " << error.what() << "\n";
+        return 2;
+    }
+    testLineageReviewScanRotation();
+    testLineageOutboxScanRotation();
     std::cout << "血缘导入计划：" << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures
               << " 项\n";
     return g_nEngineFailures == 0 ? 0 : 1;

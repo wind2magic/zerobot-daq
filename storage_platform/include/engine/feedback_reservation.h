@@ -2,7 +2,7 @@
 
 /**
  * @file feedback_reservation.h
- * @brief 线上反馈 FULL 原始 episode 的复制预留记录（cv=25）。
+ * @brief 线上反馈 FULL 原始 episode 的复制预留记录（cv=25/26）。
  *
  * 约束：
  *   - 预留索引由 `reserve_feedback_raw_v1` 在**同一个 apply** 内写入：包、草稿版本、
@@ -12,10 +12,12 @@
  *   - 记录一旦写入，episode 身份、raw 摘要/大小、原始路径与 tags 不再改写；发布只允许把
  *     `state` 从 reserved 推进为 published 并补 manifest_digest/published_at。
  *   - 索引键用 episode 的 SHA-256，不把外部文本直接塞进 RocksDB 键；值只保存有界字段。
+ *   - cv26 的旧包接管载荷在提交前和 apply 内复用同一份**不抛异常**解析：区分未携带与
+ *     非法载荷，校验包 ID 形状、正整数版本与固定的小写十六进制 Manifest 摘要。cv25 历史
+ *     日志仍按旧语义解释，仅把旧实现会抛 JSON 异常的窄类确定性转为 invalid_request。
  *   - 本文件只做纯解析/校验/编码，不读取状态机、时钟或网络。
  */
 
-#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -33,8 +35,10 @@ namespace sp {
 namespace engine {
 namespace feedback_reservation {
 
-/** @brief 预留命令的固定命令版本（与 command.h 的登记值一致）。 */
-inline constexpr uint64_t kCommandVersion = 25;
+/** @brief 新预留命令的编码版本与完整接管校验边界（见 cmd::kStateConsistencyCommandVersion）。 */
+inline constexpr uint64_t kCommandVersion = 26;
+/** @brief 首次发布的历史命令版本：保持旧解释，只在窄类上确定性拒绝。 */
+inline constexpr uint64_t kLegacyCommandVersion = 25;
 /** @brief 预留命令 op 名；旧节点遇到高于自身最高 cv 的命令 fail-stop。 */
 inline constexpr const char *kReserveOp = "reserve_feedback_raw_v1";
 /** @brief episode 索引键前缀。 */
@@ -107,6 +111,146 @@ struct Reservation {
     std::string m_strCreatedAt;
     std::string m_strPublishedAt;
 };
+
+/**
+ * @brief 旧包接管载荷的解析结果。
+ *
+ * - kAbsent：命令未携带 adopt（或 cv25 历史语义下应忽略的载荷），保持既有分配/重放路径。
+ * - kValid：已通过校验，字段可安全用于接管。
+ * - kInvalid：载荷明确非法；调用方必须返回确定性 invalid_request，不得继续。
+ */
+enum class AdoptParse { kAbsent, kValid, kInvalid };
+
+/** @brief 旧包接管载荷的三个显式字段。 */
+struct AdoptRequest {
+    std::string m_strPackageId;
+    uint64_t m_u64Version = 0;
+    std::string m_strManifestDigest;
+};
+
+/** @brief 真正的分配器生成的包 ID：16 字节随机数的 32 位小写十六进制。 */
+inline bool isAllocatedPackageId(const std::string &strPackageId) {
+    return isLowerHex(strPackageId, 32);
+}
+
+/**
+ * @brief 解析并校验旧包接管载荷；**不抛 JSON 类型异常**。
+ *
+ * @param bStrict false = cv25 历史解释：非对象/空对象按"未携带 adopt"处理，字段提取与旧
+ *        实现逐字节一致；唯一变化是旧实现会抛 `value<uint64_t>` 异常的 version 类型错误
+ *        确定性返回 kInvalid，不再 halt 状态机。
+ *        true = cv26：区分"未携带"和"非法"，并校验包 ID 形状、正整数版本与固定小写十六进制
+ *        摘要；任何不一致都返回 kInvalid。
+ * @param adopt [out] 仅 kValid 时有意义。
+ * @param strError [out] 仅 kInvalid 时写入可读原因。
+ * @param pbLegacyNarrowRejection [out] 仅 cv25 且命中旧实现会抛异常的 version 类型窄类时
+ *        置 true；调用方据此把持久化解释水位抬到 26。其它 invalid_request 不置位。
+ */
+inline AdoptParse parseAdopt(const Json &jsCommand, bool bStrict, AdoptRequest &adopt,
+                             std::string &strError,
+                             bool *pbLegacyNarrowRejection = nullptr) {
+    adopt = AdoptRequest{};
+    strError.clear();
+    if (pbLegacyNarrowRejection != nullptr) {
+        *pbLegacyNarrowRejection = false;
+    }
+    if (!jsCommand.is_object()) {
+        return AdoptParse::kAbsent;
+    }
+    const auto iterAdopt = jsCommand.find("adopt");
+    if (iterAdopt == jsCommand.end()) {
+        return AdoptParse::kAbsent;
+    }
+    const Json &jsAdopt = *iterAdopt;
+    if (!jsAdopt.is_object()) {
+        if (!bStrict) {
+            // 旧实现的 `jsAdopt.is_object()` 判据：非对象载荷被忽略，继续分配/重放。
+            return AdoptParse::kAbsent;
+        }
+        strError = "adopt 必须是对象";
+        return AdoptParse::kInvalid;
+    }
+    if (jsAdopt.empty()) {
+        if (!bStrict) {
+            return AdoptParse::kAbsent;
+        }
+        strError = "adopt 不能为空对象";
+        return AdoptParse::kInvalid;
+    }
+
+    const auto iterPackageId = jsAdopt.find("package_id");
+    if (iterPackageId != jsAdopt.end() && iterPackageId->is_string()) {
+        adopt.m_strPackageId = iterPackageId->get<std::string>();
+    } else if (bStrict) {
+        strError = "adopt.package_id 必须是字符串";
+        return AdoptParse::kInvalid;
+    }
+
+    // cv26 不用 value<uint64_t>() 做隐式转换：负数、浮点、字符串、空值都不再抛异常。
+    // cv25 必须复现旧解释：旧实现对数字（负整数回绕、浮点截断）不抛异常，只有非数字类型
+    // （字符串/空值/布尔/数组/对象）会抛 type_error 并由 apply 转成 halt。
+    const auto iterVersion = jsAdopt.find("version");
+    if (iterVersion != jsAdopt.end()) {
+        if (bStrict) {
+            if (iterVersion->is_number_unsigned()) {
+                adopt.m_u64Version = iterVersion->get<uint64_t>();
+            } else if (iterVersion->is_number_integer()) {
+                const int64_t i64Version = iterVersion->get<int64_t>();
+                if (i64Version <= 0) {
+                    strError = "adopt.version 必须是正整数";
+                    return AdoptParse::kInvalid;
+                }
+                adopt.m_u64Version = static_cast<uint64_t>(i64Version);
+            } else {
+                strError = "adopt.version 必须是正整数";
+                return AdoptParse::kInvalid;
+            }
+        } else {
+            try {
+                adopt.m_u64Version = iterVersion->get<uint64_t>();
+            } catch (const Json::exception &) {
+                // 只接 JSON 库自己的类型/范围异常：旧实现正是在这里抛异常并 halt；cv25 将
+                // 这一窄类确定性转为 invalid_request，其它异常仍按原路径向上传递。
+                if (pbLegacyNarrowRejection != nullptr) {
+                    *pbLegacyNarrowRejection = true;
+                }
+                strError = "adopt.version 必须是数字";
+                return AdoptParse::kInvalid;
+            }
+        }
+    }
+
+    const auto iterDigest = jsAdopt.find("manifest_digest");
+    if (iterDigest != jsAdopt.end() && iterDigest->is_string()) {
+        adopt.m_strManifestDigest = iterDigest->get<std::string>();
+    } else if (bStrict) {
+        strError = "adopt.manifest_digest 必须是字符串";
+        return AdoptParse::kInvalid;
+    }
+
+    if (bStrict) {
+        if (!isAllocatedPackageId(adopt.m_strPackageId)) {
+            strError = "adopt.package_id 必须是 32 位小写十六进制";
+            return AdoptParse::kInvalid;
+        }
+        if (adopt.m_u64Version == 0) {
+            strError = "adopt.version 必须是正整数";
+            return AdoptParse::kInvalid;
+        }
+        if (!isLowerHex(adopt.m_strManifestDigest, 64)) {
+            strError = "adopt.manifest_digest 必须是 64 位小写十六进制";
+            return AdoptParse::kInvalid;
+        }
+        return AdoptParse::kValid;
+    }
+
+    // cv25：保留旧完整性判据（空包/零版本返回 invalid_request，而不是当成未携带）。
+    if (adopt.m_strPackageId.empty() || adopt.m_u64Version == 0) {
+        strError = "接管载荷不完整";
+        return AdoptParse::kInvalid;
+    }
+    return AdoptParse::kValid;
+}
 
 namespace detail {
 
@@ -500,9 +644,16 @@ bool manifestMatchesReservationIntent(MetaState &meta, const std::string &strPro
 using AuthorizeFn = std::function<bool(const std::string &, const std::string &,
                                        const std::string &, const std::string &, int64_t)>;
 
-/** @brief 预留命令（cv=25）的 apply 入口；见引擎实现。 */
+/**
+ * @brief 预留命令（cv=25/26）的 apply 入口；见引擎实现。
+ *
+ * @param pbLegacyNarrowRejection 非空时回传：本次是 cv25 历史 parser 识别的窄类（旧实现
+ *        会抛 JSON 异常）确定性拒绝，且此前没有发生任何业务写。调用方据此在确认 applied
+ *        之前把 pending 解释水位抬到 cv26；公开响应仍是普通 invalid_request。
+ */
 std::string applyReserveCommand(MetaState &meta, const Json &jsCmd,
-                                const AuthorizeFn &fnAuthorize);
+                                const AuthorizeFn &fnAuthorize,
+                                bool *pbLegacyNarrowRejection = nullptr);
 
 }  // namespace feedback_reservation
 }  // namespace engine

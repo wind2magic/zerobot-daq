@@ -22,6 +22,8 @@
 #include "common/log.h"
 #include "common/metrics.h"
 #include "common/timeutil.h"
+#include "engine/ai_project_activation.h"
+#include "engine/ai_task_store.h"
 #include "engine/chunkstore.h"
 #include "engine/command.h"
 #include "engine/engine_internal.h"
@@ -1802,6 +1804,139 @@ void DistributedEngine::recoverAssemblingBatch(int nLimit) {
         std::lock_guard<std::mutex> lkScan(m_mtxAssemblyScan);
         m_strAssemblyScanCursor = strNextCursor;
     }
+}
+
+// 有界提交 AI 任务到期命令（cv27 ai_task_expire_v1）。
+//
+// - 只在 Leader 上发起；命令经 Raft 提交，apply 仍由既有 expireAiTask 做 revision/deadline
+//   CAS、成功后同批释放 pin。本函数不重试、不发网络、不创建新 op。
+// - 每轮最多处理一个激活项目（含 disabled），任务扫描单页；项目未扫尽时下一轮继续同一
+//   项目，扫尽后沿激活记录游标推进。激活与任务游标都只是内存态字符串，不累积候选列表。
+// - 失去领导权或提交返回空立即停手，不推进游标；下一轮从同一页重试（已 EXPIRED 记录会被
+//   扫描器跳过）。
+int DistributedEngine::expireAiTasks(int nLimit) {
+    if (m_meta == nullptr || m_raft == nullptr || nLimit <= 0 || !m_raft->isLeader()) {
+        return 0;
+    }
+    std::string strActivationAfter;
+    std::string strActivationKey;
+    std::string strProjectId;
+    std::string strTaskAfter;
+    {
+        std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+        strActivationAfter = m_strAiTaskExpireActivationAfterKey;
+        strActivationKey = m_strAiTaskExpireActivationKey;
+        strProjectId = m_strAiTaskExpireProjectId;
+        strTaskAfter = m_strAiTaskExpireTaskAfterKey;
+    }
+    if (strProjectId.empty()) {
+        // 单条激活记录一页；扫完标注再扫独立 QC 授权（包括停用记录）。使用 QC
+        // 前缀本身作为切换阶段的游标哨兵，不需要新增持久化状态。
+        const bool bQc = strActivationAfter.starts_with(ai::kAiProjectActivationQcPrefix);
+        const auto ePurpose = bQc ? ai::AiProjectActivationPurpose::kQc
+                                  : ai::AiProjectActivationPurpose::kAnnotation;
+        const std::string strAfter = strActivationAfter == ai::kAiProjectActivationQcPrefix
+                                         ? std::string() : strActivationAfter;
+        const ai::AiProjectActivationPage page =
+            ai::listAiProjectActivations(*m_meta, strAfter, 1, ePurpose,
+                                         /*bAllowQcEpisode=*/bQc);
+        if (!page.m_bOk) {
+            logWarn("engine.ai_task_expire_activation_scan_failed",
+                    {{"node_id", m_config.m_strNodeId}});
+            return 0;
+        }
+        if (page.m_vEntries.empty()) {
+            std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+            m_strAiTaskExpireActivationAfterKey =
+                bQc ? std::string() : ai::kAiProjectActivationQcPrefix;
+            m_strAiTaskExpireActivationKey.clear();
+            m_strAiTaskExpireProjectId.clear();
+            m_strAiTaskExpireTaskAfterKey.clear();
+            return 0;
+        }
+        const ai::AiProjectActivationSummary &activation = page.m_vEntries.front();
+        if (!activation.m_bValid || activation.m_strProjectId.empty()) {
+            // 损坏/不可解码的激活记录不阻塞后续项目：跳过它并推进激活游标。
+            std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+            m_strAiTaskExpireActivationAfterKey = activation.m_strKey;
+            m_strAiTaskExpireActivationKey.clear();
+            m_strAiTaskExpireProjectId.clear();
+            m_strAiTaskExpireTaskAfterKey.clear();
+            return 0;
+        }
+        strActivationKey = activation.m_strKey;
+        strProjectId = activation.m_strProjectId;
+        strTaskAfter.clear();
+        {
+            std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+            m_strAiTaskExpireActivationKey = strActivationKey;
+            m_strAiTaskExpireProjectId = strProjectId;
+            m_strAiTaskExpireTaskAfterKey.clear();
+        }
+    }
+
+    ai::MetaStateAiTaskStoreIo io(*m_meta);
+    ai::AiTaskExpireScanRequest request;
+    request.m_strProjectId = strProjectId;
+    request.m_strAfterKey = strTaskAfter;
+    request.m_nMaxRows =
+        std::min<size_t>(ai::kAiTaskExpireScanMaxRows, static_cast<size_t>(nLimit));
+    request.m_u64MaxBytes = ai::kAiTaskExpireScanMaxBytes;
+    request.m_i64NowMs = epochMsNow();
+    const ai::AiTaskExpireScanResult scan = ai::scanAiTaskExpireCandidates(io, request);
+    if (scan.m_eStatus != ai::AiTaskExpireScanStatus::kOk) {
+        logWarn("engine.ai_task_expire_scan_failed",
+                {{"node_id", m_config.m_strNodeId},
+                 {"project_id", strProjectId},
+                 {"code", scan.m_strCode}});
+        if (scan.m_eStatus == ai::AiTaskExpireScanStatus::kCorruptRecord ||
+            scan.m_eStatus == ai::AiTaskExpireScanStatus::kByteLimitExceeded) {
+            // 损坏/超大记录不会自愈：跳到下一激活项目，避免永久卡住整个清扫器。
+            std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+            m_strAiTaskExpireActivationAfterKey = strActivationKey;
+            m_strAiTaskExpireActivationKey.clear();
+            m_strAiTaskExpireProjectId.clear();
+            m_strAiTaskExpireTaskAfterKey.clear();
+        }
+        return 0;
+    }
+
+    int nAttempted = 0;
+    bool bStopped = false;
+    for (const ai::AiTaskExpireCommand &command : scan.m_vCandidates) {
+        if (nAttempted >= nLimit) break;
+        if (!m_raft->isLeader()) {
+            bStopped = true;
+            break;
+        }
+        const Json jsCommand = {{"op", cmd::kAiTaskExpireV1},
+                                {"cv", cmd::kAiOpenAiCommandVersion},
+                                {"project_id", command.m_strProjectId},
+                                {"task_id", command.m_strTaskId},
+                                {"expected_revision", command.m_u64ExpectedRevision},
+                                {"deadline_ms", command.m_i64DeadlineMs},
+                                {"now_ms", command.m_i64NowMs}};
+        if (!commit(dumpJson(jsCommand)).has_value()) {
+            bStopped = true;
+            break;
+        }
+        ++nAttempted;
+    }
+    if (bStopped) {
+        return nAttempted;
+    }
+    if (scan.m_bHasMore) {
+        std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+        m_strAiTaskExpireTaskAfterKey = scan.m_strNextCursor;
+        return nAttempted;
+    }
+    // 当前项目扫尽：激活游标排他推进到本项目记录，下一轮取下一个项目。
+    std::lock_guard<std::mutex> lkCursor(m_mtxSweepCursor);
+    m_strAiTaskExpireActivationAfterKey = strActivationKey;
+    m_strAiTaskExpireActivationKey.clear();
+    m_strAiTaskExpireProjectId.clear();
+    m_strAiTaskExpireTaskAfterKey.clear();
+    return nAttempted;
 }
 
 // 把过期的上传会话置 EXPIRED 并回收其分片，返回过期会话数。

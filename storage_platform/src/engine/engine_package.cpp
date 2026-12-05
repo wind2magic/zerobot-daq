@@ -277,6 +277,13 @@ EngineResult DistributedEngine::reserveFeedbackRaw(const std::string &strProject
         return {400, {{"error", {{"code", "invalid_request"}, {"message", strError}}}}};
     }
     request.m_strProjectId = strProjectId;
+    // 接管载荷在 freshness/读/提交之前解析：非法载荷直接 400，不触发 ReadIndex、不分配包、
+    // 也不追加任何日志（避免把确定性拒绝带进复制流）。
+    AdoptRequest adopt;
+    const AdoptParse eAdopt = parseAdopt(jsRequest, /*bStrict=*/true, adopt, strError);
+    if (eAdopt == AdoptParse::kInvalid) {
+        return {400, {{"error", {{"code", "invalid_request"}, {"message", strError}}}}};
+    }
     // 预留/接管是写路径且要给出固定 pin：先取新鲜读视图，避免 Follower 以陈旧索引
     // 返回旧状态或在已发布后又分配第二个包。
     if (!ensureFreshRead()) {
@@ -298,16 +305,9 @@ EngineResult DistributedEngine::reserveFeedbackRaw(const std::string &strProject
                  {"permission", s_optRequestAuthorization->m_strPermission},
                  {"now_ms", epochMsNow()}};
     }
-    Json jsAdopt = Json();
-    if (jsRequest.contains("adopt")) {
-        if (!jsRequest["adopt"].is_object()) {
-            return {400, {{"error", {{"code", "invalid_request"},
-                                     {"message", "adopt 必须是对象"}}}}};
-        }
-        jsAdopt = jsRequest["adopt"];
-        jsCommand["adopt"] = jsAdopt;
-    }
-    if (!jsAdopt.is_object()) {
+    if (eAdopt == AdoptParse::kValid) {
+        jsCommand["adopt"] = jsRequest["adopt"];
+    } else {
         // 只做分配预读，不返回快路径结果：所有重放/冲突/发布 pin 一律交给 apply 的
         // 串行裁决，避免 Follower 用陈旧索引返回旧状态。预读已存在时不再分配新包；
         // apply 会复用同身份记录或拒绝异字节冲突，命令里的包/版本不会被采用。
@@ -1138,7 +1138,8 @@ EngineResult DistributedEngine::deleteVersion(const std::string &strProjectId,
             return {404, {{"error", {{"code", "not_found"}, {"message", "版本不存在"}}}}};
         }
         if (strCode == "referenced_by_training_snapshot" ||
-            strCode == "referenced_by_quality_flow" || strCode == "forbidden") {
+            strCode == "referenced_by_quality_flow" ||
+            strCode == "referenced_by_ai_task" || strCode == "forbidden") {
             return {strCode == "forbidden" ? 403 : 409,
                     {{"error", {{"code", strCode}, {"message", jsApply.value("message", "版本受引用保护")}}}}};
         }
@@ -2012,12 +2013,68 @@ EngineResult DistributedEngine::completeConversion(const std::string &strProject
     //   被两侧重放出不同流转：混跑风险未闭环，本改动不提供任何混跑安全保证，升级与部署
     //   方案需另行裁决。
     const bool bClearStaleFailure = bQualityTask;
+    // 血缘投影在提交前物化：成功后至多携带 conversion + QC 两条已核验事实，由 cv26 apply
+    // 在同一写批复核并写 outbox。任何投影失败都在提交前返回，不产生"业务成功但事实丢失"。
+    Json vLineageFacts = Json::array();
+    bool bLineageEnabled = false;
+    {
+        lineage::LineageStore lineageStore(*m_meta);
+        lineage::FeatureState lineageFeature;
+        if (lineageStore.readFeature(lineageFeature) && lineageFeature.m_bEnabled) {
+            bLineageEnabled = true;
+        }
+    }
+    try {
+        if (bLineageEnabled && stringOrEmpty(js, "state") == "SUCCEEDED") {
+            Json jsConversionFact;
+            std::string strConversionError;
+            bool bConversionReportPresent = false;
+            const bool bConversionReady = prepareLineageConversionFact(
+                strProjectId, js, strResultPackageId, static_cast<uint64_t>(nResultVersion),
+                jsConversionFact, bConversionReportPresent, strConversionError);
+            if (bConversionReady) {
+                vLineageFacts.push_back(std::move(jsConversionFact));
+            } else if (bConversionReportPresent) {
+                // 结果版本确实带有 conversion/report.json，但不可读/不一致/投影失败：
+                // 不能静默丢掉生产事实，提交前拒绝（QC 任务同样处理）。
+                logWarn("engine.lineage_conversion_projection_failed",
+                        {{"task_id", strTaskId}, {"error", strConversionError}});
+                return {503, {{"error", {{"code", "lineage_projection_unavailable"},
+                                         {"message", "转换成功但血缘投影失败，未提交完成回报"}}}}};
+            } else {
+                // 权威 Manifest 证明没有适用 report：合法普通转换可成功，不伪造 fact。
+                logWarn("engine.lineage_conversion_projection_not_applicable",
+                        {{"task_id", strTaskId}, {"error", strConversionError}});
+            }
+            if (bQualityTask && js.contains("quality_result") &&
+                js["quality_result"].is_object()) {
+                Json jsQcFact;
+                std::string strQcError;
+                if (!prepareLineageQcFact(strProjectId, js, js["quality_result"], jsQcFact,
+                                          strQcError)) {
+                    logWarn("engine.lineage_qc_projection_failed",
+                            {{"task_id", strTaskId}, {"error", strQcError}});
+                    return {503, {{"error", {{"code", "lineage_projection_unavailable"},
+                                             {"message", "质检成功但血缘投影失败，未提交完成回报"}}}}};
+                }
+                vLineageFacts.push_back(std::move(jsQcFact));
+            }
+        }
+    } catch (const std::exception &errorLineage) {
+        logWarn("engine.lineage_projection_error",
+                {{"task_id", strTaskId}, {"error", errorLineage.what()}});
+        return {503, {{"error", {{"code", "lineage_projection_unavailable"},
+                                 {"message", "血缘投影异常，未提交完成回报"}}}}};
+    }
     // 注入点必须早于本次操作的所有持久化写入（含补偿性血缘投影）：命令未提交即退出。
     if (bAnnotatedQualityTask) qualityWriteFailpointBeforeCommit("complete");
     const auto optPropose =
-        commit(cmd::encodeTransitionConversion(strProjectId, strTaskId, dumpJson(js), false, -1,
-                                               std::string(), -1, bClearStaleFailure,
-                                               bExceedReviewLimit));
+        commit(cmd::encodeTransitionConversion(
+            strProjectId, strTaskId, dumpJson(js), false, -1, std::string(), -1,
+            bClearStaleFailure, bExceedReviewLimit, vLineageFacts,
+            stringOrEmpty(js, "state") == "SUCCEEDED"
+                ? cmd::kStateConsistencyCommandVersion
+                : uint64_t{0}));
     if (!optPropose.has_value()) {
         return {503, {{"error", {{"code", "database_unavailable"},
                                  {"message", "完成回报未提交，写入未达多数派"}}}}};
@@ -2030,83 +2087,34 @@ EngineResult DistributedEngine::completeConversion(const std::string &strProject
                                  {"message", "完成回报未提交，写入未达多数派"}}}}};
     }
     if (!jsApply.value("ok", false)) {
-        return {409, {{"error", {{"code", stringOrEmpty(jsApply, "code")},
-                                 {"message", stringOrEmpty(jsApply, "message")}}}}};
+        const std::string strCode = stringOrEmpty(jsApply, "code");
+        const std::string strMessage = stringOrEmpty(jsApply, "message");
+        // 版本/在途成员门控是"现在不能提交"，不是业务冲突：返回 503 且绝不回退到旧
+        // 命令版本重试（旧版本没有 outbox 事实，会重新引入丢失生产事实的窗口）。
+        if (strCode == "cluster_version_too_old" ||
+            strCode == "predecessor_conf_in_flight" ||
+            strCode == "node_not_member" ||
+            strCode == "lineage_projection_required") {
+            return {503, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
+        }
+        return {409, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
     }
     Metrics::instance().increment("sp_conversions_succeeded_total");
-
-    // 血缘自动登记（补偿）：QC 完成核验通过、且 Raft transition 已成功 apply 后再投影
-    // platform_qc 事实。它是业务提交后的非原子投影，不是提交的一部分；失败只记录，
-    // 由 backfill/重试兜底，不回滚也不改变已完成的任务终态。
-    if (bQualityTask && js.contains("quality_result") && js["quality_result"].is_object()) {
-        try {
-            lineage::LineageStore lineageStore(*m_meta);
-            lineage::FeatureState lineageFeature;
-            if (lineageStore.readFeature(lineageFeature) && lineageFeature.m_bEnabled) {
-                const Json jsQcRef = js["quality_result"].value("qc_ref", Json::object());
-                std::string strReportBytes;
-                if (!jsQcRef.value("report_blob_id", std::string()).empty() &&
-                    readBlobFromMetadata(strProjectId, jsQcRef.value("report_blob_id", ""),
-                                         strReportBytes, 4ULL << 20)) {
-                    const Json jsReport = parseJsonStrict(strReportBytes, "qc report");
-                    const uint64_t u64Episode = jsQcRef.value("episode_index", uint64_t{0});
-                    char szPath[64];
-                    std::snprintf(szPath, sizeof(szPath), "qc/episodes/%06llu.json",
-                                  static_cast<unsigned long long>(u64Episode));
-                    // 适配器要求 index 携带 QC 结果包固定版本（source_ref 指向结果包）。
-                    std::string strQcManifestDigest;
-                    if (const auto optQcVersion = m_meta->getPackageVersion(
-                            jsQcRef.value("package_id", ""),
-                            jsQcRef.value("version", uint64_t{0}));
-                        optQcVersion.has_value()) {
-                        try {
-                            strQcManifestDigest = parseJsonStrict(*optQcVersion, "qc version")
-                                                      .value("manifest_digest", "");
-                        } catch (const std::exception &) {
-                        }
-                    }
-                    const Json jsIndexEntry = {
-                        {"episode_index", u64Episode},
-                        {"annotation_digest", jsQcRef.value("annotation_digest", "")},
-                        {"decision", js["quality_result"].value("decision", "")},
-                        {"result_ref",
-                         {{"package_id", jsQcRef.value("package_id", "")},
-                          {"version", jsQcRef.value("version", uint64_t{0})},
-                          {"manifest_digest", strQcManifestDigest}}}};
-                    const Json jsAnnotationRef = {
-                        {"kind", "annotation"},
-                        {"id", jsQcRef.value("source_package_id", "")},
-                        {"version", jsQcRef.value("source_version", uint64_t{0})},
-                        {"episode_index", u64Episode},
-                        {"digest", jsQcRef.value("annotation_digest", "")}};
-                    lineage::AdapterContext lineageCtx;
-                    lineageCtx.m_jsSourceSha256[szPath] =
-                        jsQcRef.value("report_sha256", "");
-                    Json jsFact;
-                    std::string strAdapterError;
-                    if (lineage::projectPlatformQc(jsIndexEntry, jsReport, jsAnnotationRef,
-                                                   lineageCtx, jsFact, strAdapterError) &&
-                        lineage::validateNativeFact(jsFact, strAdapterError)) {
-                        (void)lineageIngest(strProjectId, {jsFact});
-                    } else {
-                        logWarn("engine.lineage_qc_projection_failed",
-                                {{"task_id", strTaskId}, {"error", strAdapterError}});
-                    }
-                }
-            }
-        } catch (const std::exception &errorLineage) {
-            logWarn("engine.lineage_qc_projection_error",
-                    {{"task_id", strTaskId}, {"error", errorLineage.what()}});
-        }
-    }
     // 迟到结果指标不在这里计：本入口在接收转发结果的 Follower 上同样会执行，计在这里
     // 会把一次迟到结果记到 Follower 头上。归属统一在真正完成 propose 的节点上结算
     // （engine_adminqueue.cpp 的本地 commit 与 engine_rpc_backend.cpp 的 onPropose）。
     // 注意：上面的 sp_conversions_succeeded_total 语义与位置保持不变。
     if (bQualityTask && js.contains("quality_result"))
         workflow::recordQualityReportOutcome(js["quality_result"]);
-    maybeAutoRegisterLineageConversion(strProjectId, strTaskId, strResultPackageId,
-                                       nResultVersion);
+    // outbox 已与任务同批落盘；这里仅做一次兼容性即时排空（失败保留 outbox，由扫描重试）。
+    if (bLineageEnabled && !vLineageFacts.empty()) {
+        try {
+            (void)drainLineageOutbox(strProjectId);
+        } catch (const std::exception &errorDrain) {
+            logWarn("engine.lineage_outbox_drain_after_commit_failed",
+                    {{"task_id", strTaskId}, {"error", errorDrain.what()}});
+        }
+    }
     return {200, jsApply.value("response", Json::object())};
 }
 

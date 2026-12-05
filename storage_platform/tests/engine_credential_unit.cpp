@@ -370,7 +370,9 @@ void testCredentialOrderLegacyMigration(const fs::path &pathRoot) {
         (void)applyCommandForTest(
             engine, cmd::encodeRevokeToken(strSingleDigest, offlineOrderEnv("op-ln-revoke-one", 1200)));
 
-        // legacy 会话：一个未过期（应可用），一个已过期（应拒绝）。
+        // legacy 会话：未过期的浏览器会话与已过期的程序会话（应拒绝）。
+        // 浏览器会话自 bdf476b 起在服务端不设时间租约（记录 absolute_expires_ms=0），
+        // 因此浏览器会话的绝对期限不参与判定；程序会话的绝对期限仍必须生效。
         const int64_t i64Now = orderRealNowMs();
         (void)applyCommandForTest(engine, cmd::encodeCreateWebUser(
                                              "user-ln", "user-ln", "user-ln", "unused-hash",
@@ -382,9 +384,15 @@ void testCredentialOrderLegacyMigration(const fs::path &pathRoot) {
                                              i64Now + 3600000, sp::sha256Hex("csrf-ln-live")));
         const std::string strExpiredSession = sp::sha256Hex("ws-user-ln-expired");
         (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
-                                             strExpiredSession, "user-ln", "", "browser",
+                                             strExpiredSession, "user-ln", "", "program",
                                              "metadata,transfer", i64Now - 7200000,
                                              i64Now - 3600000, sp::sha256Hex("csrf-ln-expired")));
+        const std::string strExpiredBrowserSession =
+            sp::sha256Hex("ws-user-ln-expired-browser");
+        (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+                                             strExpiredBrowserSession, "user-ln", "", "browser",
+                                             "metadata,transfer", i64Now - 7200000,
+                                             i64Now - 3600000, sp::sha256Hex("csrf-ln-expired-browser")));
 
         (void)applyCommandForTest(
             engine, cmd::encodeEnableCredentialOrderV1(offlineOrderEnv("op-ln-enable", 2000)));
@@ -396,7 +404,9 @@ void testCredentialOrderLegacyMigration(const fs::path &pathRoot) {
         check(engine.webSession(strLiveSession).m_nStatus == 200,
               "legacy 迁移②：没有旧水位时未过期的 legacy 会话可用");
         check(engine.webSession(strExpiredSession).m_nStatus == 401,
-              "legacy 迁移②：过期检查始终生效（legacy 会话过期被拒）");
+              "legacy 迁移②：过期检查始终生效（legacy 程序会话过期被拒）");
+        check(engine.webSession(strExpiredBrowserSession).m_nStatus == 200,
+              "legacy 迁移②：浏览器会话不按旧墙钟绝对期限回收");
         check(engine.webSelectProject(strLiveSession, "proj-not-granted").m_nStatus == 404,
               "legacy 迁移②：项目授权检查始终生效（无授权 404）");
 

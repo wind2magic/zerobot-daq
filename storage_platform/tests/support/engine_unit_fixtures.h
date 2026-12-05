@@ -331,10 +331,15 @@ public:
         return reply;
     }
     // 能力上报：默认 nullopt（旧能力，走旧方法）；开启后回本二进制能力。
+    // setDropPeers/分区模拟同样作用于能力查询，避免“Append 不可达但能力 RPC 仍可达”的
+    // 伪离线；测试据此验证真正离线成员不阻断健康目标。
     std::optional<sp::engine::SnapshotCapabilities> membershipSnapshotCapabilities(
-        const std::string &) override {
+        const std::string &strPeerId) override {
         std::lock_guard<std::mutex> lkGuard(m_mtx);
         if (!m_bReportCapabilities) {
+            return std::nullopt;
+        }
+        if (m_bDropReplies || m_setDropPeers.contains(strPeerId)) {
             return std::nullopt;
         }
         return m_capsReported;
@@ -365,6 +370,15 @@ public:
     int64_t chunkedCalls() const {
         std::lock_guard<std::mutex> lkGuard(m_mtx);
         return m_nChunkedCalls;
+    }
+    // 分块发送目标快照：用于断言“仅发给确认支持 v3 的目标”。
+    std::vector<std::string> chunkedPeers() const {
+        std::lock_guard<std::mutex> lkGuard(m_mtx);
+        return m_vChunkedPeers;
+    }
+    void resetChunkedPeers() {
+        std::lock_guard<std::mutex> lkGuard(m_mtx);
+        m_vChunkedPeers.clear();
     }
     void resetSnapshotCalls() {
         std::lock_guard<std::mutex> lkGuard(m_mtx);

@@ -416,9 +416,12 @@ SubmissionPreflight DistributedEngine::submissionPreflight(
     //    只以快照自身的 m_bIsLeader 判定，避免"先判 Leader 再取样"的跨锁窗口。
     //
     // cv=14（主动学习）、cv=15（类型化结果）、cv=16（复采现行有效性复核）、
-    // cv=17（采集任务与执行单）、cv=18（任务修订模型）与 cv=19（计划来源/反馈）
+    // cv=17（采集任务与执行单）、cv=18（任务修订模型）、cv=19（计划来源/反馈）
     // 是**已启用**的新协议，同样要求"没有在途成员配置"：成员变更可能引入尚未上报
     // 能力的新成员，先放行会在该成员加入后才发现不认识新命令。12/13 仍保持休眠。
+    // cv=26 是状态一致性评审整改族的固定复制边界（反馈接管新编码、Raft 锁定追加守卫等），
+    // 同样在版本门控之前拒绝在途成员配置，避免边界命令落在能力未确认的新成员上。
+    // cv=27 是 OpenAI 配置写入边界，要求全体已提交 voter+learner 明确支持后才提交。
     const bool bNeedsConfPrecheck = u64CommandVersion == kPredecessorPrecheckCommandVersion ||
                                     u64CommandVersion == cmd::kActiveLearningCommandVersion ||
                                     u64CommandVersion ==
@@ -439,7 +442,31 @@ SubmissionPreflight DistributedEngine::submissionPreflight(
                                     u64CommandVersion ==
                                         cmd::kLineageMaintenanceCommandVersion ||
                                     u64CommandVersion ==
-                                        cmd::kFeedbackReservationCommandVersion;
+                                        cmd::kFeedbackReservationCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kStateConsistencyCommandVersion ||
+                                    u64CommandVersion == cmd::kAiOpenAiCommandVersion ||
+                                    u64CommandVersion == cmd::kAiControlCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiFrozenTaskCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiAnnotationProvenanceCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiAnnotationDraftCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiAnnotationSubmitCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiProductionCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiConfigMetadataCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiQcActivationCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiQcEpisodeCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAiQcSyncEpisodeCommandVersion ||
+                                    u64CommandVersion ==
+                                        cmd::kAnnotationRebindPreviewCommandVersion;
     if (bNeedsConfPrecheck && m_raft != nullptr) {
         const RaftNode::LineageAppendContext context = m_raft->lineageAppendContext();
         // 保守判据：只要存在在途配置索引就拒绝，不区分 pending 是否已确认提交。

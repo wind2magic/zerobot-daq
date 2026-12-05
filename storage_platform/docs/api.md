@@ -1103,6 +1103,22 @@ READY LeRobot 派生包；能力检查另须读取转换报告，且 `hdf5_diges
 错误：包不存在或不属于当前项目 404 `not_found`；版本不存在、未发布、缺少 Manifest 或数据集
 格式不支持 409 `invalid_state`。
 
+### POST /v1/admin/projects/{project_id}/annotation-preview-rebind
+
+管理员维护入口（cv=38，管理员浏览器会话与 CSRF 校验）。仅切换已就绪工作区的预览，
+例如以源时间轴重编码后替换固定帧率预览。调用者须先通过普通版本接口发布**同一预览包**的新版本，
+不得覆盖旧版本。请求体：
+
+```json
+{"package_id":"<source-package>","preview_package_id":"<current-preview-package>",
+ "expected_preview_version":1,"expected_index_blob_id":"<current-index-blob>","preview_version":2}
+```
+
+只接受该预览包的下一已发布版本。新旧必须来源相同、引用有效的清单和媒体，保留集列表、帧时间轴和
+相机路径。服务端按当前预览绑定进行条件更新，并拒绝陈旧或不一致的请求。操作不改写原始数据、已发布
+标注或审核记录；旧预览仍保留。既有 AI 任务不会被隐式改到新预览。操作前请停用消费该项目任务的
+QC Worker，并确认没有待执行或已获模型外发许可的任务。成功后刷新工作台即可使用新版本。
+
 ### GET /v1/annotation-labels
 
 读权限。响应 200：`{"revision": 0, "labels": [{"label_id":"<32hex>","name":"抓取",
@@ -2075,16 +2091,98 @@ sp-admin collection verify \
 
 请求字段、状态码及 `adopt` 格式见[原始包预留接口](#post-v1feedbackepisodesreserve)。
 
-## AI 辅助标注与 QC 原生 API 草案（预留 cv=12）
+## AI 辅助标注与质检
+
+当前支持正式项目级 AI 标注和 AI 质检，默认关闭，分别授权。下文列出已注册接口；开发规格中的 cv=12 是历史草案，不是生产协议。
+
+### GET /v1/ai/capability
+
+返回当前会话项目的标注和质检能力、授权代际、模型绑定及窗口限制。能力启用不代表 Worker 在线，也不代表任意数据可以外发。
+
+### GET /v1/admin/features/ai
+
+查看管理员 AI 功能开关。项目生产授权和 Worker 状态须分别读取。
+
+### POST /v1/admin/features/ai
+
+修改 AI 功能开关。需要管理员身份、幂等键和对应命令版本；开关不能代替项目授权。
+
+### GET /v1/admin/ai-workers
+
+查询 AI Worker 登记。
+
+### POST /v1/admin/ai-workers
+
+登记绑定项目和专用用户的 AI Worker；登记不启动进程、不签发令牌。
+
+### GET /v1/admin/ai-workers/{id}
+
+读取单条 Worker 登记及当前修订。
+
+### PUT /v1/admin/ai-workers/{id}
+
+按修订更新 Worker 登记。改变授权时应核对项目策略及专用凭据。
+
+### POST /v1/admin/ai-workers/{id}/credential
+
+签发任务专用凭据。明文只在首次成功响应中返回，不写入源码、浏览器或日志；质检使用 `purpose: "qc"`。
+
+### POST /v1/admin/ai-workers/{id}/credential/revoke
+
+撤销指定 Worker 的专用凭据。撤销不会收回已外发的请求。
+
+### GET /v1/admin/projects/{id}/annotation-labels
+
+读取指定项目的标注标签，供管理员配置项目 AI 标注授权。
+
+### GET /v1/admin/projects/{id}/ai-activation
+
+查询当前项目的 AI 标注授权和修订。
+
+### PUT /v1/admin/projects/{id}/ai-activation
+
+使用管理员会话和幂等键保存项目标注授权；绑定模型配置摘要、Worker、相机、标签、预算和批准材料。
+
+### POST /v1/admin/projects/{id}/ai-activation/disable
+
+按当前修订停用项目 AI 标注，不影响独立的质检授权。
+
+### POST /v1/ai-tasks
+
+由具有相应项目权限的标注员或审核员明确发起任务。创建会冻结输入版本、授权代际和预算，但不会直接调用模型。
+
+### GET /v1/ai-tasks/{id}
+
+读取项目内指定任务的状态。
+
+### GET /v1/ai-tasks/{id}/result
+
+读取项目内入库的任务结果。质检结果仅供审核参考。
+
+### POST /v1/ai-tasks/{id}/claim
+
+专用 Worker 领取指定任务并绑定租约。任务范围之外的文件和权限不随租约授予。
+
+### POST /v1/ai-tasks/{id}/windows/{window}/begin-call
+
+在发出模型请求前核验任务、授权、租约和固定请求摘要。请求结果不明时不自动重发模型调用。
+
+### POST /v1/ai-tasks/{id}/windows/{window}/result
+
+专用 Worker 提交该次调用结果；服务端检查租约、固定请求及结果结构。
+
+### POST /v1/packages/{id}/annotation/episodes/{episode}/ai-import
+
+把已验证的同项目候选导入当前标注草稿；需要标注权限、租约和草稿版本。导入不发布，仍须人工确认并提交。
+
+### 历史原生 API 草案（预留 cv=12）
 
 [AI实施规格v1.1](ai-annotation-qc-design.md)及其[Schema与示例](examples/ai-v1/README.md)
 定义这一组原生入口的请求、授权、租约和事务。已交付的标注、规则 QC、Worker 能力匹配和证据
 仍通过标注、转换与质检章节的接口验收。下表仅记录 `cv12` 原生接口草案。
 
-**版本声明**：cv=12 仅是**未实现**的预留号，仓库内没有 `kAiCommandVersion` 常量、op 登记或
-apply 分支，因此不计入当前节点能力（当前最高可理解版本为 cv=25，但 12/13 仍休眠/未注册，
-不随最高版本升高而可用）。不得据此放行 AI 写入或宣称混跑安全；启用前须单独裁决并按全体
-成员支持 12 门控。
+**版本声明**：cv=12 仅是**未实现**的预留号，没有相应 op 登记或 apply 分支；不得据此放行 AI 写入
+或宣称混跑安全。实际发布使用独立的生产命令版本和全体成员门控，见下文。
 
 | 接口面 | 冻结入口及行为 |
 |---|---|
@@ -2100,6 +2198,94 @@ AI Worker为项目绑定、受任务lease约束的程序会话。Cookie非安全
 批准公网端点可用，不能发送任意外部URL或模型工具请求。
 
 [公共契约](data-loop-common-contract.md)与专项规格记录草案状态。已交付能力按相应接口和实际证据验收。
+
+### POST /v1/admin/ai/openai-models
+
+管理员会话，Cookie 认证时要求 CSRF。请求
+  `{"base_url":"https://api.r4.codes/v1","api_key":"…"}`。只查询 OpenAI 官方或 R4 的 `/models`，不执行推理。
+  返回 `{"models":[{"id":"deepseek-v4.1-flash"}]}`（最多 128 项），不推断容量。目录不证明模型支持平台任务所需的模态或输出协议。
+  浏览器须通过 HTTPS 或使用本机回环访问平台；目录服务需要构建时检测到 libcurl 7.85 或更新版本。
+  密钥只为本次查询使用，不保存、不返回，不代替 Worker 的本地密钥。
+### GET /v1/admin/ai/openai-config
+
+读取全局模型连接参数及当前修订；不返回供应商密钥。
+
+### PUT /v1/admin/ai/openai-config
+
+保存全局模型连接参数。可选字段为
+  `reasoning_effort`（`default|none|low|medium|high`，`default` 表示不发送覆盖参数）、
+  `context_window_tokens`、`max_output_window_tokens`。窗口值为 `null` 或 1–10000000 的整数，两者都有值时
+  最大输出窗口不得超过上下文长度。PUT 沿用 `Idempotency-Key` 和 `expected_revision`，不接受 `api_key`。
+  PUT 替换当前配置，省略思考等级表示 `default`，省略窗口表示未填写。模型容量不是项目单次调用额度；
+  修改已绑定的模型配置需按现有流程更新项目授权。
+
+### GET /v1/admin/projects/{id}/ai-qc-activation
+
+读取项目的独立质检授权与当前修订。
+
+### PUT /v1/admin/projects/{id}/ai-qc-activation
+
+设置项目的独立质检授权。使用管理员会话、幂等键和修订检查；沿用模型配置与专用 Worker 绑定，`profile.kind` 为 `qc`。
+
+### POST /v1/admin/projects/{id}/ai-qc-activation/disable
+
+关停质检不会改变标注授权，也不会删除已经写入的结果。
+
+### GET /v1/ai-tasks/next-qc
+
+专用项目 Worker 发现在当前授权范围内可领取的质检任务。候选不是租约。
+
+### 正式 AI 分段质检（cv=35）
+- `POST /v1/admin/ai-workers/{id}/credential` 签发质检凭据时带 `purpose: "qc"`、
+  `expected_registration_revision` 和 `expires_at_ms`；不带 `purpose` 的原请求仍是标注凭据签发。
+  明文凭据只在首次成功时返回。
+- `GET /v1/ai/capability` 用 `qc_enabled` 表示项目授权是否可执行；同时返回对应的
+  `qc_activation_policy_digest`、`qc_activation_generation`、`qc_camera_key`、`qc_max_window_us`、
+  `qc_max_items`。授权不表示 Worker 正在轮询，也不等于某集可运行。
+- 审核员通过 `POST /v1/ai-tasks` 显式创建 `QC_ADVISORY`。以可用的项目信息固定模型配置、已发布
+  源版本和窗口；请求额外绑定 `activation_policy_digest`、`activation_generation`、当前审核
+  `lease_token` 及 `qc_target: {submission_id, round, annotation_digest, qc_ref_sha256}`。流转
+  改变或租约不符时拒绝创建；使用与正式标注一致的模型配置和具名端点，但外发授权独立。
+- 专用项目 Worker 以 Bearer 凭据调用 `GET /v1/ai-tasks/next-qc`。仅返回 `{task_id}`、
+  `{next_cursor}` 或 `204`。选填 `X-AI-Queue-After`（32 位小写十六进制）继续分页，不接收查询串
+  或项目覆盖。候选不是租约：Worker 必须通过已有 by-ID 领取、窄范围 Blob 读取及 `begin-call`
+  获得一次性外发许可。保留原有的结果校验及 `GET /v1/ai-tasks/{id}/result`。
+- 每次任务仅复核选定窗口内完整包含的段落；将该单路相机抽帧与这些段落的标签和时间送交模型，最多
+  调用一次。不发送整段视频；切换流转后旧结果不得冒充当前结果。
+  AI 证据只辅助人工审核，不改变规则质检状态、审核决定或训练准入。
+
+#### 整集模式（cv=36）
+
+独立质检授权将 `window.window_us` 提高到大于 5 秒、至多 20 秒时，进入整集模式；须发出新授权代际，
+不会自动扩大已有项目的外发范围。能力接口返回 `qc_scope: "episode"`、`qc_max_window_us` 和任务协议容量
+`qc_max_items`。创建任务仍使用同一接口和审核租约，仅接受从 0 到权威集时长的一个整集窗口，包含
+所有已发布标注段。任何一段不在授权内时不创建部分任务，不自动切回分窗。单次确认最多发送一个模型请求，
+不发送视频原文件：输入是指定相机的采样帧以及这些段落的标签、时间和已冻结的标注属性。
+旧质检授权（cv=35）的 5 秒/3 段上限不变，AI 标注也不变。
+
+#### 三路同步整集模式（cv=37）
+
+在独立 QC 授权材料里，使用 `camera_keys` 代替 `camera`，按发送顺序列出恰好三个不同的预览相机键。
+例如 `["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"]`。更改外发范围必须重新签发授权代际；
+单路授权不会自动扩大。能力接口返回 `qc_scope: "episode_sync"`、`qc_camera_keys`、已批准的
+`qc_max_window_us`（至多 20 秒）和任务协议容量 `qc_max_items`。创建任务仍须审核员确认并绑定完整审核基线；
+确认后创建请求必须显式发送 `qc_scope: "episode_sync"`，旧客户端的单窗确认不能触发三路外发。
+任务创建请求不能自选相机。窗口必须是 `0..权威集时长`，包含固定已发布版本的全部标注（时刻 0 的点包括在内，
+终点的点不属于集）。段落、相机、时序或请求预算不满足时不发送部分任务或请求。
+
+支持该模式的专用 Worker 通过 `X-AI-Claim-Schema: 3` 发现任务。该模式的队列项包含
+`claim_schema_version: 3`，领取时使用 `{"schema_version":3}`；旧 Worker 无法发现或领取此类任务。
+该模式的 `begin-call` 同样带 `X-AI-Claim-Schema: 3`，证据清单使用 `schema_version: 2`，请求体上限 32 KiB。
+描述符冻结索引及三路相机各自的 Blob 和摘要。Worker 在共同源时间轴上取真实采样帧（最多 20 组三路图），按时间排序，每个
+采样时刻携带三个视角和各自的证据身份；同步指按同一个可信预览索引对齐，不是实测各相机的曝光时钟。
+不发送原始视频。一个调用同时包含三个视角和全部冻结标注，结果
+必须为每个事件返回一条结论。旧单路授权及旧版任务的请求与结果保持不变。上线时先升级服务节点与 QC
+Worker，再签发新的项目授权；撤销授权可阻止未获许可的外发，不应降级已写入新版本日志的节点。
+
+两种整集模式都按固定提交的标注工件读取全部事件，审核员确认的是本集实际段数，不是固定的 4 段或 12 段。
+原短窗模式仍为最多 3 段。整集仍受共用任务协议容量（当前 200 个冻结标注）、图片证据覆盖、模型请求体和输出预算约束；
+不截断、不拆成多个模型请求。按扩大后的段数开始创建任务前，应先升级所有能领取此类任务的 QC Worker，避免旧 Worker
+领取后因旧客户端限制拒绝任务；既有任务保留原冻结清单。
 
 ## 数据血缘追溯（已实现，验收未闭环，cv=11）
 

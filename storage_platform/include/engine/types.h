@@ -251,6 +251,9 @@ struct AnnotationEpisodeRecord {
     uint64_t m_u64PublishedVersion = 0;  // 最近一次提交的源包版本，未提交为 0
     uint64_t m_u64DraftRevision = 0;
     std::string m_strDraftJson;          // 草稿事件 JSON 数组
+    // 草稿级 AI 来源侧记录（JSON 数组；空表示该草稿无 AI 来源）。服务端生成，客户端
+    // 不能通过普通 draft PUT 伪造；与草稿同一记录、同一 WriteBatch，随草稿修订号演进。
+    std::string m_strAiSourcesJson;
     std::string m_strEpisodeJson;        // 草稿的 episode 记录（JSON 对象文本；空表示未提供）
     int64_t i64DraftSavedAtMs = 0;
     std::string m_strLeaseUserId;

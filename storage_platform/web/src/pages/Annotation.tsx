@@ -14,6 +14,8 @@
 import { WorkflowEpisodePanel } from "../quality/WorkflowEpisodePanel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { AiAnnotationPanel } from "../ai/AiAnnotationPanel";
+
 import { useAnnotationWorkspace } from "./annotation/useAnnotationWorkspace";
 import { PlaybackCameras, PlaybackTimeline } from "../annotation/PlaybackViews";
 import { QcPanel } from "../annotation/QcPanel";
@@ -116,6 +118,7 @@ export function AnnotationPage({
     bUiEditable,
     setAuxDirty,
     readError,
+    ai,
   } = useAnnotationWorkspace({ api, packageId, version, episode, onBack, onEpisodeChange });
 
   // ---- 稳定化传给子组件的引用（§7）----
@@ -141,6 +144,15 @@ export function AnnotationPage({
       optReview={optReview}
     />
   ) : <p role="status">{quality.strError ?? "正在读取质检状态…"}</p>;
+  // AI 标注面板只在服务端 capability 报告可用（或已有本地 overlay）时出现；
+  // capability 默认关闭时保持隐藏，不伪造 ready。
+  const elAiPanel = (ai.bFeatureAvailable || ai.hasOverlay) ? (
+    <AiAnnotationPanel
+      lifecycle={ai.lifecycle}
+      readiness={ai.readiness}
+      onAuthorizeRun={ai.authorizeRun}
+    />
+  ) : null;
   const fnAutoplayBlocked = useCallback(
     (strMessage: string) => setNote(strMessage),
     [setNote],
@@ -462,6 +474,12 @@ export function AnnotationPage({
       {status?.enabled && bReady && (
         <>
         <h2 className="sr-only">标注工作区</h2>
+        {elAiPanel}
+        {ai.hasOverlay && (
+          <p className="banner" role="status">
+            AI 盒子当前是本地覆盖层：可编辑、撤销，但正式提交会被阻止。
+          </p>
+        )}
         <div className="wb-grid">
           <section className="wb-actions" aria-label="标注操作">
             <div className="wb-action-row">
@@ -542,8 +560,10 @@ export function AnnotationPage({
               <button
                 className={"wb-submit" + (bOutcomeMissing ? "" : " primary")}
                 onClick={() => setBReviewOpen(true)}
-                disabled={submitState.kind === "submitting" || bSubmitting}
-                title={bOutcomeMissing ? "先填写结果后才能发布" : "打开发布审核单"}
+                disabled={submitState.kind === "submitting" || bSubmitting || ai.hasOverlay}
+                title={ai.hasOverlay
+                  ? "AI 草稿尚未持久化来源，不能提交；请先删除 AI 盒子"
+                  : bOutcomeMissing ? "先填写结果后才能发布" : "打开发布审核单"}
               >
                 {submitState.kind === "submitting" || bSubmitting ? "提交中…" : "提交质检"}
               </button>
@@ -894,6 +914,12 @@ export function AnnotationPage({
             {bOutcomeMissing && (
               <p className="error">提交前必须选择结果；请先在「提交前检查」里填写。</p>
             )}
+            {ai.hasOverlay && (
+              <p className="error">
+                AI 盒子尚未持久化来源（ai_sources/event_id），不能提交。请先删除 AI 盒子，
+                或等待 provenance 写入能力。
+              </p>
+            )}
             <div className="row publish-review-actions">
               {bOutcomeMissing && (
                 <button
@@ -912,9 +938,9 @@ export function AnnotationPage({
               <button className="link" onClick={() => setBReviewOpen(false)}>取消</button>
               <button
                 className="primary"
-                disabled={bOutcomeMissing || bSubmitting}
+                disabled={bOutcomeMissing || bSubmitting || ai.hasOverlay}
                 onClick={() => {
-                  if (bOutcomeMissing) return;
+                  if (bOutcomeMissing || ai.hasOverlay) return;
                   setBReviewOpen(false);
                   void doSubmit();
                 }}

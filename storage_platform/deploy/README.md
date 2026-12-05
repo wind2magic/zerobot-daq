@@ -95,6 +95,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sp-worker
 unit 内置资源限制（§8）：CPUQuota、MemoryMax、TasksMax、LimitNOFILE、PrivateTmp。
 lerobot-v3-preview 转换器还需 Worker 主机安装 LeRobot v3 解析库与 FFmpeg。
 
+## AI Worker
+
+AI 任务使用独立的项目授权和专用 Worker 凭据，不由上面的普通转换服务自动执行。先升级全部存储节点和 Worker，再按 [AI Worker 手册](../worker/README.md#单项目辅助标注) 配置模型、激活获准项目，并为标注和质检分别签发凭据。部署机上的供应商密钥和 Worker 令牌应分别由服务账号保管，权限为 `0600`；不要放入环境样例、命令行或仓库。
+
+停用时先关闭相关项目授权，再停止对应 Worker；需要时撤销专用凭据。停用阻止新的外发许可，不会删除已保存结果；已经获准的在途调用仍可能发出，已发送的请求无法撤回。
+
 ## Web UI 与反向代理
 
 `dist/` 发布到 Web 服务器，由服务器把 `/v1`、`/health` 反代到 C++ 服务（同源，避免
@@ -173,9 +179,8 @@ scrape_configs:
 
 ## 升级与回滚
 
-1. `systemctl stop storage-server`（Worker 可继续，任务会等待租约回收重排）；
-2. 替换二进制 → `systemctl start storage-server`；
-3. 回滚用上一版二进制；引擎状态无 schema 迁移步骤，但回滚前应先确认旧二进制
-   能读取当前状态（跨版本变更需按运维文档评估）。
+1. 按 [备份与恢复手册](../docs/backup-restore-procedure.md) 保留与旧版本兼容的升级前备份，并在隔离环境验证可恢复。记录升级前节点版本及命令水位。
+2. 规划混版本期间的写入窗口。即使不启用 AI，普通标注提交也会使用 CV26；尚未升级的成员可能导致相关写入被拒。升级期间暂停 AI Worker 和受影响的写入，逐节点更换二进制并检查就绪状态。所有已提交的 voter 和 learner 都支持所需命令版本后，再恢复相关写入。重新启用 AI 前确认 Worker 也已升级。
+3. 停用项目授权不是二进制回滚。如果当前日志、快照或命令水位已包含旧版不支持的命令，不要用旧版打开当前数据目录。只能向前修复，或按恢复流程使用已验证兼容的升级前备份；恢复备份前须评估升级后写入的处理方式。
 
 > 生产构建必须使用 `-DSP_ENABLE_FAILPOINTS=OFF`（默认值）。

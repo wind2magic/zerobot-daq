@@ -71,6 +71,9 @@ k_max_idempotency_key_len = 128
 
 _re_idempotency_key = re.compile(r"^[ -~]{1,128}$")
 _re_content_range = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$")
+_re_ai_task_id = re.compile(r"^[0-9a-f]{32}$")
+_re_sha256_digest = re.compile(r"^[0-9a-f]{64}$")
+k_max_ai_lease_token_len = 4096
 
 
 def _utc_now() -> str:
@@ -92,6 +95,53 @@ def _file_has_sha256(path_file: Path, str_sha256: str) -> bool:
         return hash_file(path_file)[0] == str_sha256
     except OSError:
         return False
+
+
+def _validate_ai_task_blob_inputs(
+    str_blob_id: Any,
+    str_task_id: Any,
+    str_lease_token: Any,
+    str_expected_sha256: Any,
+    opt_root_dir: Any,
+) -> None:
+    """在发起任何网络请求前校验 AI 任务读取凭据。
+
+    Raises:
+        ValueError: ID 不是 32 位小写十六进制、令牌不可作 HTTP 头值、摘要不是
+            64 位小写十六进制，或 root_dir 缺失/不可用。
+
+    Note:
+        错误信息只描述字段格式，绝不回显令牌或任务凭据值。
+    """
+
+    if not isinstance(str_blob_id, str) or _re_ai_task_id.fullmatch(str_blob_id) is None:
+        raise ValueError("blob_id 必须是 32 位小写十六进制")
+    if not isinstance(str_task_id, str) or _re_ai_task_id.fullmatch(str_task_id) is None:
+        raise ValueError("task_id 必须是 32 位小写十六进制")
+    if (
+        not isinstance(str_lease_token, str)
+        or not str_lease_token
+        or len(str_lease_token) > k_max_ai_lease_token_len
+        # 只允许可见 ASCII：阻止 CR/LF/空白等把头值拆成额外请求头或截断字段。
+        or any(ord(c_char) < 0x21 or ord(c_char) > 0x7E for c_char in str_lease_token)
+    ):
+        raise ValueError(
+            f"lease_token 必须是 1–{k_max_ai_lease_token_len} 个可见 ASCII 字符"
+        )
+    if (
+        not isinstance(str_expected_sha256, str)
+        or _re_sha256_digest.fullmatch(str_expected_sha256) is None
+    ):
+        raise ValueError("expected_sha256 必须是 64 位小写十六进制")
+    # 任务输入必须限定在显式根目录内；缺省不做"无根目录"的普通下载回退。
+    if opt_root_dir is None or (
+        isinstance(opt_root_dir, str) and not opt_root_dir.strip()
+    ):
+        raise ValueError("root_dir 不能为空")
+    try:
+        Path(opt_root_dir).expanduser()
+    except TypeError as exc:
+        raise ValueError("root_dir 必须是有效路径") from exc
 
 
 class StorageClient:
@@ -583,10 +633,35 @@ class StorageClient:
     def head_blob(self, str_blob_id: str) -> BlobRef:
         """HEAD /v1/blobs/{id}：取长度、ETag 与 SHA-256，不下载正文。"""
 
-        res = self.m_transport.request("HEAD", f"/v1/blobs/{str_blob_id}")
+        return self._head_blob_with_headers(str_blob_id, None)
+
+    def _head_blob_with_headers(
+        self,
+        str_blob_id: str,
+        opt_headers: Optional[dict],
+        *,
+        b_ai_task_scope: bool = False,
+    ) -> BlobRef:
+        """HEAD Blob；opt_headers 只由受控调用方构造（AI 任务凭据）。
+
+        Note:
+            AI 任务范围显式关闭重试与重定向，并要求服务端返回真实的
+            ``X-Content-SHA256``：缺摘要时不能用 ETag 兜底。普通 HEAD 保持原有行为。
+        """
+
+        js_request: dict = {"map_headers": opt_headers}
+        if b_ai_task_scope:
+            js_request["b_retry"] = False
+            js_request["b_allow_redirects"] = False
+        res = self.m_transport.request("HEAD", f"/v1/blobs/{str_blob_id}", **js_request)
         try:
             str_etag = res.headers.get("ETag")
-            str_sha = res.headers.get("X-Content-SHA256") or (str_etag or "").strip('"')
+            opt_sha = res.headers.get("X-Content-SHA256")
+            if b_ai_task_scope and not opt_sha:
+                # 任务固定摘要校验依赖真实内容摘要；ETag 可能是任意 opaque 值。
+                raise SpLocalChecksumError(
+                    f"AI 任务 Blob HEAD 缺少 X-Content-SHA256 摘要: {str_blob_id}")
+            str_sha = opt_sha or (str_etag or "").strip('"')
             return BlobRef(
                 str_blob_id=str_blob_id,
                 n_size=int(res.headers.get("Content-Length") or 0),
@@ -596,7 +671,6 @@ class StorageClient:
         finally:
             res.close()
 
-    @state_module.serialized_download
     def download_blob(
         self,
         str_blob_id: str,
@@ -639,6 +713,86 @@ class StorageClient:
             出现响应摘要正确、落盘内容却是另一个 Blob 的假成功。
         """
 
+        return self._download_blob_impl(
+            str_blob_id,
+            dest,
+            b_overwrite=b_overwrite,
+            b_resume=b_resume,
+            opt_expected_sha256=opt_expected_sha256,
+            opt_root_dir=opt_root_dir,
+            fn_progress=fn_progress,
+        )
+
+    def download_ai_task_blob(
+        self,
+        blob_id: str,
+        dest,
+        *,
+        task_id: str,
+        lease_token: str,
+        expected_sha256: str,
+        root_dir,
+    ) -> DownloadResult:
+        """按 AI 任务租约读取受任务授权的 Blob（docs/ai-annotation-qc-design.md §2）。
+
+        Args:
+            blob_id: 任务清单内固定引用的 Blob ID（32 位小写十六进制）。
+            dest: 目标文件路径，必须位于 root_dir 内。
+            task_id: 当前 AI 任务 ID；作为 ``X-AI-Task-ID`` 发送。
+            lease_token: 领取时下发的租约令牌；作为 ``X-AI-Lease-Token`` 发送。
+            expected_sha256: 任务固定的文件摘要（64 位小写十六进制）；必须与服务端
+                HEAD 返回的摘要完全一致。
+            root_dir: 任务输入根目录；目标路径的符号链接逃逸检查以此为准。
+
+        Returns:
+            DownloadResult；断点续传、幂等安装语义与 :meth:`download_blob` 相同。
+
+        Raises:
+            ValueError: 任一凭据/摘要格式非法，或 root_dir 缺失/无效；在发出任何网络
+                请求前抛出。
+            SpLocalPathError: 目标不在 root_dir 内，或是符号链接/目录。
+            SpLocalChecksumError: HEAD 缺少真实 X-Content-SHA256、服务端摘要不等于
+                expected_sha256，或下载后大小/摘要不符（丢弃断点）。
+            SpAuthError: 任务、租约或授权不符（401/403）；不降级为普通 Blob 下载。
+
+        Note:
+            请求头只由本方法根据具名参数构造，调用方不能传入任意头，令牌与任务凭据
+            不写入日志、异常文本或本地恢复记录。HEAD、首次 GET 与 Range 续传 GET 都
+            携带同一组任务头，并显式关闭自动重试与重定向；收到 401/403 直接抛出，
+            绝不回退到普通 :meth:`download_blob`。
+        """
+
+        _validate_ai_task_blob_inputs(
+            blob_id, task_id, lease_token, expected_sha256, root_dir)
+        return self._download_blob_impl(
+            blob_id,
+            dest,
+            b_overwrite=False,
+            b_resume=True,
+            opt_expected_sha256=expected_sha256,
+            opt_root_dir=root_dir,
+            fn_progress=None,
+            opt_task_headers={
+                "X-AI-Task-ID": task_id,
+                "X-AI-Lease-Token": lease_token,
+            },
+            b_require_expected_sha256=True,
+        )
+
+    @state_module.serialized_download
+    def _download_blob_impl(
+        self,
+        str_blob_id: str,
+        dest,
+        *,
+        b_overwrite: bool,
+        b_resume: bool,
+        opt_expected_sha256: Optional[str],
+        opt_root_dir,
+        fn_progress: Optional[Any],
+        opt_task_headers: Optional[dict] = None,
+        b_require_expected_sha256: bool = False,
+    ) -> DownloadResult:
         path_dest = Path(dest).expanduser()
         if opt_root_dir is not None:
             path_root = Path(opt_root_dir).expanduser()
@@ -651,11 +805,24 @@ class StorageClient:
                 raise SpLocalPathError(f"目标文件是符号链接，拒绝写入: {path_dest}")
         # 目标父目录不在此处用 Path.mkdir 创建（会跟随符号链接）：改由 state 层的受管
         # 目录句柄逐组件创建，父目录或叶文件被预置为链接时拒绝，而不是覆盖目录外文件。
-        blob = self.head_blob(str_blob_id)
-        if opt_expected_sha256 and blob.str_sha256 and opt_expected_sha256 != blob.str_sha256:
-            raise SpLocalChecksumError(
-                f"Blob 内容与 Manifest 记录不一致: {str_blob_id} manifest={opt_expected_sha256} server={blob.str_sha256}"
-            )
+        # 普通下载保持可被 head_blob 覆盖的既有顺序；AI 任务读取必须携带任务头。
+        if opt_task_headers:
+            blob = self._head_blob_with_headers(
+                str_blob_id, opt_task_headers, b_ai_task_scope=True)
+        else:
+            blob = self.head_blob(str_blob_id)
+        if opt_expected_sha256:
+            if b_require_expected_sha256:
+                # 任务固定摘要必须精确命中：服务端缺失摘要也视为不可信，不能用 ETag 兜底。
+                if blob.str_sha256 != opt_expected_sha256:
+                    raise SpLocalChecksumError(
+                        f"Blob 内容与任务固定摘要不一致: {str_blob_id} "
+                        f"expected={opt_expected_sha256} server={blob.str_sha256}"
+                    )
+            elif blob.str_sha256 and opt_expected_sha256 != blob.str_sha256:
+                raise SpLocalChecksumError(
+                    f"Blob 内容与 Manifest 记录不一致: {str_blob_id} manifest={opt_expected_sha256} server={blob.str_sha256}"
+                )
         if path_dest.exists():
             if path_dest.is_dir():
                 raise SpLocalPathError(f"目标路径是目录: {path_dest}")
@@ -690,18 +857,26 @@ class StorageClient:
         )
         if not b_can_resume:
             n_have = 0
-        map_headers: dict = {}
+        # 任务头从 HEAD 到首次 GET、再到 Range 续传 GET 全程保持一致。
+        map_headers: dict = dict(opt_task_headers) if opt_task_headers else {}
         if n_have:
             map_headers["Range"] = f"bytes={n_have}-"
             map_headers["If-Range"] = str(blob.opt_etag)
 
         n_from_server = 0
+        js_get: dict = {
+            "map_headers": map_headers,
+            "b_stream": True,
+            "n_read_timeout": self.m_n_transfer_read_timeout,
+        }
+        if opt_task_headers:
+            # 任务租约请求不做自动重试、不跟随重定向：避免令牌在会话轮换或跳转后被重放。
+            js_get["b_retry"] = False
+            js_get["b_allow_redirects"] = False
         with self.m_transport.request(
             "GET",
             f"/v1/blobs/{str_blob_id}",
-            map_headers=map_headers,
-            b_stream=True,
-            n_read_timeout=self.m_n_transfer_read_timeout,
+            **js_get,
         ) as res:
             n_status = int(res.status_code)
             n_start = n_have

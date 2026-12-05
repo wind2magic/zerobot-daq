@@ -154,6 +154,98 @@ Router ApiService::buildRouter() {
                 BodyMode::kBuffered, 0, "POST /v1/admin/features/credential-order-v1",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kAdminSession, "admin"});
+    // OpenAI 官方端点配置：管理会话只读/写入。PUT 强制 Idempotency-Key；密钥不进入
+    // 请求白名单、命令、存储或查询。
+    router.add({"GET", "/v1/admin/ai/openai-config", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/admin/ai/openai-config",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"PUT", "/v1/admin/ai/openai-config", {}, true, false, BodyMode::kBuffered, 0,
+                "PUT /v1/admin/ai/openai-config",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    // 模型目录查询：请求体含一次性 API Key，必须走 kStreamed + 4 KiB 上限，避免
+    // kBuffered 在 BODY_MEMORY_LIMIT 较小时把密钥溢写到临时文件。只读上游，不落盘。
+    router.add({"POST", "/v1/admin/ai/openai-models", {}, true, false, BodyMode::kStreamed,
+                4096, "POST /v1/admin/ai/openai-models",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    // AI 能力开关与 Worker 登记（docs/ai-annotation-qc-design.md §2/§4.1）：
+    // - 只接受有效管理员会话；写请求强制 Idempotency-Key。
+    // - 字面量集合路由先于 {id} 参数路由注册。
+    router.add({"GET", "/v1/admin/features/ai", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/admin/features/ai",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"POST", "/v1/admin/features/ai", {}, true, false, BodyMode::kBuffered, 0,
+                "POST /v1/admin/features/ai",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"GET", "/v1/admin/ai-workers", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/admin/ai-workers",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"POST", "/v1/admin/ai-workers", {}, true, false, BodyMode::kBuffered, 0,
+                "POST /v1/admin/ai-workers",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"GET", "/v1/admin/ai-workers/{id}", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/admin/ai-workers/{id}",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"PUT", "/v1/admin/ai-workers/{id}", {}, true, false, BodyMode::kBuffered, 0,
+                "PUT /v1/admin/ai-workers/{id}",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    // 生产单项目 AI 激活与专用 Worker 凭据（cv33）。默认无记录=关闭；所有写请求要求
+    // 管理员会话与 Idempotency-Key，明文凭据只在签发成功响应出现一次。
+    router.add({"GET", "/v1/admin/projects/{id}/ai-activation", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/admin/projects/{id}/ai-activation",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"GET", "/v1/admin/projects/{id}/annotation-labels", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/admin/projects/{id}/annotation-labels",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"PUT", "/v1/admin/projects/{id}/ai-activation", {}, true, false,
+                BodyMode::kBuffered, 0, "PUT /v1/admin/projects/{id}/ai-activation",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"POST", "/v1/admin/projects/{id}/ai-activation/disable", {}, true, false,
+                BodyMode::kBuffered, 0, "POST /v1/admin/projects/{id}/ai-activation/disable",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"GET", "/v1/admin/projects/{id}/ai-qc-activation", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/admin/projects/{id}/ai-qc-activation",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"PUT", "/v1/admin/projects/{id}/ai-qc-activation", {}, true, false,
+                BodyMode::kBuffered, 0, "PUT /v1/admin/projects/{id}/ai-qc-activation",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"POST", "/v1/admin/projects/{id}/ai-qc-activation/disable", {}, true, false,
+                BodyMode::kBuffered, 0, "POST /v1/admin/projects/{id}/ai-qc-activation/disable",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    // 标注工作区换绑不可变 VFR 预览 v2（仅管理端）：与 PUT ai-qc-activation 同一
+    // 管理会话语义——只接受有效管理员用户会话、不要求当前项目；Cookie 写请求过 CSRF。
+    // 正文是封闭字段集，旧绑定（版本 + 索引 blob）作为 CAS 条件，因此不另设
+    // Idempotency-Key：旧绑定一变，重复提交自然得到 409。目标预览只能由服务端按
+    // package/version 解析，不接受客户端自选 URL 或任意路由。
+    router.add({"POST", "/v1/admin/projects/{id}/annotation-preview-rebind", {}, true, false,
+                BodyMode::kBuffered, 0,
+                "POST /v1/admin/projects/{id}/annotation-preview-rebind",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"POST", "/v1/admin/ai-workers/{id}/credential", {}, true, false,
+                BodyMode::kBuffered, 0, "POST /v1/admin/ai-workers/{id}/credential",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    router.add({"POST", "/v1/admin/ai-workers/{id}/credential/revoke", {}, true, false,
+                BodyMode::kBuffered, 0,
+                "POST /v1/admin/ai-workers/{id}/credential/revoke",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
 
     // 主动学习反馈只读检查（docs/active-learning-feedback-intake-contract.md）：
     // - kSession 只接受用户会话；项目取会话当前项目，不接受请求参数覆盖。
@@ -436,6 +528,46 @@ Router ApiService::buildRouter() {
                 "GET /v1/admin/lineage/rebuilds/{id}",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kAdminSession, "admin"});
+    // AI 能力仅报告任务执行未启用；不是 readiness/probe，也不暴露配置或密钥。
+    router.add({"GET", "/v1/ai/capability", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/ai/capability",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "data.read"});
+    // AI 专用执行身份：领取与单次 begin-call；生产默认因无登记/闸门关闭而 501。
+    router.add({"POST", "/v1/ai-tasks/{id}/claim", {}, true, true, BodyMode::kBuffered, 0,
+                "POST /v1/ai-tasks/{id}/claim",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine"});
+    router.add({"POST", "/v1/ai-tasks/{id}/windows/{window}/begin-call", {}, true, true,
+                BodyMode::kBuffered, 0,
+                "POST /v1/ai-tasks/{id}/windows/{window}/begin-call",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine"});
+    router.add({"POST", "/v1/ai-tasks/{id}/windows/{window}/result", {}, true, true,
+                BodyMode::kBuffered, 0,
+                "POST /v1/ai-tasks/{id}/windows/{window}/result",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine"});
+    // 字面量优先于 /{id}：专用 Worker 只取经过项目/激活校验的下一项任务 ID。
+    router.add({"GET", "/v1/ai-tasks/next-qc", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/ai-tasks/next-qc",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine"});
+    // AI 任务读取：项目内只读摘要，不返回 digest/secret；跨项目与不存在统一 404。
+    router.add({"GET", "/v1/ai-tasks/{id}", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/ai-tasks/{id}",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "data.read"});
+    // AI 成功结果：项目内只读规范化结果与稳定投影；不返回原始请求/模型正文。
+    router.add({"GET", "/v1/ai-tasks/{id}/result", {}, true, false, BodyMode::kNone, 0,
+                "GET /v1/ai-tasks/{id}/result",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "data.read"});
+    // 外部创建仍 fail-closed：媒体/证据准入与运行时批准未完成前不开放写入。
+    router.add({"POST", "/v1/ai-tasks", {}, true, true, BodyMode::kBuffered, 0,
+                "POST /v1/ai-tasks",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine"});
     router.add({"GET", "/v1/quality/capability", {}, true, false, BodyMode::kNone, 0,
                 "GET /v1/quality/capability", [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kSession});
@@ -640,6 +772,10 @@ Router ApiService::buildRouter() {
     router.add({"PUT", "/v1/packages/{id}/annotation/episodes/{episode}/draft", {}, true, true,
                 BodyMode::kBuffered, 0,
                 "PUT /v1/packages/{id}/annotation/episodes/{episode}/draft",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); }, AuthMode::kLegacyOrSession, "annotation.edit"});
+    router.add({"POST", "/v1/packages/{id}/annotation/episodes/{episode}/ai-import", {}, true,
+                true, BodyMode::kBuffered, 0,
+                "POST /v1/packages/{id}/annotation/episodes/{episode}/ai-import",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); }, AuthMode::kLegacyOrSession, "annotation.edit"});
     router.add({"POST", "/v1/packages/{id}/annotation/episodes/{episode}/submit", {}, true, true,
                 BodyMode::kBuffered, 0,

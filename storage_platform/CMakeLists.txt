@@ -88,6 +88,20 @@ if(SP_ENABLE_NODE_RPC)
   endif()
 endif()
 
+# AI 模型目录查询：可选 libcurl（>=7.85 才提供 CURLOPT_PROTOCOLS_STR 与
+# CURLOPT_REDIR_PROTOCOLS_STR）。缺失或过旧时照常构建，接口在运行期返回 501，
+# 不在发布构建里引入 ad-hoc shell/curl 或把密钥放进 argv/env。
+set(SP_HAVE_LIBCURL OFF)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LIBCURL QUIET "libcurl>=7.85.0")
+endif()
+if(LIBCURL_FOUND)
+  set(SP_HAVE_LIBCURL ON)
+  message(STATUS "libcurl: 启用（${LIBCURL_VERSION}）")
+else()
+  message(STATUS "libcurl: 未找到 >=7.85（模型目录接口返回 501）")
+endif()
+
 set(SP_CORE_SOURCES
   src/common/error.cpp
   src/common/crypto.cpp
@@ -103,6 +117,7 @@ set(SP_CORE_SOURCES
   src/common/log.cpp
   src/common/metrics.cpp
   src/common/jsonutil.cpp
+  src/common/ai_openai_catalog.cpp
   src/common/workers.cpp
   src/common/ratelimit.cpp
   src/common/textutil.cpp
@@ -118,6 +133,15 @@ set(SP_CORE_SOURCES
   src/engine/engine_active_learning_evidence.cpp
   src/engine/engine_collection_tasks.cpp
   src/engine/collection_attribution_store.cpp
+  src/engine/ai_task_store.cpp
+  src/engine/ai_task_input.cpp
+  src/engine/ai_result_validate.cpp
+  src/engine/ai_annotation_provenance.cpp
+  src/engine/ai_worker_credential.cpp
+  src/engine/ai_project_activation.cpp
+  src/engine/engine_ai_project_activation.cpp
+  src/engine/engine_ai_config.cpp
+  src/engine/engine_ai_tasks.cpp
   src/engine/keycodec.cpp
   src/engine/chunkgctask.cpp
   src/engine/chunkretire.cpp
@@ -187,6 +211,14 @@ if(SP_ARGON2_LIBRARY)
 endif()
 target_link_libraries(sp_core PUBLIC ICU::uc)
 target_compile_definitions(sp_core PUBLIC SP_HAVE_ICU)
+if(SP_HAVE_LIBCURL)
+  # 只给目录模块加定义与头路径：避免给整个 sp_core 换编译命令行而触发无关重编。
+  set_source_files_properties(src/common/ai_openai_catalog.cpp PROPERTIES
+    COMPILE_DEFINITIONS "SP_HAVE_LIBCURL"
+    INCLUDE_DIRECTORIES "${LIBCURL_INCLUDE_DIRS}")
+  target_link_directories(sp_core PRIVATE ${LIBCURL_LIBRARY_DIRS})
+  target_link_libraries(sp_core PRIVATE ${LIBCURL_LIBRARIES})
+endif()
 # 日志框架只在 src/common/log.cpp 里使用：PRIVATE 链接即可（静态库的 PRIVATE 依赖仍会
 # 以 LINK_ONLY 形式传给最终可执行目标），log4cplus 头不出现在任何公开头文件里。
 target_link_libraries(sp_core PRIVATE log4cplus::log4cplus)
@@ -439,7 +471,9 @@ if(BUILD_TESTING)
     admin admin_retention admin_bootstrap admin_queue
     annotation annotation_auth index credential conversion
     command_version assembly service repair inspect workflow lineage
-    lineage_query lineage_import lineage_external lineage_adapters active_learning)
+    lineage_query lineage_import lineage_external lineage_adapters active_learning
+    ai_config ai_tasks ai_task_input ai_result_validate ai_worker_scope
+    ai_worker_credential ai_annotation_provenance ai_project_activation)
   set(SP_ENGINE_UNIT_TARGETS "")
   foreach(domain ${SP_ENGINE_UNIT_DOMAINS})
     set(engine_unit_target "engine-${domain}-unit")
@@ -500,6 +534,42 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME api-gateway-unit COMMAND api-gateway-unit)
   set_tests_properties(api-gateway-unit PROPERTIES TIMEOUT 300)
+
+  # AI 模型目录：URL/响应编解码、密钥回显过滤、路由登记与流式 4 KiB 上限。
+  # 不启动引擎、不发起任何外部请求（libcurl 路径不在本用例中执行）。
+  add_executable(ai-openai-catalog-unit tests/ai_openai_catalog_unit.cpp)
+  target_link_libraries(ai-openai-catalog-unit PRIVATE sp_core)
+  target_compile_options(ai-openai-catalog-unit PRIVATE -Wall -Wextra -Wpedantic -Wshadow
+                                                         -Wconversion -Werror)
+  if(SP_ENABLE_COVERAGE)
+    target_compile_options(ai-openai-catalog-unit PRIVATE ${SP_COVERAGE_FLAGS})
+    target_link_options(ai-openai-catalog-unit PRIVATE ${SP_COVERAGE_FLAGS})
+  endif()
+  if(SP_SANITIZER_FLAGS)
+    target_compile_options(ai-openai-catalog-unit PRIVATE ${SP_SANITIZER_FLAGS})
+    target_link_options(ai-openai-catalog-unit PRIVATE ${SP_SANITIZER_FLAGS})
+  endif()
+  add_test(NAME ai-openai-catalog-unit COMMAND ai-openai-catalog-unit)
+  set_tests_properties(ai-openai-catalog-unit PROPERTIES TIMEOUT 120)
+
+  # 专用 AI Worker 凭据的真实 HTTP 认证入口：真实引擎 + 回环 Server，验证仅 Bearer、
+  # 封闭路由、Cookie/混合/覆盖拒绝、识别键失败不回退，以及普通会话不变。
+  add_executable(api-http-auth-unit tests/api_http_auth_unit.cpp)
+  target_link_libraries(api-http-auth-unit PRIVATE sp_core engine-unit-support)
+  target_compile_options(api-http-auth-unit PRIVATE -Wall -Wextra -Wpedantic -Wshadow
+                                                     -Wconversion -Werror)
+  if(SP_ENABLE_COVERAGE)
+    target_compile_options(api-http-auth-unit PRIVATE ${SP_COVERAGE_FLAGS})
+    target_link_options(api-http-auth-unit PRIVATE ${SP_COVERAGE_FLAGS})
+  endif()
+  if(SP_SANITIZER_FLAGS)
+    target_compile_options(api-http-auth-unit PRIVATE ${SP_SANITIZER_FLAGS})
+    target_link_options(api-http-auth-unit PRIVATE ${SP_SANITIZER_FLAGS})
+  endif()
+  add_test(NAME api-http-auth-unit COMMAND api-http-auth-unit)
+  set_tests_properties(api-http-auth-unit PROPERTIES
+    TIMEOUT 600
+    ENVIRONMENT "SP_ENGINE_UNIT_ROOT=${CMAKE_BINARY_DIR}/engine-unit-api_http_auth")
 
   # 主动学习固定库存选择策略单测：只构造内存中的可信输入，覆盖批次轮转、稳定
   # 排序、同源/隔离/预留、使用 unknown、复用建议与范围不完整；不启动引擎。
@@ -571,6 +641,40 @@ if(BUILD_TESTING)
     set_tests_properties(${attribution_test}-unit PROPERTIES TIMEOUT 300
       ENVIRONMENT "SP_ENGINE_UNIT_ROOT=${CMAKE_BINARY_DIR}/engine-unit-${attribution_test}")
   endforeach()
+
+  # AI 辅助审核/标注的单次调用持久化原语（Pass-1）：只驱动内存存储缝，不启动引擎、
+  # 不读 RocksDB/网络/时钟。覆盖原子创建、单次调用预算、旧 attempt/过期 lease 拒绝与
+  # 终态历史/pin 语义。
+  add_executable(engine-ai-task-unit tests/engine_ai_task_unit.cpp)
+  target_link_libraries(engine-ai-task-unit PRIVATE sp_core)
+  target_compile_options(engine-ai-task-unit PRIVATE -Wall -Wextra -Wpedantic -Wshadow
+                                                       -Wconversion -Werror)
+  if(SP_ENABLE_COVERAGE)
+    target_compile_options(engine-ai-task-unit PRIVATE ${SP_COVERAGE_FLAGS})
+    target_link_options(engine-ai-task-unit PRIVATE ${SP_COVERAGE_FLAGS})
+  endif()
+  if(SP_SANITIZER_FLAGS)
+    target_compile_options(engine-ai-task-unit PRIVATE ${SP_SANITIZER_FLAGS})
+    target_link_options(engine-ai-task-unit PRIVATE ${SP_SANITIZER_FLAGS})
+  endif()
+  add_test(NAME engine-ai-task-unit COMMAND engine-ai-task-unit)
+  set_tests_properties(engine-ai-task-unit PROPERTIES TIMEOUT 300)
+
+  # cv33 生产 AI 激活/专用凭据最小真实烟测：单节点临时引擎，无网络/模型/真实凭据。
+  add_executable(engine-ai-production-smoke-unit tests/engine_ai_production_smoke_unit.cpp)
+  target_link_libraries(engine-ai-production-smoke-unit PRIVATE sp_core engine-unit-support)
+  target_compile_options(engine-ai-production-smoke-unit PRIVATE -Wall -Wextra -Wpedantic
+                                                                 -Wshadow -Wconversion -Werror)
+  if(SP_ENABLE_COVERAGE)
+    target_compile_options(engine-ai-production-smoke-unit PRIVATE ${SP_COVERAGE_FLAGS})
+    target_link_options(engine-ai-production-smoke-unit PRIVATE ${SP_COVERAGE_FLAGS})
+  endif()
+  if(SP_SANITIZER_FLAGS)
+    target_compile_options(engine-ai-production-smoke-unit PRIVATE ${SP_SANITIZER_FLAGS})
+    target_link_options(engine-ai-production-smoke-unit PRIVATE ${SP_SANITIZER_FLAGS})
+  endif()
+  add_test(NAME engine-ai-production-smoke-unit COMMAND engine-ai-production-smoke-unit)
+  set_tests_properties(engine-ai-production-smoke-unit PROPERTIES TIMEOUT 300)
 
   # 日志框架（log4cplus）接线回归：JSON 行字段与级别名、敏感字段脱敏、级别过滤、
   # 审计分流、追加打开与重配置。logConfigure 是进程级全局状态，故单独一个可执行目标

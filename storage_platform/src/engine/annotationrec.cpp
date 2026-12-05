@@ -104,20 +104,26 @@ std::optional<AnnotationLabelSetRecord> decodeAnnotationLabels(const std::string
 }
 
 std::string encodeAnnotationEpisode(const AnnotationEpisodeRecord &record) {
-    return dumpJson({{"project_id", record.m_strProjectId},
-                     {"package_id", record.m_strPackageId},
-                     {"episode_index", record.m_u64EpisodeIndex},
-                     {"published_version", record.m_u64PublishedVersion},
-                     {"draft_revision", record.m_u64DraftRevision},
-                     {"draft_json", record.m_strDraftJson},
-                     {"episode_json", record.m_strEpisodeJson},
-                     {"draft_saved_at_ms", record.i64DraftSavedAtMs},
-                     {"lease_user_id", record.m_strLeaseUserId},
-                     {"lease_purpose", record.m_strLeasePurpose},
-                     {"lease_token_digest", record.m_strLeaseTokenDigest},
-                     {"lease_expires_ms", record.i64LeaseExpiresMs},
-                     {"annotator_id", record.m_strAnnotatorId},
-                     {"review_seq", record.m_u64ReviewSeq}});
+    Json js = {{"project_id", record.m_strProjectId},
+               {"package_id", record.m_strPackageId},
+               {"episode_index", record.m_u64EpisodeIndex},
+               {"published_version", record.m_u64PublishedVersion},
+               {"draft_revision", record.m_u64DraftRevision},
+               {"draft_json", record.m_strDraftJson},
+               {"episode_json", record.m_strEpisodeJson},
+               {"draft_saved_at_ms", record.i64DraftSavedAtMs},
+               {"lease_user_id", record.m_strLeaseUserId},
+               {"lease_purpose", record.m_strLeasePurpose},
+               {"lease_token_digest", record.m_strLeaseTokenDigest},
+               {"lease_expires_ms", record.i64LeaseExpiresMs},
+               {"annotator_id", record.m_strAnnotatorId},
+               {"review_seq", record.m_u64ReviewSeq}};
+    // 只在新写入且确有来源时输出；空来源省略字段，保证 cv1/7/10/26 的旧命令重放与新
+    // 二进制按旧语义写出的字节一致（混合版本不因多一个空字段而分叉）。
+    if (!record.m_strAiSourcesJson.empty()) {
+        js["ai_sources"] = record.m_strAiSourcesJson;
+    }
+    return dumpJson(js);
 }
 
 std::string encodeAnnotationReview(const AnnotationReviewRecord &record) {
@@ -162,6 +168,7 @@ std::optional<AnnotationEpisodeRecord> decodeAnnotationEpisode(const std::string
     record.m_u64PublishedVersion = js.value("published_version", 0ULL);
     record.m_u64DraftRevision = js.value("draft_revision", 0ULL);
     record.m_strDraftJson = stringOrEmpty(js, "draft_json");
+    record.m_strAiSourcesJson = stringOrEmpty(js, "ai_sources");
     record.m_strEpisodeJson = stringOrEmpty(js, "episode_json");
     record.i64DraftSavedAtMs = js.value("draft_saved_at_ms", int64_t{0});
     record.m_strLeaseUserId = stringOrEmpty(js, "lease_user_id");

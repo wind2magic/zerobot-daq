@@ -113,6 +113,8 @@ const kItems: { key: Page; label: string; icon: ReactNode }[] = [
   { key: "active-learning", label: "主动学习", icon: <span aria-hidden="true">◈</span> },
   { key: "collection-tasks", label: "采集任务", icon: <span aria-hidden="true">▣</span> },
   { key: "users", label: "用户管理", icon: <span aria-hidden="true">♙</span> },
+  // 仅管理员可见；入口由 App 的 allowed 闸门控制，页面自身也会复核。
+  { key: "ai-openai-settings", label: "AI 设置", icon: <span aria-hidden="true">✦</span> },
   {
     key: "status",
     label: "系统状态",
@@ -129,7 +131,7 @@ const kItems: { key: Page; label: string; icon: ReactNode }[] = [
 const kGroups: { label: string; keys: Page[] }[] = [
   { label: "数据", keys: ["packages", "transfers", "conversions"] },
   { label: "质量", keys: ["annotation", "review", "sampling", "training", "active-learning", "collection-tasks"] },
-  { label: "系统", keys: ["status", "users"] },
+  { label: "系统", keys: ["status", "users", "ai-openai-settings"] },
 ];
 
 /**

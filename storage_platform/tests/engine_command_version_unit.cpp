@@ -1271,6 +1271,25 @@ void testPredecessorConfGatePendingAndVersionOrder(const fs::path &pathRoot) {
     check(p2CounterValue("sp_raft_propose_append_batches_total") == i64BeforeCv16Fence,
           "P2 稳定期 cv16 栅栏：cv17..23 的版本拒绝都不追加（append 批次数不变）");
 
+    // cv27：OpenAI 配置写入的稳定期版本栅栏。旧成员自报 26 时，直接提交与转发入口都必须
+    // 在 append 之前得到精确的 cluster_version_too_old。
+    const std::string strAiConfig = sp::dumpJson(
+        {{"op", cmd::kAiConfigSetV1}, {"cv", cmd::kAiOpenAiCommandVersion}});
+    const int64_t i64BeforeAiStable = p2CounterValue("sp_raft_propose_append_batches_total");
+    setCommandVersionReportForTest(engine, cmd::kStateConsistencyCommandVersion);
+    check(p2ErrorCode(commitForTest(engine, strAiConfig)) == "cluster_version_too_old",
+          "P2 稳定期 cv27：旧成员 26 使配置写入在 append 前版本拒绝");
+    uint64_t u64AiIndex = 0;
+    std::string strAiResult, strAiLeader;
+    check(!engine.onPropose(strAiConfig, u64AiIndex, strAiResult, strAiLeader) &&
+              u64AiIndex == 0 &&
+              p2ErrorCode(std::optional<std::string>{strAiResult}) ==
+                  "cluster_version_too_old",
+          "P2 稳定期 cv27：转发入口同样先被版本栅栏拒绝");
+    setCommandVersionReportForTest(engine, 0);
+    check(p2CounterValue("sp_raft_propose_append_batches_total") == i64BeforeAiStable,
+          "P2 稳定期 cv27：版本拒绝不追加（append 批次数不变）");
+
     // 真在途配置：公开 changeMembership 追加 node-2 为新增 voter（node-2 不可达 => pending）。
     std::string strError;
     const std::optional<uint64_t> optConfIndex = engine.changeMembership({"node-1", "node-2"}, {}, strError);
@@ -1370,8 +1389,14 @@ void testPredecessorConfGatePendingAndVersionOrder(const fs::path &pathRoot) {
               p2ErrorCode(std::optional<std::string>{strResult}) ==
                   "predecessor_conf_in_flight",
           "采集完成生命周期转发写入也受在途成员配置门控");
+    check(p2ErrorCode(commitForTest(engine, strAiConfig)) == "predecessor_conf_in_flight",
+          "P2 在途：cv27 配置写入在版本门控前得到 predecessor_conf_in_flight");
+    check(!engine.onPropose(strAiConfig, u64Index, strResult, strLeader) && u64Index == 0 &&
+              p2ErrorCode(std::optional<std::string>{strResult}) ==
+                  "predecessor_conf_in_flight",
+          "P2 在途：cv27 转发入口同样被锁定追加守卫拒绝");
     check(p2CounterValue("sp_raft_propose_append_batches_total") == i64BeforeInFlight,
-          "P2 在途：cv21/cv22 前置拒绝同样不追加（append 批次数不变）");
+          "P2 在途：cv21/cv22/cv27 前置拒绝同样不追加（append 批次数不变）");
     check(lineageAppendContextForTest(engine).m_u64ConfPendingIndex == *optConfIndex,
           "P2 在途：cv21/cv22 拒绝不改写在途配置索引");
     // 在途期 cv11 负控：把本地自报版本降到 10，cv11 只得到既有数值门控的版本拒绝
@@ -10628,6 +10653,660 @@ void testFeedbackReservationManifestCas(const fs::path &pathRoot) {
 }
 
 
+// ---- 反馈旧包接管：cv26 完整校验 / cv25 历史重放 ----
+//
+// 评审发现 #2：旧实现在 apply 内用 `value<uint64_t>()` 提取 adopt.version，字符串/浮点/
+// 空值/负数会抛 JSON 异常并被转成 halt。回归分三层：
+//   1) 纯解析契约：同一解析器在 cv25/cv26 两种解释下的 absent/valid/invalid 判定。
+//   2) 入口：非法载荷在 freshness/读/提交之前返回 400，不产生包/索引。
+//   3) apply：cv25 合法重放保持 25 水位；cv25 窄类确定性 invalid_request 且水位抬到 26；
+//      cv26 校验既有 pin 摘要，任何拒绝后下一条命令仍可 apply。
+
+void testFeedbackAdoptParserContracts() {
+    using namespace sp;
+    using namespace sp::engine::feedback_reservation;
+    const std::string strPkg(32, 'a');
+    const std::string strDigest(64, 'b');
+
+    const auto fnParse = [](const Json &jsCommand, bool bStrict, AdoptRequest &adopt,
+                            std::string &strError, bool *pbNarrow = nullptr) {
+        return parseAdopt(jsCommand, bStrict, adopt, strError, pbNarrow);
+    };
+    AdoptRequest adopt;
+    std::string strError;
+
+    check(fnParse(Json::object(), true, adopt, strError) == AdoptParse::kAbsent,
+          "解析契约：未携带 adopt 为 kAbsent");
+    check(fnParse(Json{{"adopt", "x"}}, true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 非对象 adopt 为 kInvalid");
+    check(fnParse(Json{{"adopt", Json::object()}}, true, adopt, strError) ==
+              AdoptParse::kInvalid,
+          "解析契约：cv26 空对象 adopt 为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", std::string(32, 'p')},
+                                      {"version", uint64_t{1}},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 包 ID 非小写十六进制为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", uint64_t{0}},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 零版本为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", -1},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 负版本为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", "1"},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 字符串版本为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", 1.5},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 浮点版本为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", uint64_t{1}},
+                                      {"manifest_digest", std::string(64, 'B')}}}},
+                  true, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv26 大写摘要为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", uint64_t{1}},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kValid &&
+              adopt.m_strPackageId == strPkg && adopt.m_u64Version == 1 &&
+              adopt.m_strManifestDigest == strDigest,
+          "解析契约：cv26 合法载荷为 kValid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", 1},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError) == AdoptParse::kValid,
+          "解析契约：cv26 显式正整数（number_integer）不隐式转换也接受");
+
+    check(fnParse(Json{{"adopt", "x"}}, false, adopt, strError) == AdoptParse::kAbsent,
+          "解析契约：cv25 非对象 adopt 维持旧语义（忽略）");
+    check(fnParse(Json{{"adopt", Json::object()}}, false, adopt, strError) ==
+              AdoptParse::kAbsent,
+          "解析契约：cv25 空对象 adopt 维持旧语义（忽略）");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", "1"},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError) == AdoptParse::kInvalid,
+          "解析契约：cv25 字符串 version 从 halt 窄类转为 kInvalid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", 1.5},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError) == AdoptParse::kValid &&
+              adopt.m_u64Version == 1,
+          "解析契约：cv25 浮点 version 保持旧截断语义（非 halt 类）");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", -1},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError) == AdoptParse::kValid &&
+              adopt.m_u64Version == UINT64_MAX,
+          "解析契约：cv25 负 version 保持旧回绕语义（非 halt 类）");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}}}}, false, adopt, strError) ==
+              AdoptParse::kInvalid,
+          "解析契约：cv25 缺 version 仍按旧 invalid_request");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", 1},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError) == AdoptParse::kValid,
+          "解析契约：cv25 正整数 version 保持 kValid");
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg},
+                                      {"version", uint64_t{1}},
+                                      {"manifest_digest", 7}}}},
+                  false, adopt, strError) == AdoptParse::kValid &&
+              adopt.m_strManifestDigest.empty(),
+          "解析契约：cv25 非字符串摘要仍走旧 invalid_state 路径（解析层不新增拒绝）");
+
+    bool bNarrow = false;
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", "1"},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError, &bNarrow) == AdoptParse::kInvalid &&
+              bNarrow,
+          "解析契约：cv25 字符串 version 标记为历史窄类拒绝");
+    bNarrow = false;
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", 1.5},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError, &bNarrow) == AdoptParse::kValid && !bNarrow,
+          "解析契约：cv25 浮点 version 不是窄类（旧实现截断不抛）");
+    bNarrow = false;
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", -1},
+                                      {"manifest_digest", strDigest}}}},
+                  false, adopt, strError, &bNarrow) == AdoptParse::kValid && !bNarrow,
+          "解析契约：cv25 负 version 不是窄类（旧实现回绕不抛）");
+    bNarrow = false;
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}}}}, false, adopt, strError,
+                  &bNarrow) == AdoptParse::kInvalid && !bNarrow,
+          "解析契约：cv25 缺 version 的普通 invalid_request 不抬水位");
+    bNarrow = false;
+    check(fnParse(Json{{"adopt", Json{{"package_id", strPkg}, {"version", "1"},
+                                      {"manifest_digest", strDigest}}}},
+                  true, adopt, strError, &bNarrow) == AdoptParse::kInvalid && !bNarrow,
+          "解析契约：cv26 严格拒绝不标记为历史窄类");
+
+    check(sp::engine::cmd::kStateConsistencyCommandVersion == 26 &&
+              sp::engine::cmd::kAiOpenAiCommandVersion == 27 &&
+              sp::engine::cmd::kAiControlCommandVersion == 28 &&
+              sp::engine::cmd::kAiFrozenTaskCommandVersion == 29 &&
+              sp::engine::cmd::kAiAnnotationProvenanceCommandVersion == 30 &&
+              sp::engine::cmd::kAiAnnotationDraftCommandVersion == 31 &&
+              sp::engine::cmd::kAiAnnotationSubmitCommandVersion == 32 &&
+              sp::engine::cmd::kAiProductionCommandVersion == 33 &&
+              sp::engine::cmd::kAiConfigMetadataCommandVersion == 34 &&
+              sp::engine::cmd::kAiQcActivationCommandVersion == 35 &&
+              sp::engine::cmd::kAiQcEpisodeCommandVersion == 36 &&
+              sp::engine::cmd::kAiQcSyncEpisodeCommandVersion == 37 &&
+              sp::engine::cmd::kAnnotationRebindPreviewCommandVersion == 38 &&
+              sp::engine::cmd::kCurrentCommandVersion ==
+                  sp::engine::cmd::kAnnotationRebindPreviewCommandVersion &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_set_qc_v1") == 35 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_disable_qc_v1") == 35 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_task_create_qc_v1") == 35 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_worker_credential_issue_qc_v1") == 35 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_set_qc_episode_v1") == 36 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_disable_qc_episode_v1") == 36 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_task_create_qc_episode_v1") == 36 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_worker_credential_issue_qc_episode_v1") == 36 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_set_qc_sync_episode_v1") == 37 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_disable_qc_sync_episode_v1") == 37 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_task_create_qc_sync_episode_v1") == 37 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_worker_credential_issue_qc_sync_episode_v1") == 37 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "rebind_annotation_preview_v1") == 38 &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "ai_project_activation_set_v1") == 33 &&
+              sp::engine::cmd::minimumCommandVersionForOp("ai_config_set_v3") == 34,
+          "解析契约：最高命令版本抬到 cv38 标注预览重绑；cv26..37 边界不变");
+    check(sp::engine::cmd::kFeedbackReservationCommandVersion == 25 &&
+              sp::engine::cmd::minimumCommandVersionForOp("reserve_feedback_raw_v1") == 25,
+          "解析契约：反馈接管的历史登记最低版本仍为 25");
+}
+
+void testFeedbackReservationAdoptApplyIsolation(const fs::path &pathRoot) {
+    using namespace sp;
+    using namespace sp::engine;
+    const std::string strProject(32, 'a');
+    const std::string strPkg(32, 'b');
+    const std::string strRawSha(64, 'c');
+    const std::string strEpisode = "robot-1/batch-1/attempt-1";
+    const std::string strTransfer = "transfer-1";
+    const std::string strRawPath = "raw/a.hdf5";
+    const std::string strBlobId(32, 'd');
+    const uint64_t u64Size = 1234;
+    const int64_t i64NowMs = reclaimEpochMsNow();
+    const int64_t i64CreatedMs = i64NowMs - 1000;
+    const int64_t i64ExpiresMs = i64NowMs + 3600000;
+
+    const Json jsManifest = {{"metadata",
+                              {{"tags", Json{{"kind", "online_feedback_raw"},
+                                             {"online_feedback_episode_id", strEpisode},
+                                             {"online_feedback_raw_sha256", strRawSha},
+                                             {"transfer_id", strTransfer}}}}},
+                             {"entries", Json::array({Json{{"path", strRawPath},
+                                                           {"role", "raw"},
+                                                           {"blob_id", strBlobId},
+                                                           {"sha256", strRawSha}}})}};
+    const std::string strDigest = sha256Hex(canonicalJson(jsManifest));
+
+    const auto fnSeedFixture = [&](DistributedEngine &engine) {
+        MetaState *pMeta = metaStateForTest(engine);
+        ObjectRecord blob;
+        blob.m_strObjectId = strBlobId;
+        blob.m_strTenant = strProject;
+        blob.m_strSha256 = strRawSha;
+        blob.m_u64Size = u64Size;
+        blob.m_u64Version = 1;
+        blob.m_eState = ObjectState::kCommitted;
+        check(pMeta->putObject(blob), "反馈接管夹具：写已提交 Blob");
+        PackageStore packageEntry;
+        packageEntry.m_strPackageId = strPkg;
+        packageEntry.m_strProjectId = strProject;
+        packageEntry.m_u64NextVersion = 2;
+        packageEntry.m_u64LatestVersion = 1;
+        packageEntry.m_strCreatedAt = "2026-11-30T00:00:00Z";
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageMeta(strPkg),
+                                packageToJson(packageEntry)),
+              "反馈接管夹具：写包元数据");
+        VersionStore version;
+        version.m_strPackageId = strPkg;
+        version.m_u64Version = 1;
+        version.m_u64ExpectedParent = 0;
+        version.m_strState = "PUBLISHED";
+        version.m_strManifestDigest = strDigest;
+        version.m_optManifest = jsManifest;
+        version.m_strCreatedAt = "2026-11-30T00:00:00Z";
+        version.m_strPublishedAt = std::string("2026-11-30T00:00:00Z");
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageVersion(strPkg, 1),
+                                dumpJson(versionToJson(version, 1))),
+              "反馈接管夹具：写已发布版本");
+    };
+    const auto fnRequest = [&]() {
+        return Json{{"episode_id", strEpisode},
+                    {"robot_id", "robot-1"},
+                    {"collection_batch_id", "batch-1"},
+                    {"attempt_index", 1},
+                    {"raw_sha256", strRawSha},
+                    {"size_bytes", u64Size},
+                    {"raw_path", strRawPath},
+                    {"transfer_id", strTransfer},
+                    {"tags", Json{{"kind", "online_feedback_raw"},
+                                  {"online_feedback_episode_id", strEpisode},
+                                  {"online_feedback_raw_sha256", strRawSha},
+                                  {"transfer_id", strTransfer}}}};
+    };
+    const auto fnAuth = [&](const std::string &strUser, const std::string &strSession) {
+        return Json{{"project_id", strProject},
+                    {"user_id", strUser},
+                    {"session_digest", strSession},
+                    {"permission", "data.manage"},
+                    {"now_ms", i64NowMs}};
+    };
+    const auto fnAdopt = [&](const Json &jsVersion) {
+        return Json{{"package_id", strPkg},
+                    {"version", jsVersion},
+                    {"manifest_digest", strDigest}};
+    };
+    const std::string strEpisodeKey =
+        feedback_reservation::episodeKey(strProject, "robot-1", "batch-1", 1);
+
+    // ---- 1) 入口：非法载荷在 freshness/读/提交之前 400，不产生任何包/索引 ----
+    {
+        const fs::path pathCase = pathRoot / "feedback-adopt-entry";
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "反馈接管入口：引擎启动");
+        waitEngineLeader(engine, "反馈接管入口");
+        const auto [strUser, strSession] =
+            seedAdminAndSession(engine, std::string(32, 'e'), "feedback-admin", i64CreatedMs,
+                                i64ExpiresMs);
+        check(metaStateForTest(engine)->putGeneric(MetaState::cfMeta(), keyProject(strProject),
+                                                   "{}"),
+              "反馈接管入口：写项目记录");
+        fnSeedFixture(engine);
+
+        RequestAuthorization authorization;
+        authorization.m_pEngine = &engine;
+        authorization.m_strProject = strProject;
+        authorization.m_strUser = strUser;
+        authorization.m_strSessionDigest = strSession;
+        authorization.m_strPermission = "data.manage";
+        RequestAuthorizationScope scope(authorization);
+
+        Json jsBad = fnRequest();
+        jsBad["adopt"] = fnAdopt("1");
+        const EngineResult resBad = engine.reserveFeedbackRaw(strProject, jsBad, "");
+        check(resBad.m_nStatus == 400 &&
+                  resBad.m_jsBody.value("error", Json::object()).value("code", "") ==
+                      "invalid_request",
+              "反馈接管入口：字符串 version 返回 400 invalid_request");
+        check(!metaStateForTest(engine)->getGeneric(MetaState::cfMeta(), strEpisodeKey)
+                   .has_value(),
+              "反馈接管入口：非法载荷未写预留索引");
+
+        Json jsGood = fnRequest();
+        jsGood["adopt"] = fnAdopt(uint64_t{1});
+        const EngineResult resGood = engine.reserveFeedbackRaw(strProject, jsGood, "");
+        check(resGood.m_nStatus == 200 &&
+                  resGood.m_jsBody.value("claimed", false) &&
+                  resGood.m_jsBody.value("package_id", "") == strPkg,
+              "反馈接管入口：合法载荷接管既有已发布包（200 claimed）");
+        check(metaStateForTest(engine)->getGeneric(MetaState::cfMeta(), strEpisodeKey)
+                  .has_value(),
+              "反馈接管入口：合法载荷写入预留索引");
+        engine.stop();
+    }
+
+    // ---- 2) cv25：合法重放保持 25 水位；窄类确定性拒绝并把解释水位抬到 26 ----
+    {
+        const fs::path pathCase = pathRoot / "feedback-adopt-legacy";
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "反馈接管 cv25：引擎启动");
+        waitEngineLeader(engine, "反馈接管 cv25");
+        const auto [strUser, strSession] =
+            seedAdminAndSession(engine, std::string(32, 'f'), "feedback-legacy-admin",
+                                i64CreatedMs, i64ExpiresMs);
+        check(metaStateForTest(engine)->putGeneric(MetaState::cfMeta(), keyProject(strProject),
+                                                   "{}"),
+              "反馈接管 cv25：写项目记录");
+        fnSeedFixture(engine);
+
+        const auto fnCommand = [&](const Json &jsAdopt) {
+            return dumpJson(Json{{"op", feedback_reservation::kReserveOp},
+                                 {"cv", feedback_reservation::kLegacyCommandVersion},
+                                 {"project_id", strProject},
+                                 {"reservation", fnRequest()},
+                                 {"request_authorization", fnAuth(strUser, strSession)},
+                                 {"adopt", jsAdopt}});
+        };
+
+        // 合法 cv25：按旧语义成功，水位保持 25（不无谓阻断回退）。
+        const std::string strLegacyValid = fnCommand(fnAdopt(uint64_t{1}));
+        const std::string strApplyValid = applyCommandForTest(engine, strLegacyValid);
+        check(strApplyValid.find("\"ok\":true") != std::string::npos &&
+                  strApplyValid.find("apply_halted") == std::string::npos,
+              "反馈接管 cv25：合法接管重放成功");
+        check(metaStateForTest(engine)->maxCommandVersion() ==
+                  feedback_reservation::kLegacyCommandVersion,
+              "反馈接管 cv25：合法历史命令的水位保持 25");
+        const uint64_t u64ReplayIndex = 900000;
+        const std::string strReplayAgain =
+            applyCommandForTest(engine, strLegacyValid, u64ReplayIndex);
+        check(strReplayAgain.find("\"ok\":true") != std::string::npos &&
+                  !engine.applyHalted(),
+              "反馈接管 cv25：同索引幂等重放仍成功且不 halt");
+
+        // 非 halt 的旧 invalid_request（缺 package_id）不得抬解释水位：这类命令旧实现
+        // 本来就在 adopt 前确定性拒绝，不属于需要阻断回退的窄类。
+        const std::string strNonHaltInput =
+            fnCommand(Json{{"version", uint64_t{1}}, {"manifest_digest", strDigest}});
+        const std::string strApplyNonHalt = applyCommandForTest(engine, strNonHaltInput);
+        check(strApplyNonHalt.find("invalid_request") != std::string::npos &&
+                  !engine.applyHalted(),
+              "反馈接管 cv25：非 halt 的普通 invalid_request 不置 halt");
+        check(metaStateForTest(engine)->maxCommandVersion() ==
+                  feedback_reservation::kLegacyCommandVersion,
+              "反馈接管 cv25：非 halt 的旧拒绝不抬水位（仍为 25）");
+
+        // 窄类：version 字符串历史上会抛异常。现在确定性 invalid_request，且水位抬到 26。
+        const std::string strLegacyHalt = fnCommand(fnAdopt("1"));
+        // 解释水位补写失败时不得确认 applied：同一路径先注入一次水位写失败。
+        metaStateForTest(engine)->failNextCommandVersionWriteForTest();
+        const std::string strPromoteFail = applyCommandForTest(engine, strLegacyHalt);
+        check(strPromoteFail.find("storage_failure") != std::string::npos &&
+                  strPromoteFail.find("apply_halted") == std::string::npos &&
+                  !engine.applyHalted(),
+              "反馈接管 cv25：解释水位写失败返回 storage_failure 且不 halt");
+        check(metaStateForTest(engine)->maxCommandVersion() ==
+                  feedback_reservation::kLegacyCommandVersion,
+              "反馈接管 cv25：解释水位写失败不确认 applied（水位仍为 25）");
+        const std::string strApplyHalt = applyCommandForTest(engine, strLegacyHalt);
+        check(strApplyHalt.find("invalid_request") != std::string::npos &&
+                  strApplyHalt.find("apply_halted") == std::string::npos,
+              "反馈接管 cv25：历史上 halt 的窄类转为确定性 invalid_request");
+        check(!engine.applyHalted(), "反馈接管 cv25：窄类拒绝不置 halt");
+        check(metaStateForTest(engine)->maxCommandVersion() >=
+                  cmd::kStateConsistencyCommandVersion,
+              "反馈接管 cv25：窄类拒绝把持久化解释水位抬到 26");
+        // 拒绝之后下一条命令仍可 apply（lastApplied 正常推进）。
+        const std::string strNext = applyCommandForTest(engine, cmd::encodePurgeObject("nope"));
+        check(strNext.find("apply_halted") == std::string::npos &&
+                  !engine.applyHalted(),
+              "反馈接管 cv25：拒绝之后下一条命令仍可 apply");
+        engine.stop();
+    }
+
+    // ---- 3) cv26：既有 pin 摘要必须一致；不一致拒绝后下一条命令仍可 apply ----
+    {
+        const fs::path pathCase = pathRoot / "feedback-adopt-cv26";
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "反馈接管 cv26：引擎启动");
+        waitEngineLeader(engine, "反馈接管 cv26");
+        const auto [strUser, strSession] =
+            seedAdminAndSession(engine, std::string(32, '1'), "feedback-cv26-admin",
+                                i64CreatedMs, i64ExpiresMs);
+        check(metaStateForTest(engine)->putGeneric(MetaState::cfMeta(), keyProject(strProject),
+                                                   "{}"),
+              "反馈接管 cv26：写项目记录");
+        fnSeedFixture(engine);
+        const auto fnCommand = [&](const Json &jsAdopt) {
+            return dumpJson(Json{{"op", feedback_reservation::kReserveOp},
+                                 {"cv", feedback_reservation::kCommandVersion},
+                                 {"project_id", strProject},
+                                 {"reservation", fnRequest()},
+                                 {"request_authorization", fnAuth(strUser, strSession)},
+                                 {"adopt", jsAdopt}});
+        };
+        const std::string strFirst = applyCommandForTest(engine, fnCommand(fnAdopt(uint64_t{1})));
+        check(strFirst.find("\"ok\":true") != std::string::npos,
+              "反馈接管 cv26：首次合法接管成功");
+        const std::string strOtherDigest(64, 'e');
+        const std::string strMismatch = applyCommandForTest(
+            engine, fnCommand(Json{{"package_id", strPkg},
+                                   {"version", uint64_t{1}},
+                                   {"manifest_digest", strOtherDigest}}));
+        check(strMismatch.find("invalid_state") != std::string::npos &&
+                  strMismatch.find("apply_halted") == std::string::npos && !engine.applyHalted(),
+              "反馈接管 cv26：既有 pin 摘要不一致被确定性拒绝");
+        const std::string strNext = applyCommandForTest(engine, cmd::encodePurgeObject("nope"));
+        check(strNext.find("apply_halted") == std::string::npos && !engine.applyHalted(),
+              "反馈接管 cv26：拒绝之后下一条命令仍可 apply");
+
+        // 版本门：cv24 不得按反馈接管 op 施加（halt 是既有 fail-stop 语义）。
+        const std::string strOldCv = dumpJson(Json{{"op", feedback_reservation::kReserveOp},
+                                                   {"cv", uint64_t{24}},
+                                                   {"project_id", strProject},
+                                                   {"reservation", fnRequest()}});
+        const std::string strOldResult = applyCommandForTest(engine, strOldCv);
+        check(strOldResult.find("apply_halted") != std::string::npos && engine.applyHalted(),
+              "反馈接管版本门：cv24 不得按该 op 施加");
+        engine.stop();
+    }
+
+    // ---- 4) cv26：普通预留的 Version 已写固定 Manifest，但登记记录摘要仍为空 ----
+    // 响应本来就从 Version 派生 manifest_set/digest；既有 pin 的严格校验也必须看同一份
+    // Version，允许“同包/版、DRAFT 且已有固定清单”的普通预留，拒绝错误/缺失摘要。
+    {
+        const fs::path pathCase = pathRoot / "feedback-adopt-cv26-draft";
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "反馈接管 cv26 DRAFT：引擎启动");
+        waitEngineLeader(engine, "反馈接管 cv26 DRAFT");
+        const auto [strUser, strSession] =
+            seedAdminAndSession(engine, std::string(32, '7'), "feedback-cv26-draft-admin",
+                                i64CreatedMs, i64ExpiresMs);
+        MetaState *pMeta = metaStateForTest(engine);
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyProject(strProject), "{}"),
+              "反馈接管 cv26 DRAFT：写项目记录");
+
+        const std::string strPkgDraft(32, '2');
+        const std::string strBlobDraft(32, '3');
+        const std::string strRawDraft(64, '4');
+        const std::string strEpisodeDraft = "robot-1/batch-1/attempt-2";
+        const std::string strTransferDraft = "transfer-2";
+        const std::string strPathDraft = "raw/draft.hdf5";
+        const uint64_t u64SizeDraft = 4321;
+        const std::string strCreatedDraft = "2026-11-30T00:00:00Z";
+
+        ObjectRecord blobDraft;
+        blobDraft.m_strObjectId = strBlobDraft;
+        blobDraft.m_strTenant = strProject;
+        blobDraft.m_strSha256 = strRawDraft;
+        blobDraft.m_u64Size = u64SizeDraft;
+        blobDraft.m_u64Version = 1;
+        blobDraft.m_eState = ObjectState::kCommitted;
+        check(pMeta->putObject(blobDraft), "反馈接管 cv26 DRAFT：写已提交 Blob");
+
+        const Json jsDraftManifest =
+            {{"metadata",
+              {{"tags", Json{{"kind", "online_feedback_raw"},
+                             {"online_feedback_episode_id", strEpisodeDraft},
+                             {"online_feedback_raw_sha256", strRawDraft},
+                             {"transfer_id", strTransferDraft}}}}},
+             {"entries", Json::array({Json{{"path", strPathDraft},
+                                           {"role", "raw"},
+                                           {"blob_id", strBlobDraft},
+                                           {"sha256", strRawDraft}}})}};
+        const std::string strDraftDigest = sha256Hex(canonicalJson(jsDraftManifest));
+
+        PackageStore packageDraft;
+        packageDraft.m_strPackageId = strPkgDraft;
+        packageDraft.m_strProjectId = strProject;
+        packageDraft.m_u64NextVersion = 2;
+        packageDraft.m_u64LatestVersion = 0;
+        packageDraft.m_strCreatedAt = strCreatedDraft;
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageMeta(strPkgDraft),
+                                packageToJson(packageDraft)),
+              "反馈接管 cv26 DRAFT：写包元数据");
+        VersionStore versionDraft;
+        versionDraft.m_strPackageId = strPkgDraft;
+        versionDraft.m_u64Version = 1;
+        versionDraft.m_u64ExpectedParent = 0;
+        versionDraft.m_strState = "DRAFT";
+        versionDraft.m_strManifestDigest = strDraftDigest;
+        versionDraft.m_optManifest = jsDraftManifest;
+        versionDraft.m_strCreatedAt = strCreatedDraft;
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageVersion(strPkgDraft, 1),
+                                dumpJson(versionToJson(versionDraft, 0))),
+              "反馈接管 cv26 DRAFT：写已写固定清单的 DRAFT 版本");
+
+        feedback_reservation::Reservation pinDraft;
+        pinDraft.m_strProjectId = strProject;
+        pinDraft.m_strEpisodeId = strEpisodeDraft;
+        pinDraft.m_strRobotId = "robot-1";
+        pinDraft.m_strCollectionBatchId = "batch-1";
+        pinDraft.m_i64AttemptIndex = 2;
+        pinDraft.m_strRawSha256 = strRawDraft;
+        pinDraft.m_u64SizeBytes = u64SizeDraft;
+        pinDraft.m_strRawPath = strPathDraft;
+        pinDraft.m_strTransferId = strTransferDraft;
+        pinDraft.m_jsTags = Json{{"kind", "online_feedback_raw"},
+                                 {"online_feedback_episode_id", strEpisodeDraft},
+                                 {"online_feedback_raw_sha256", strRawDraft},
+                                 {"transfer_id", strTransferDraft}};
+        pinDraft.m_strPackageId = strPkgDraft;
+        pinDraft.m_u64Version = 1;
+        pinDraft.m_strState = "reserved";
+        pinDraft.m_strCreatedAt = strCreatedDraft;  // 普通预留：摘要仍为空
+        const std::string strDraftEpisodeKey = feedback_reservation::episodeKey(
+            strProject, "robot-1", "batch-1", 2);
+        check(pMeta->putGeneric(MetaState::cfMeta(), strDraftEpisodeKey,
+                                dumpJson(feedback_reservation::reservationToJson(pinDraft))),
+              "反馈接管 cv26 DRAFT：写摘要为空的预留记录");
+        check(pMeta->putGeneric(
+                  MetaState::cfMeta(),
+                  feedback_reservation::packageKey(strProject, strPkgDraft, 1),
+                  dumpJson(Json{{"project_id", strProject},
+                                {"package_id", strPkgDraft},
+                                {"version", 1},
+                                {"episode_key", strDraftEpisodeKey}})),
+              "反馈接管 cv26 DRAFT：写反向索引");
+
+        const auto fnDraftRequest = [&]() {
+            return Json{{"episode_id", strEpisodeDraft},
+                        {"robot_id", "robot-1"},
+                        {"collection_batch_id", "batch-1"},
+                        {"attempt_index", 2},
+                        {"raw_sha256", strRawDraft},
+                        {"size_bytes", u64SizeDraft},
+                        {"raw_path", strPathDraft},
+                        {"transfer_id", strTransferDraft},
+                        {"tags", pinDraft.m_jsTags}};
+        };
+        const auto fnDraftCommand = [&](const Json &jsReservation,
+                                        const std::string &strAdoptPkgDraft,
+                                        const std::string &strAdoptDigestDraft) {
+            return dumpJson(Json{{"op", feedback_reservation::kReserveOp},
+                                 {"cv", feedback_reservation::kCommandVersion},
+                                 {"project_id", strProject},
+                                 {"reservation", jsReservation},
+                                 {"request_authorization", fnAuth(strUser, strSession)},
+                                 {"adopt", Json{{"package_id", strAdoptPkgDraft},
+                                                {"version", uint64_t{1}},
+                                                {"manifest_digest", strAdoptDigestDraft}}}});
+        };
+
+        const std::string strDraftOk = applyCommandForTest(
+            engine, fnDraftCommand(fnDraftRequest(), strPkgDraft, strDraftDigest));
+        check(strDraftOk.find("\"ok\":true") != std::string::npos,
+              "反馈接管 cv26 DRAFT：按 Version 固定摘要接管普通预留成功");
+        feedback_reservation::Reservation storedDraft;
+        std::string strStoredError;
+        const auto optStoredDraft = pMeta->getGeneric(MetaState::cfMeta(), strDraftEpisodeKey);
+        check(optStoredDraft.has_value() &&
+                  feedback_reservation::reservationFromJson(*optStoredDraft, storedDraft,
+                                                            strStoredError) &&
+                  storedDraft.m_strManifestDigest.empty(),
+              "反馈接管 cv26 DRAFT：验证来自 Version，登记记录摘要仍为空");
+
+        const std::string strWrongDraftDigest(64, '5');
+        const std::string strDraftBad = applyCommandForTest(
+            engine, fnDraftCommand(fnDraftRequest(), strPkgDraft, strWrongDraftDigest));
+        check(strDraftBad.find("invalid_state") != std::string::npos &&
+                  strDraftBad.find("apply_halted") == std::string::npos && !engine.applyHalted(),
+              "反馈接管 cv26 DRAFT：错误摘要被拒");
+
+        // 同包/版但没有固定清单的 DRAFT 不能接管。
+        const std::string strPkgNoManifest(32, '6');
+        const std::string strEpisodeNoManifest = "robot-1/batch-1/attempt-3";
+        PackageStore packageNoManifest = packageDraft;
+        packageNoManifest.m_strPackageId = strPkgNoManifest;
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageMeta(strPkgNoManifest),
+                                packageToJson(packageNoManifest)),
+              "反馈接管 cv26 DRAFT：写无清单包");
+        VersionStore versionNoManifest;
+        versionNoManifest.m_strPackageId = strPkgNoManifest;
+        versionNoManifest.m_u64Version = 1;
+        versionNoManifest.m_u64ExpectedParent = 0;
+        versionNoManifest.m_strState = "DRAFT";
+        versionNoManifest.m_strCreatedAt = strCreatedDraft;
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyPackageVersion(strPkgNoManifest, 1),
+                                dumpJson(versionToJson(versionNoManifest, 0))),
+              "反馈接管 cv26 DRAFT：写无清单 DRAFT 版本");
+        feedback_reservation::Reservation pinNoManifest = pinDraft;
+        pinNoManifest.m_strEpisodeId = strEpisodeNoManifest;
+        pinNoManifest.m_i64AttemptIndex = 3;
+        pinNoManifest.m_strPackageId = strPkgNoManifest;
+        pinNoManifest.m_jsTags["online_feedback_episode_id"] = strEpisodeNoManifest;
+        const std::string strNoManifestKey = feedback_reservation::episodeKey(
+            strProject, "robot-1", "batch-1", 3);
+        check(pMeta->putGeneric(MetaState::cfMeta(), strNoManifestKey,
+                                dumpJson(feedback_reservation::reservationToJson(pinNoManifest))),
+              "反馈接管 cv26 DRAFT：写无清单预留记录");
+        check(pMeta->putGeneric(
+                  MetaState::cfMeta(),
+                  feedback_reservation::packageKey(strProject, strPkgNoManifest, 1),
+                  dumpJson(Json{{"project_id", strProject},
+                                {"package_id", strPkgNoManifest},
+                                {"version", 1},
+                                {"episode_key", strNoManifestKey}})),
+              "反馈接管 cv26 DRAFT：写无清单反向索引");
+        const auto fnNoManifestRequest = [&]() {
+            return Json{{"episode_id", strEpisodeNoManifest},
+                        {"robot_id", "robot-1"},
+                        {"collection_batch_id", "batch-1"},
+                        {"attempt_index", 3},
+                        {"raw_sha256", strRawDraft},
+                        {"size_bytes", u64SizeDraft},
+                        {"raw_path", strPathDraft},
+                        {"transfer_id", strTransferDraft},
+                        {"tags", pinNoManifest.m_jsTags}};
+        };
+        const std::string strNoManifest = applyCommandForTest(
+            engine, fnDraftCommand(fnNoManifestRequest(), strPkgNoManifest, strDraftDigest));
+        check(strNoManifest.find("invalid_state") != std::string::npos &&
+                  !engine.applyHalted(),
+              "反馈接管 cv26 DRAFT：无固定清单的 DRAFT 拒绝接管");
+        engine.stop();
+    }
+}
+
 int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testAuthorizationPreservesAtomicPartCommandVersion(pathRoot);
     testAtomicUploadPartVersionGate(pathRoot);
@@ -10635,6 +11314,9 @@ int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testActivatedAtomicPartConcurrentSubmission(pathRoot);
     // 命令版本与滚动升级（fail-stop）。
     testFeedbackReservationManifestCas(pathRoot);
+    // 评审 #2：反馈旧包接管的 cv26 完整校验与 cv25 历史重放/解释水位。
+    testFeedbackAdoptParserContracts();
+    testFeedbackReservationAdoptApplyIsolation(pathRoot);
     testCommandVersionLegacyReplayDoesNotHalt(pathRoot);
     testUnknownOpFailStop(pathRoot);
     testHighCommandVersionFailStop(pathRoot);

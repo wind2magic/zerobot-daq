@@ -56,6 +56,40 @@ K_DATA_READ = frozenset({
     "GET /v1/collection-tasks/{id}/returns/{transfer_id}",
 })
 
+# The gateway enforces session type and dynamically resolves whether a task
+# requires annotation.edit, quality.review, or a task-scoped Worker credential.
+# Admin-only GETs have no extra permission string on top of kAdminSession.
+K_AI_ROUTES = {
+    "GET /v1/admin/ai/openai-config": None,
+    "PUT /v1/admin/ai/openai-config": "admin",
+    "POST /v1/admin/ai/openai-models": "admin",
+    "GET /v1/admin/features/ai": None,
+    "POST /v1/admin/features/ai": "admin",
+    "GET /v1/admin/ai-workers": None,
+    "POST /v1/admin/ai-workers": "admin",
+    "GET /v1/admin/ai-workers/{id}": None,
+    "PUT /v1/admin/ai-workers/{id}": "admin",
+    "GET /v1/admin/projects/{id}/ai-activation": None,
+    "GET /v1/admin/projects/{id}/annotation-labels": None,
+    "PUT /v1/admin/projects/{id}/ai-activation": "admin",
+    "POST /v1/admin/projects/{id}/ai-activation/disable": "admin",
+    "GET /v1/admin/projects/{id}/ai-qc-activation": None,
+    "PUT /v1/admin/projects/{id}/ai-qc-activation": "admin",
+    "POST /v1/admin/projects/{id}/ai-qc-activation/disable": "admin",
+    "POST /v1/admin/projects/{id}/annotation-preview-rebind": "admin",
+    "POST /v1/admin/ai-workers/{id}/credential": "admin",
+    "POST /v1/admin/ai-workers/{id}/credential/revoke": "admin",
+    "GET /v1/ai/capability": "data.read",
+    "POST /v1/ai-tasks/{id}/claim": "engine",
+    "POST /v1/ai-tasks/{id}/windows/{window}/begin-call": "engine",
+    "POST /v1/ai-tasks/{id}/windows/{window}/result": "engine",
+    "GET /v1/ai-tasks/next-qc": "engine",
+    "GET /v1/ai-tasks/{id}": "data.read",
+    "GET /v1/ai-tasks/{id}/result": "data.read",
+    "POST /v1/ai-tasks": "engine",
+    "POST /v1/packages/{id}/annotation/episodes/{episode}/ai-import": "annotation.edit",
+}
+
 # 血缘路由权限逐条固定：读 14、管 6、admin 3，共 23 条。不能按前缀泛化，
 # 因为同一 /v1/lineage/* 前缀混有 data.read、data.manage 与 admin。
 K_LINEAGE = {
@@ -133,6 +167,8 @@ def test_every_write_route_declares_expected_permission():
     assert len(v_writes) >= 40, f"写路由数量异常：{len(v_writes)}"
     v_missing, v_wrong = [], []
     for str_name, str_perm in v_routes:
+        if str_name in K_AI_ROUTES:
+            continue  # exact permission and auth mode verified separately
         str_expected = _expected(str_name)
         if str_perm is None:
             if str_expected != "data.manage":
@@ -143,6 +179,20 @@ def test_every_write_route_declares_expected_permission():
     assert not v_wrong, "写路由权限声明与家族规则不符：\n" + "\n".join(v_wrong)
     v_declared = sum(1 for _, str_perm in v_routes if str_perm is not None)
     assert v_declared >= 34, f"显式声明数异常：{v_declared}"
+
+
+def test_ai_route_permissions_and_auth_modes_are_exact():
+    str_source = (Path(__file__).resolve().parents[2] / "src/api/handlers.cpp").read_text(encoding="utf-8")
+    v_blocks = re.findall(r"router\.add\(\{.*?\}\);", str_source, re.DOTALL)
+    map_routes = dict(_registrations())
+    for str_name, opt_permission in K_AI_ROUTES.items():
+        assert str_name in map_routes
+        assert map_routes[str_name] == opt_permission, str_name
+        v_matches = [str_block for str_block in v_blocks if f'"{str_name}"' in str_block]
+        assert len(v_matches) == 1, str_name
+        str_mode = ("kAdminSession" if "/v1/admin/" in str_name else
+                    "kLegacyOrSession" if str_name.endswith("/ai-import") else "kSession")
+        assert f"AuthMode::{str_mode}" in v_matches[0], str_name
 
 
 def test_lineage_route_permissions_are_exact():

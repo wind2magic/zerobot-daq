@@ -13,10 +13,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "common/annotation.h"
+#include "common/crypto.h"
 #include "common/error.h"
 #include "common/jsonutil.h"
 #include "common/log.h"
@@ -29,9 +34,20 @@
 #include "engine/command.h"
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
+#include "engine/lineage.h"
+#include "engine/lineage_adapters.h"
+#include "engine/lineage_store.h"
+#include "engine/ai_task_store.h"
+#include "engine/ai_annotation_provenance.h"
+#include "engine/ai_project_activation.h"
 
 namespace sp {
 namespace engine {
+
+// engine_ai_tasks.cpp 内的窄包装：复用冻结任务上下文复核（配置/源版本/标注基准/标签
+// revision），不新增或放宽共享判据。定义见 engine_ai_tasks.cpp。
+bool verifyAiFrozenTaskContextForImport(MetaState &meta, const ai::AiTaskSnapshot &task,
+                                        std::string &strCode, std::string &strMessage);
 
 // ---- 时间标注：apply 实现（确定性；时间戳由命令携带）----
 
@@ -96,6 +112,258 @@ std::string DistributedEngine::applyPutAnnotationWorkspace(const Json &jsCmd) {
         return applyStorageFailureResult("工作区落盘失败");
     }
     return applyResult(true, "ok", "", Json::object());
+}
+
+namespace {
+
+// 命令只允许已知字段（防止未知字段混入）；必需字段在下面逐项读取并校验。
+bool allowedCommandKeys(const Json &jsCmd, std::initializer_list<const char *> vAllowed) {
+    if (!jsCmd.is_object()) {
+        return false;
+    }
+    std::set<std::string> setAllowed;
+    for (const char *szKey : vAllowed) {
+        setAllowed.insert(szKey);
+    }
+    for (auto iter = jsCmd.begin(); iter != jsCmd.end(); ++iter) {
+        if (setAllowed.find(iter.key()) == setAllowed.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readUint64Field(const Json &jsObject, const char *szKey, uint64_t &u64Out) {
+    const auto iter = jsObject.find(szKey);
+    if (iter == jsObject.end() || !iter->is_number_integer() || iter->is_number_float()) {
+        return false;
+    }
+    if (iter->is_number_unsigned()) {
+        u64Out = iter->get<uint64_t>();
+        return true;
+    }
+    const int64_t i64Value = iter->get<int64_t>();
+    if (i64Value < 0) {
+        return false;
+    }
+    u64Out = static_cast<uint64_t>(i64Value);
+    return true;
+}
+
+// 版本记录里的 `previews/index.json` 条目 Blob ID；缺失返回空串。
+std::string previewIndexBlobIdOfVersion(const VersionStore &version) {
+    if (!version.m_optManifest.has_value() || !version.m_optManifest->is_object()) {
+        return std::string();
+    }
+    const auto iterEntries = version.m_optManifest->find("entries");
+    if (iterEntries == version.m_optManifest->end() || !iterEntries->is_array()) {
+        return std::string();
+    }
+    for (const Json &jsEntry : *iterEntries) {
+        if (stringOrEmpty(jsEntry, "path") == "previews/index.json") {
+            return stringOrEmpty(jsEntry, "blob_id");
+        }
+    }
+    return std::string();
+}
+
+// apply 侧只按元数据复核对象身份/提交态/摘要，不读取 Blob 正文。
+bool metadataObjectMatches(MetaState &meta, const std::string &strProjectId,
+                           const std::string &strBlobId, const std::string &strExpectedSha,
+                           std::string &strError) {
+    if (strBlobId.empty()) {
+        strError = "预览引用缺少 Blob ID";
+        return false;
+    }
+    const auto optObject = meta.getObject(strBlobId);
+    if (!optObject.has_value()) {
+        strError = "预览引用的 Blob 不存在";
+        return false;
+    }
+    if (optObject->m_strTenant != strProjectId) {
+        strError = "预览引用的 Blob 不属于本项目";
+        return false;
+    }
+    if (optObject->m_eState != ObjectState::kCommitted) {
+        strError = "预览引用的 Blob 未提交";
+        return false;
+    }
+    if (optObject->m_strSha256.empty() ||
+        (!strExpectedSha.empty() && optObject->m_strSha256 != strExpectedSha)) {
+        strError = "预览引用的 Blob 摘要不一致";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::string DistributedEngine::applyAnnotationRebindPreviewV1(const Json &jsCmd) {
+    if (!allowedCommandKeys(jsCmd,
+                            {"op", "cv", "request_authorization", "project_id",
+                             "package_id", "preview_package_id",
+                             "expected_preview_version", "preview_version",
+                             "expected_index_blob_id", "new_index_blob_id",
+                             "expected_prep_revision", "expected_raw_digest",
+                             "source_package_id", "source_version", "old_manifest_digest",
+                             "new_manifest_digest", "old_index_sha256", "new_index_sha256",
+                             "now_ms"})) {
+        return applyResult(false, "invalid_request", "预览重绑命令字段非法", Json::object());
+    }
+    const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
+    const std::string strPackageId = stringOrEmpty(jsCmd, "package_id");
+    const std::string strPreviewPackageId = stringOrEmpty(jsCmd, "preview_package_id");
+    const std::string strExpectedIndexBlobId = stringOrEmpty(jsCmd, "expected_index_blob_id");
+    const std::string strNewIndexBlobId = stringOrEmpty(jsCmd, "new_index_blob_id");
+    const std::string strExpectedRawDigest = stringOrEmpty(jsCmd, "expected_raw_digest");
+    const std::string strSourcePackageId = stringOrEmpty(jsCmd, "source_package_id");
+    const std::string strOldManifestDigest = stringOrEmpty(jsCmd, "old_manifest_digest");
+    const std::string strNewManifestDigest = stringOrEmpty(jsCmd, "new_manifest_digest");
+    const std::string strOldIndexSha256 = stringOrEmpty(jsCmd, "old_index_sha256");
+    const std::string strNewIndexSha256 = stringOrEmpty(jsCmd, "new_index_sha256");
+    uint64_t u64ExpectedPreviewVersion = 0;
+    uint64_t u64PreviewVersion = 0;
+    uint64_t u64ExpectedPrepRevision = 0;
+    uint64_t u64SourceVersion = 0;
+    uint64_t u64NowMs = 0;
+    if (!readUint64Field(jsCmd, "expected_preview_version", u64ExpectedPreviewVersion) ||
+        !readUint64Field(jsCmd, "preview_version", u64PreviewVersion) ||
+        !readUint64Field(jsCmd, "expected_prep_revision", u64ExpectedPrepRevision) ||
+        !readUint64Field(jsCmd, "source_version", u64SourceVersion) ||
+        !readUint64Field(jsCmd, "now_ms", u64NowMs) ||
+        u64NowMs > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        strProjectId.empty() || strPackageId.empty() || strPreviewPackageId.empty() ||
+        strExpectedIndexBlobId.empty() || strNewIndexBlobId.empty() ||
+        strExpectedRawDigest.empty() || strSourcePackageId.empty() ||
+        strOldManifestDigest.empty() || strNewManifestDigest.empty() ||
+        strOldIndexSha256.empty() || strNewIndexSha256.empty()) {
+        return applyResult(false, "invalid_request", "预览重绑命令字段非法", Json::object());
+    }
+    if (u64ExpectedPreviewVersion == 0 || u64PreviewVersion != u64ExpectedPreviewVersion + 1 ||
+        u64PreviewVersion > static_cast<uint64_t>(nMaxPackageVersion) ||
+        u64SourceVersion == 0 || !isHexSha256(strExpectedRawDigest) ||
+        !isHexSha256(strOldManifestDigest) || !isHexSha256(strNewManifestDigest) ||
+        !isHexSha256(strOldIndexSha256) || !isHexSha256(strNewIndexSha256)) {
+        return applyResult(false, "invalid_request", "预览重绑命令值非法", Json::object());
+    }
+    const int64_t i64NowMs = static_cast<int64_t>(u64NowMs);
+    // 1) 工作区 CAS：必须仍是 READY，且旧预览三元组/来源/raw 指纹与 prep_revision 全部匹配。
+    const auto optWorkspaceRaw =
+        m_meta->getGeneric(MetaState::cfMeta(), keyAnnotationWorkspace(strProjectId, strPackageId));
+    if (!optWorkspaceRaw.has_value()) {
+        return applyResult(false, "not_found", "标注工作区不存在", Json::object());
+    }
+    const auto optWorkspace = decodeAnnotationWorkspace(*optWorkspaceRaw);
+    if (!optWorkspace.has_value()) {
+        return applyResult(false, "invalid_state", "标注工作区记录不可解析", Json::object());
+    }
+    const AnnotationWorkspaceRecord &workspace = *optWorkspace;
+    if (workspace.m_strPrepState != "READY" ||
+        workspace.m_strPreviewPackageId != strPreviewPackageId ||
+        workspace.m_u64PreviewVersion != u64ExpectedPreviewVersion ||
+        workspace.m_strIndexBlobId != strExpectedIndexBlobId ||
+        workspace.m_u64PrepRevision != u64ExpectedPrepRevision ||
+        workspace.m_strRawDigest != strExpectedRawDigest ||
+        workspace.m_u64SourceVersion != u64SourceVersion ||
+        workspace.m_strPackageId != strPackageId) {
+        return applyResult(false, "preview_rebind_conflict",
+                           "工作区预览身份或修订号已变化", Json::object());
+    }
+    // 2) 源包与预览包必须同项目；预览版本必须仍是同包的下一个 PUBLISHED 版本。
+    const auto optSourcePackage = readPackageMetaStrict(*m_meta, strPackageId);
+    if (!optSourcePackage.has_value() ||
+        packageFromJson(*optSourcePackage).m_strProjectId != strProjectId) {
+        return applyResult(false, "not_found", "源数据包不存在", Json::object());
+    }
+    const auto optPreviewPackage = readPackageMetaStrict(*m_meta, strPreviewPackageId);
+    if (!optPreviewPackage.has_value() ||
+        packageFromJson(*optPreviewPackage).m_strProjectId != strProjectId) {
+        return applyResult(false, "not_found", "预览包不存在", Json::object());
+    }
+    const auto optOldRaw =
+        m_meta->getPackageVersion(strPreviewPackageId, u64ExpectedPreviewVersion);
+    const auto optNewRaw = m_meta->getPackageVersion(strPreviewPackageId, u64PreviewVersion);
+    if (!optOldRaw.has_value() || !optNewRaw.has_value()) {
+        return applyResult(false, "not_found", "预览版本不存在", Json::object());
+    }
+    const VersionStore oldVersion = versionFromJson(*optOldRaw);
+    const VersionStore newVersion = versionFromJson(*optNewRaw);
+    const auto fnSourceMatches = [&](const VersionStore &version) {
+        return version.m_optSource.has_value() && version.m_optSource->is_object() &&
+               stringOrEmpty(*version.m_optSource, "package_id") == strSourcePackageId &&
+               (*version.m_optSource).value("version", uint64_t{0}) == u64SourceVersion;
+    };
+    if (oldVersion.m_strPackageId != strPreviewPackageId ||
+        oldVersion.m_u64Version != u64ExpectedPreviewVersion ||
+        oldVersion.m_strState != "PUBLISHED" || oldVersion.m_strDeletedAt.has_value() ||
+        oldVersion.m_strManifestDigest != strOldManifestDigest ||
+        !oldVersion.m_optManifest.has_value() || !fnSourceMatches(oldVersion) ||
+        newVersion.m_strPackageId != strPreviewPackageId ||
+        newVersion.m_u64Version != u64PreviewVersion || newVersion.m_strState != "PUBLISHED" ||
+        newVersion.m_strDeletedAt.has_value() ||
+        newVersion.m_strManifestDigest != strNewManifestDigest ||
+        !newVersion.m_optManifest.has_value() || !fnSourceMatches(newVersion) ||
+        strSourcePackageId != strPackageId) {
+        return applyResult(false, "preview_rebind_conflict", "预览版本元数据不符合重绑条件",
+                           Json::object());
+    }
+    // 3) 索引 Blob 必须与两个版本的 Manifest 一一绑定；对象摘要/提交态只查元数据。
+    if (previewIndexBlobIdOfVersion(oldVersion) != strExpectedIndexBlobId ||
+        previewIndexBlobIdOfVersion(newVersion) != strNewIndexBlobId) {
+        return applyResult(false, "preview_rebind_conflict", "预览索引 Blob 与 Manifest 不绑定",
+                           Json::object());
+    }
+    std::string strObjectError;
+    if (!metadataObjectMatches(*m_meta, strProjectId, strExpectedIndexBlobId,
+                               strOldIndexSha256, strObjectError) ||
+        !metadataObjectMatches(*m_meta, strProjectId, strNewIndexBlobId, strNewIndexSha256,
+                               strObjectError)) {
+        return applyResult(false, "preview_rebind_conflict", strObjectError, Json::object());
+    }
+    // 4) 新版本引用的每个相机视频对象都必须已提交且属于本项目（不读取正文）。
+    const auto iterEntries = newVersion.m_optManifest->find("entries");
+    if (iterEntries == newVersion.m_optManifest->end() || !iterEntries->is_array()) {
+        return applyResult(false, "invalid_manifest", "预览 Manifest 缺少 entries",
+                           Json::object());
+    }
+    for (const Json &jsEntry : *iterEntries) {
+        const std::string strPath = stringOrEmpty(jsEntry, "path");
+        const std::string strRole = stringOrEmpty(jsEntry, "role");
+        if (strRole != "auxiliary" || strPath.rfind("previews/episodes/", 0) != 0 ||
+            !strPath.ends_with(".mp4")) {
+            continue;
+        }
+        const std::string strEntrySha = stringOrEmpty(jsEntry, "sha256");
+        if (!metadataObjectMatches(*m_meta, strProjectId, stringOrEmpty(jsEntry, "blob_id"),
+                                   strEntrySha, strObjectError)) {
+            return applyResult(false, "preview_rebind_conflict", strObjectError,
+                               Json::object());
+        }
+    }
+    // 5) 只克隆工作区并覆盖预览身份/更新时间/修订号；来源、raw、任务与其它字段原样保留。
+    AnnotationWorkspaceRecord updated = workspace;
+    if (workspace.m_u64PrepRevision == std::numeric_limits<uint64_t>::max()) {
+        return applyResult(false, "invalid_state", "工作区修订号已耗尽", Json::object());
+    }
+    updated.m_strPreviewPackageId = strPreviewPackageId;
+    updated.m_u64PreviewVersion = u64PreviewVersion;
+    updated.m_strIndexBlobId = strNewIndexBlobId;
+    updated.i64UpdatedAtMs = i64NowMs;
+    updated.m_u64PrepRevision = workspace.m_u64PrepRevision + 1;
+    std::vector<MetaState::RawWrite> vWrites;
+    vWrites.push_back(MetaState::rawPut(MetaState::cfMeta(),
+                                        keyAnnotationWorkspace(strProjectId, strPackageId),
+                                        encodeAnnotationWorkspace(updated)));
+    if (!m_meta->applyBatch(vWrites)) {
+        return applyStorageFailureResult("预览重绑落盘失败");
+    }
+    return applyResult(true, "ok", "",
+                       Json{{"state", "READY"},
+                            {"preview_package_id", updated.m_strPreviewPackageId},
+                            {"preview_version", updated.m_u64PreviewVersion},
+                            {"index_blob_id", updated.m_strIndexBlobId},
+                            {"prep_revision", updated.m_u64PrepRevision},
+                            {"updated_at_ms", updated.i64UpdatedAtMs}});
 }
 
 // 历史 op（cv=1）的准备工作区，不核验来源 raw 摘要与当前发布头是否一致。
@@ -438,6 +706,13 @@ std::string DistributedEngine::applyPutAnnotationDraft(const Json &jsCmd) {
     }
     AnnotationEpisodeRecord current =
         decodeAnnotationEpisode(*optExisting).value_or(AnnotationEpisodeRecord());
+    // 含 AI 来源的草稿只能经 cv30 的专用路径演进。当前版本尚未实现普通 PUT/撤销/正式提交
+    // 的来源回写，允许旧路径覆盖会丢失 ai_sources（且无法把人工改动与来源对齐），因此
+    // 只对**受影响的草稿** fail-closed；无来源的既有草稿保存路径保持不变。
+    if (!current.m_strAiSourcesJson.empty()) {
+        return applyResult(false, "ai_provenance_required",
+                           "该草稿含 AI 来源，当前版本不支持普通草稿保存", Json::object());
+    }
     // 租约过期或令牌不符。
     if (current.m_strLeaseTokenDigest != strLeaseDigest || current.i64LeaseExpiresMs <= i64Now) {
         return applyResult(false, "lease_conflict", "租约已过期或被其他用户接管", Json::object());
@@ -461,6 +736,868 @@ std::string DistributedEngine::applyPutAnnotationDraft(const Json &jsCmd) {
         return applyStorageFailureResult("草稿落盘失败");
     }
     return applyResult(true, "ok", "", {{"episode_json", encodeAnnotationEpisode(current)}});
+}
+
+// AI 幂等/身份字段的严格读取：避免 `Json::value` 在类型不符时抛异常把 apply 变成
+// fail-stop；任何缺失/类型错误都按 invalid_request 拒绝，不给畸形命令留旁路。
+namespace {
+bool readAiImportString(const Json &jsCommand, const char *szKey, std::string &strOut) {
+    const auto iter = jsCommand.find(szKey);
+    if (iter == jsCommand.end() || !iter->is_string()) return false;
+    strOut = iter->get<std::string>();
+    return true;
+}
+bool readAiImportU64(const Json &jsCommand, const char *szKey, uint64_t &u64Out) {
+    const auto iter = jsCommand.find(szKey);
+    if (iter == jsCommand.end()) return false;
+    if (iter->is_number_unsigned()) {
+        u64Out = iter->get<uint64_t>();
+        return true;
+    }
+    if (iter->is_number_integer()) {
+        const int64_t i64Value = iter->get<int64_t>();
+        if (i64Value < 0) return false;
+        u64Out = static_cast<uint64_t>(i64Value);
+        return true;
+    }
+    return false;
+}
+bool readAiImportI64(const Json &jsCommand, const char *szKey, int64_t &i64Out) {
+    const auto iter = jsCommand.find(szKey);
+    if (iter == jsCommand.end()) return false;
+    if (iter->is_number_integer()) {
+        i64Out = iter->get<int64_t>();
+        return true;
+    }
+    if (iter->is_number_unsigned()) {
+        const uint64_t u64Value = iter->get<uint64_t>();
+        if (u64Value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        i64Out = static_cast<int64_t>(u64Value);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+namespace {
+// 复核来源冻结基准仍是当前提交基准：标签 revision 与当前流程的 submission/annotation
+// digest。不读取短生命周期 AI 任务/结果，因此在任务 TTL 后仍可保存/读取。
+bool aiSourceBaselineMatchesCurrent(MetaState &meta, const std::string &strProjectId,
+                                    const std::string &strPackageId, uint64_t u64EpisodeIndex,
+                                    const Json &jsBaseline, std::string &strCode,
+                                    std::string &strMessage) {
+    const auto optLabels =
+        meta.getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
+    if (!optLabels.has_value()) {
+        strCode = "ai_stale";
+        strMessage = "标签集不存在";
+        return false;
+    }
+    const auto optLabelSet = decodeAnnotationLabels(*optLabels);
+    if (!optLabelSet.has_value()) {
+        strCode = "database_unavailable";
+        strMessage = "标签集记录损坏";
+        return false;
+    }
+    uint64_t u64LabelRevision = 0;
+    if (!readAiImportU64(jsBaseline, "label_revision", u64LabelRevision)) {
+        strCode = "ai_provenance_invalid_source";
+        strMessage = "baseline_target.label_revision 非法";
+        return false;
+    }
+    if (u64LabelRevision != optLabelSet->m_u64Revision) {
+        strCode = "ai_stale";
+        strMessage = "标签 revision 已变化";
+        return false;
+    }
+    const auto iterSubmission = jsBaseline.find("base_submission_id");
+    const auto iterDigest = jsBaseline.find("base_annotation_digest");
+    if (iterSubmission == jsBaseline.end() || iterDigest == jsBaseline.end()) {
+        strCode = "ai_provenance_invalid_source";
+        strMessage = "baseline_target 缺少提交基准";
+        return false;
+    }
+    Json jsFlow;
+    try {
+        jsFlow = workflow::read(meta, workflow::key(strProjectId, strPackageId, u64EpisodeIndex));
+    } catch (const std::exception &) {
+        strCode = "database_unavailable";
+        strMessage = "标注流转记录损坏";
+        return false;
+    }
+    const std::string strFlowSubmission = jsFlow.value("submission_id", std::string());
+    const std::string strFlowDigest = jsFlow.value("annotation_digest", std::string());
+    if (iterSubmission->is_null()) {
+        if (!strFlowSubmission.empty()) {
+            strCode = "ai_stale";
+            strMessage = "任务无基准但当前已有正式提交";
+            return false;
+        }
+        return true;
+    }
+    if (!iterSubmission->is_string() || !iterDigest->is_string()) {
+        strCode = "ai_provenance_invalid_source";
+        strMessage = "baseline_target 提交基准类型非法";
+        return false;
+    }
+    if (iterSubmission->get<std::string>() != strFlowSubmission ||
+        iterDigest->get<std::string>() != strFlowDigest) {
+        strCode = "ai_stale";
+        strMessage = "标注基准已变化";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+// 供 Leader 提交预检复用同一基准判据（定义在本 TU 的匿名 helper）：不读取 AI 任务，
+// 只比较当前标签 revision 与流程 submission/digest。
+bool aiSourceBaselineMatchesCurrentForSubmit(MetaState &meta, const std::string &strProjectId,
+                                             const std::string &strPackageId,
+                                             uint64_t u64EpisodeIndex,
+                                             const Json &jsBaseline, std::string &strCode,
+                                             std::string &strMessage) {
+    return aiSourceBaselineMatchesCurrent(meta, strProjectId, strPackageId, u64EpisodeIndex,
+                                          jsBaseline, strCode, strMessage);
+}
+
+namespace {
+// cv33 生产导入：apply 重新评估当前批准与同一任务持久绑定，先于幂等回放与任何草稿写。
+// 不读取客户端自报批准，也不回退到旧全局门/测试夹具。
+bool aiProductionImportBindingValid(MetaState &meta, const std::string &strProjectId,
+                                    const std::string &strTaskId, int64_t i64NowMs,
+                                    std::string &strCode, std::string &strMessage) {
+    if (i64NowMs <= 0) {
+        strCode = "ai_disabled";
+        strMessage = "缺少可信服务端时间";
+        return false;
+    }
+    const ai::AiProjectActivationEvaluation evaluation =
+        ai::evaluateProjectAiActivation(meta, strProjectId, i64NowMs);
+    if (!evaluation.m_bAllowed) {
+        strCode = "ai_disabled";
+        strMessage = "项目生产 AI 外发未批准";
+        return false;
+    }
+    const auto optBinding = meta.getGeneric(
+        MetaState::cfMeta(),
+        "ai/task-prod/" + encodeSegment(strProjectId) + "/" + strTaskId);
+    if (!optBinding.has_value()) {
+        strCode = "ai_disabled";
+        strMessage = "任务缺少生产批准绑定";
+        return false;
+    }
+    try {
+        const Json jsBinding = parseJsonStrict(*optBinding, "ai production binding");
+        if (!jsBinding.is_object() ||
+            jsBinding.value("schema", std::string()) !=
+                "sp_ai_production_task_binding_v1" ||
+            jsBinding.value("project_id", std::string()) != strProjectId ||
+            jsBinding.value("task_id", std::string()) != strTaskId ||
+            jsBinding.value("policy_digest", std::string()) != evaluation.m_strPolicyDigest ||
+            jsBinding.value("authorization_generation", std::string()) !=
+                evaluation.m_record.m_strAuthorizationGeneration) {
+            strCode = "ai_stale";
+            strMessage = "任务批准策略或授权代际已变化";
+            return false;
+        }
+    } catch (const std::exception &) {
+        strCode = "ai_disabled";
+        strMessage = "任务生产批准绑定损坏";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+// AI 候选写入草稿的 apply（cv30，`ai_annotation_import_v1`）。
+//
+// 关键不变量：
+//   - 只读复制状态：任务/窗口/成功结果由 MetaState 的 AI store 读取；候选事件、确定性
+//     event_id、来源快照都由服务端从**已持久化成功结果**解析，不接受客户端自带事件正文。
+//   - 同批写入：草稿事件、草稿级 ai_sources 与幂等记录在同一次 applyBatch 落盘；任一失败
+//     整批不写（包括不递增 draft_revision）。
+//   - 只追加：不替换既有事件；同 suggestion 同内容重放返回既有映射，异内容整批冲突。
+//   - 含来源的草稿随后被普通 PUT/submit 拒绝（见 applyPutAnnotationDraft /
+//     applySubmitAnnotationEpisode），避免旧路径覆盖或清空来源。
+std::string DistributedEngine::applyAiAnnotationImport(const Json &jsCmd) {
+    std::string strProjectId;
+    std::string strPackageId;
+    std::string strLeaseDigest;
+    std::string strTaskId;
+    std::string strActorId;
+    std::string strSessionDigest;
+    uint64_t u64EpisodeIndex = 0;
+    uint64_t u64ExpectedRevision = 0;
+    uint64_t u64MaxEvents = 0;
+    uint64_t u64MaxNoteBytes = 0;
+    uint64_t u64MaxDraftBytes = 0;
+    uint64_t u64DurationUs = 0;
+    int64_t i64Now = 0;
+    if (!readAiImportString(jsCmd, "project_id", strProjectId) ||
+        !readAiImportString(jsCmd, "package_id", strPackageId) ||
+        !readAiImportU64(jsCmd, "episode_index", u64EpisodeIndex) ||
+        !readAiImportString(jsCmd, "lease_digest", strLeaseDigest) ||
+        !readAiImportU64(jsCmd, "expected_revision", u64ExpectedRevision) ||
+        !readAiImportString(jsCmd, "task_id", strTaskId) ||
+        !readAiImportI64(jsCmd, "now_ms", i64Now) ||
+        !readAiImportU64(jsCmd, "max_events", u64MaxEvents) ||
+        !readAiImportU64(jsCmd, "max_note_bytes", u64MaxNoteBytes) ||
+        !readAiImportU64(jsCmd, "max_draft_bytes", u64MaxDraftBytes) ||
+        !readAiImportU64(jsCmd, "episode_duration_us", u64DurationUs) ||
+        !readAiImportString(jsCmd, "actor_id", strActorId) ||
+        !readAiImportString(jsCmd, "session_digest", strSessionDigest)) {
+        return applyResult(false, "invalid_request", "AI 导入字段缺失或类型非法",
+                           Json::object());
+    }
+    if (strProjectId.empty() || strPackageId.empty() || !ai::isAiStoreId(strTaskId) ||
+        !ai::isAiStoreDigest(strLeaseDigest) || i64Now <= 0 || u64MaxEvents == 0 ||
+        u64MaxNoteBytes == 0 || u64MaxDraftBytes == 0 || strActorId.empty() ||
+        strSessionDigest.empty()) {
+        return applyResult(false, "invalid_request", "AI 导入身份或限额字段非法",
+                           Json::object());
+    }
+    const bool bProductionImport =
+        stringOrEmpty(jsCmd, "op") == "ai_annotation_import_prod_v1";
+    if (bProductionImport) {
+        std::string strBindingCode;
+        std::string strBindingMessage;
+        if (!aiProductionImportBindingValid(*m_meta, strProjectId, strTaskId, i64Now,
+                                            strBindingCode, strBindingMessage)) {
+            return applyResult(false, strBindingCode, strBindingMessage, Json::object());
+        }
+    }
+    const auto iterSuggestions = jsCmd.find("suggestion_ids");
+    if (iterSuggestions == jsCmd.end() || !iterSuggestions->is_array() ||
+        iterSuggestions->empty() || iterSuggestions->size() > 100) {
+        return applyResult(false, "invalid_request", "suggestion_ids 必须为 1..100 条",
+                           Json::object());
+    }
+    std::vector<std::string> vSuggestionIds;
+    std::set<std::string> setSuggestionIds;
+    for (const Json &jsId : *iterSuggestions) {
+        if (!jsId.is_string()) {
+            return applyResult(false, "invalid_request", "suggestion_id 必须是字符串",
+                               Json::object());
+        }
+        const std::string strId = jsId.get<std::string>();
+        if (!ai::isAiStoreId(strId) || !setSuggestionIds.insert(strId).second) {
+            return applyResult(false, "invalid_request",
+                               "suggestion_id 必须是唯一 32 位小写十六进制", Json::object());
+        }
+        vSuggestionIds.push_back(strId);
+    }
+    const auto optEpisode = m_meta->getGeneric(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProjectId, strPackageId, u64EpisodeIndex));
+    if (!optEpisode.has_value()) {
+        return applyResult(false, "lease_conflict", "尚未领取该 episode", Json::object());
+    }
+    const auto optEpisodeRecord = decodeAnnotationEpisode(*optEpisode);
+    if (!optEpisodeRecord.has_value()) {
+        return applyStorageFailureResult("标注草稿记录损坏");
+    }
+    AnnotationEpisodeRecord episode = *optEpisodeRecord;
+    // 必须是一份当前、标注用途、未过期的租约；令牌摘要精确匹配，操作者必须是租约持有者。
+    // 到期时刻必须为正值且严格晚于命令时间：0/负值不再被当成“无到期”。
+    if (episode.m_strLeaseTokenDigest != strLeaseDigest ||
+        episode.m_strLeasePurpose != "annotation" || episode.i64LeaseExpiresMs <= i64Now ||
+        episode.m_strLeaseUserId != strActorId) {
+        return applyResult(false, "lease_conflict",
+                           "租约已过期、用途/持有者不符或被接管", Json::object());
+    }
+    // 不论工作流开关是否启用，都按可信会话复核 annotation.edit：导入会新增草稿事实，
+    // 不能因为旧流程未开启就跳过撤权竞态检查。
+    if (!workflowActorAllowed(strProjectId, strActorId, strSessionDigest, "annotation.edit",
+                              i64Now)) {
+        return applyResult(false, "forbidden", "标注权限或登录已改变", Json::object());
+    }
+    // 幂等回放只允许在当前租约/操作者复核之后进行；响应含完整草稿，不能先于鉴权返回。
+    // 同 key 异正文仍冲突；同 key 同正文且当前租约/身份仍有效时回放原事实，不因原始
+    // 请求的 expected_revision 已前进而误判 draft_conflict。
+    if (idempotencyConflict(*m_meta, jsCmd)) {
+        return applyResult(false, "idempotency_conflict", "同一幂等键的请求内容不同",
+                           Json::object());
+    }
+    if (const auto optReplay = idempotentReplay(*m_meta, jsCmd); optReplay.has_value()) {
+        return applyResult(true, "ok", "", *optReplay);
+    }
+    if (workflow::enabled(*m_meta)) {
+        const Json jsFlow =
+            workflow::read(*m_meta, workflow::key(strProjectId, strPackageId, u64EpisodeIndex));
+        const std::string strState = jsFlow.value("state", "UNSUBMITTED");
+        if (strState != "UNSUBMITTED" && strState != "RETURNED" && strState != "APPROVED") {
+            return applyResult(false, "invalid_state", "当前阶段不能修改标注", Json::object());
+        }
+    }
+    if (episode.m_u64DraftRevision != u64ExpectedRevision) {
+        return applyResult(false, "draft_conflict", "草稿修订号不一致", Json::object());
+    }
+
+    // 从复制状态解析权威任务/窗口/成功结果。
+    ai::MetaStateAiTaskStoreIo io(*m_meta);
+    const ai::AiTaskReadResult taskRead = ai::getAiTask(io, strProjectId, strTaskId);
+    if (!taskRead.m_bOk) {
+        return applyStorageFailureResult("AI 任务读取失败");
+    }
+    if (!taskRead.m_bFound) {
+        return applyResult(false, "not_found", "AI 任务不存在", Json::object());
+    }
+    const ai::AiTaskSnapshot &task = taskRead.m_task;
+    if (task.m_eKind != ai::AiTaskKind::kAnnotationCandidate ||
+        (task.m_eState != ai::AiTaskState::kRunning &&
+         task.m_eState != ai::AiTaskState::kSucceeded)) {
+        return applyResult(false, "ai_invalid_state", "任务不是可导入的标注候选",
+                           Json::object());
+    }
+    if (task.m_source.m_strPackageId != strPackageId ||
+        task.m_strEpisodeId != std::to_string(u64EpisodeIndex)) {
+        return applyResult(false, "ai_stale", "任务来源包或集与请求不符", Json::object());
+    }
+    const ai::AiWindowReadResult windowRead =
+        ai::getAiWindow(io, strProjectId, strTaskId, task.m_strWindowId);
+    if (!windowRead.m_bOk) {
+        return applyStorageFailureResult("AI 窗口读取失败");
+    }
+    if (!windowRead.m_bFound ||
+        windowRead.m_window.m_eState != ai::AiWindowState::kSucceeded) {
+        return applyResult(false, "ai_invalid_state", "任务窗口尚无成功结果", Json::object());
+    }
+    const ai::AiWindowResultRead resultRead =
+        ai::getAiWindowResult(io, strProjectId, strTaskId, task.m_strWindowId);
+    if (!resultRead.m_bOk) {
+        return applyStorageFailureResult("AI 成功结果读取失败");
+    }
+    if (!resultRead.m_bFound || !resultRead.m_result.m_jsProjection.is_array()) {
+        return applyResult(false, "ai_invalid_state", "任务成功结果不可用", Json::object());
+    }
+    const ai::AiWindowStoredResult &storedResult = resultRead.m_result;
+    if (storedResult.m_strProjectId != strProjectId ||
+        storedResult.m_strTaskId != strTaskId ||
+        storedResult.m_strWindowId != task.m_strWindowId ||
+        !ai::isAiStoreDigest(storedResult.m_strResultDigest)) {
+        return applyResult(false, "ai_invalid_state", "成功结果身份不一致", Json::object());
+    }
+    // 与 aiGetTaskResult 共用同一套冻结上下文判据：配置 revision/digest、源固定版本、
+    // 标注基准流转、标签 revision。任一不满足即 ai_stale（读取失败另报 503）。
+    std::string strContextCode;
+    std::string strContextMessage;
+    if (!verifyAiFrozenTaskContextForImport(*m_meta, task, strContextCode, strContextMessage)) {
+        if (strContextCode == "database_unavailable") {
+            return applyStorageFailureResult(strContextMessage);
+        }
+        return applyResult(false, "ai_stale", strContextMessage, Json::object());
+    }
+    // 冻结描述符存在时额外核对输入映射指纹仍与当前工作区一致；旧任务没有描述符则跳过
+    // （不重建/不补造）。
+    if (task.m_optFrozenDescriptor.has_value()) {
+        const ai::AiFrozenExecutionDescriptor &descriptor = *task.m_optFrozenDescriptor;
+        const auto optWorkspace =
+            m_meta->getGeneric(MetaState::cfMeta(),
+                               keyAnnotationWorkspace(strProjectId, strPackageId));
+        if (!optWorkspace.has_value()) {
+            return applyResult(false, "ai_stale", "标注工作区不存在", Json::object());
+        }
+        const auto optWorkspaceRecord = decodeAnnotationWorkspace(*optWorkspace);
+        if (!optWorkspaceRecord.has_value()) {
+            return applyStorageFailureResult("标注工作区记录损坏");
+        }
+        if (descriptor.m_strWorkspaceRawDigest.empty() ||
+            optWorkspaceRecord->m_strRawDigest != descriptor.m_strWorkspaceRawDigest) {
+            return applyResult(false, "ai_stale", "输入映射已变化", Json::object());
+        }
+    }
+    // 当前标签：revision 已由冻结上下文判据锁定；这里再确认引用标签仍存在且启用。
+    const auto optLabels =
+        m_meta->getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
+    if (!optLabels.has_value()) {
+        return applyResult(false, "ai_stale", "标签集不存在", Json::object());
+    }
+    const auto optLabelSet = decodeAnnotationLabels(*optLabels);
+    if (!optLabelSet.has_value()) {
+        return applyStorageFailureResult("标签集记录损坏");
+    }
+    std::set<std::string> setActiveLabels;
+    for (const AnnotationLabel &label : optLabelSet->m_vLabels) {
+        if (label.m_bActive) setActiveLabels.insert(label.m_strLabelId);
+    }
+
+    // 现有草稿事件与来源。
+    Json jsEvents = Json::array();
+    if (!episode.m_strDraftJson.empty()) {
+        try {
+            jsEvents = parseJsonStrict(episode.m_strDraftJson, "草稿");
+        } catch (const std::exception &) {
+            return applyStorageFailureResult("草稿记录损坏");
+        }
+        if (!jsEvents.is_array()) {
+            return applyStorageFailureResult("草稿记录不是数组");
+        }
+    }
+    Json jsSources = Json::array();
+    if (!episode.m_strAiSourcesJson.empty()) {
+        try {
+            jsSources = parseJsonStrict(episode.m_strAiSourcesJson, "AI 来源");
+        } catch (const std::exception &) {
+            return applyStorageFailureResult("AI 来源记录损坏");
+        }
+        if (!jsSources.is_array()) {
+            return applyStorageFailureResult("AI 来源记录不是数组");
+        }
+    }
+    std::map<std::string, std::size_t> mapSourceByEvent;
+    std::map<std::string, std::size_t> mapSourceBySuggestion;
+    for (std::size_t nIndex = 0; nIndex < jsSources.size(); ++nIndex) {
+        const Json &jsSource = jsSources[nIndex];
+        if (!jsSource.is_object()) {
+            return applyStorageFailureResult("AI 来源条目损坏");
+        }
+        const std::string strEvent = stringOrEmpty(jsSource, "event_id");
+        const std::string strSuggestion = stringOrEmpty(jsSource, "suggestion_id");
+        if (strEvent.empty() || strSuggestion.empty()) {
+            return applyStorageFailureResult("AI 来源条目缺少身份");
+        }
+        mapSourceByEvent[strEvent] = nIndex;
+        mapSourceBySuggestion[strSuggestion] = nIndex;
+    }
+    std::map<std::string, std::size_t> mapEventIndex;
+    for (std::size_t nIndex = 0; nIndex < jsEvents.size(); ++nIndex) {
+        const Json &jsEvent = jsEvents[nIndex];
+        if (!jsEvent.is_object()) {
+            return applyStorageFailureResult("草稿事件损坏");
+        }
+        const std::string strEventId = stringOrEmpty(jsEvent, "event_id");
+        if (strEventId.empty()) {
+            return applyStorageFailureResult("草稿事件缺少 event_id");
+        }
+        mapEventIndex[strEventId] = nIndex;
+    }
+    const Json jsBaseline = {
+        {"base_submission_id",
+         task.m_target.m_annotation.m_optBaseSubmissionId.has_value()
+             ? Json(*task.m_target.m_annotation.m_optBaseSubmissionId)
+             : Json(nullptr)},
+        {"base_annotation_digest",
+         task.m_target.m_annotation.m_optBaseAnnotationDigest.has_value()
+             ? Json(*task.m_target.m_annotation.m_optBaseAnnotationDigest)
+             : Json(nullptr)},
+        {"label_revision", task.m_target.m_annotation.m_u64LabelRevision}};
+
+    Json jsImportedIds = Json::array();
+    std::set<std::string> setTouchedEventIds;
+    for (const std::string &strSuggestionId : vSuggestionIds) {
+        const Json *pItem = nullptr;
+        for (const Json &jsItem : storedResult.m_jsProjection) {
+            if (jsItem.is_object() &&
+                stringOrEmpty(jsItem, "suggestion_id") == strSuggestionId) {
+                pItem = &jsItem;
+                break;
+            }
+        }
+        if (pItem == nullptr) {
+            return applyResult(false, "ai_suggestion_not_found",
+                               "候选不在成功结果的权威投影中", Json::object());
+        }
+        const Json &jsItem = *pItem;
+        const std::string strKind = stringOrEmpty(jsItem, "kind");
+        const std::string strLabelId = stringOrEmpty(jsItem, "label_id");
+        if (strKind != "interval" && strKind != "point") {
+            return applyResult(false, "ai_invalid_result", "候选 kind 非法", Json::object());
+        }
+        if (strLabelId.empty() || !setActiveLabels.contains(strLabelId)) {
+            return applyResult(false, "ai_stale", "候选引用的标签已停用或不存在",
+                               Json::object());
+        }
+        if (jsItem.value("edge_truncated", false)) {
+            // 首版不提供边缘确认字段：截断候选必须人工重新生成，不能静默当作完整事件。
+            return applyResult(false, "ai_edge_confirmation_required",
+                               "候选边缘被截断，需人工确认后重新生成", Json::object());
+        }
+        const auto iterStart = jsItem.find("start_us");
+        const auto iterEnd = jsItem.find("end_us");
+        if (iterStart == jsItem.end() || iterEnd == jsItem.end() ||
+            !iterStart->is_number_unsigned() || !iterEnd->is_number_unsigned()) {
+            return applyResult(false, "ai_invalid_result", "候选缺少合法时间", Json::object());
+        }
+        const uint64_t u64Start = iterStart->get<uint64_t>();
+        const uint64_t u64End = iterEnd->get<uint64_t>();
+        if (u64Start < task.m_u64StartUs || u64End > task.m_u64EndUs ||
+            (strKind == "interval" && u64Start >= u64End) ||
+            (strKind == "point" && u64Start != u64End)) {
+            return applyResult(false, "ai_invalid_result", "候选时间不在窗口内或形状非法",
+                               Json::object());
+        }
+        Json jsAttrs = Json::object();
+        const Json jsModelAttrs = jsItem.value("attrs", Json::object());
+        if (jsModelAttrs.is_object()) {
+            if (jsModelAttrs.contains("arm") && jsModelAttrs["arm"].is_string() &&
+                !jsModelAttrs["arm"].get<std::string>().empty()) {
+                jsAttrs["arm"] = jsModelAttrs["arm"];
+            }
+            if (jsModelAttrs.contains("object_id") && jsModelAttrs["object_id"].is_string() &&
+                !jsModelAttrs["object_id"].get<std::string>().empty()) {
+                jsAttrs["object_id"] = jsModelAttrs["object_id"];
+            }
+        }
+        // 规范化来源快照：仅结构化事件字段，不含 rationale/证据/模型正文；沿用正式事件
+        // 同一归一化（null 成员省略、note 首版为空）。
+        const Json jsSourceEvent = {{"kind", strKind},
+                                    {"label_id", strLabelId},
+                                    {"start_us", u64Start},
+                                    {"end_us", u64End},
+                                    {"attrs", jsAttrs},
+                                    {"note", ""}};
+        const std::string strEventId =
+            sha256Hex(canonicalJson(Json{{"project_id", strProjectId},
+                                         {"package_id", strPackageId},
+                                         {"episode_id", task.m_strEpisodeId},
+                                         {"suggestion_id", strSuggestionId}}))
+                .substr(0, 32);
+        Json jsEvent = jsSourceEvent;
+        jsEvent["event_id"] = strEventId;
+        const std::string strSourceDigest = jsonDigest(jsSourceEvent);
+        const std::string strImportedDigest = jsonDigest(jsEvent);
+        // 生产导入：只从权威投影复制紧凑证据引用（evidence_id/sha256/time_us），
+        // 丢弃 provider 其它字段；必须非空且时间落在任务窗口内，便于结果过期后追溯帧。
+        Json jsEvidenceRefs = Json::array();
+        if (bProductionImport) {
+            const Json jsRawRefs = jsItem.value("evidence_refs", Json());
+            if (!jsRawRefs.is_array() || jsRawRefs.empty() || jsRawRefs.size() > 32) {
+                return applyResult(false, "ai_invalid_result",
+                                   "生产候选缺少有界证据引用", Json::object());
+            }
+            std::set<std::string> setEvidenceIds;
+            for (const Json &jsRef : jsRawRefs) {
+                if (!jsRef.is_object()) {
+                    return applyResult(false, "ai_invalid_result", "证据引用必须是对象",
+                                       Json::object());
+                }
+                const std::string strEvidenceId = stringOrEmpty(jsRef, "evidence_id");
+                const std::string strSha256 = stringOrEmpty(jsRef, "sha256");
+                if (!ai::isAiStoreId(strEvidenceId) || !ai::isAiStoreDigest(strSha256) ||
+                    !setEvidenceIds.insert(strEvidenceId).second) {
+                    return applyResult(false, "ai_invalid_result",
+                                       "证据引用 ID/摘要非法或重复", Json::object());
+                }
+                Json jsCompact = {{"evidence_id", strEvidenceId}, {"sha256", strSha256}};
+                if (jsRef.contains("time_us")) {
+                    if (!jsRef["time_us"].is_number_unsigned()) {
+                        return applyResult(false, "ai_invalid_result",
+                                           "证据引用 time_us 非法", Json::object());
+                    }
+                    const uint64_t u64EvTime = jsRef["time_us"].get<uint64_t>();
+                    if (u64EvTime < task.m_u64StartUs || u64EvTime > task.m_u64EndUs) {
+                        return applyResult(false, "ai_invalid_result",
+                                           "证据引用时间不在任务窗口内", Json::object());
+                    }
+                    jsCompact["time_us"] = u64EvTime;
+                }
+                jsEvidenceRefs.push_back(std::move(jsCompact));
+            }
+        }
+        bool bEventPresent = false;
+        bool bEventMatches = false;
+        const auto iterEvent = mapEventIndex.find(strEventId);
+        if (iterEvent != mapEventIndex.end()) {
+            bEventPresent = true;
+            bEventMatches = jsonDigest(jsEvents[iterEvent->second]) == strImportedDigest;
+        }
+        const bool bMapped = mapSourceByEvent.contains(strEventId);
+        if (bEventPresent && !bEventMatches) {
+            return applyResult(false, "ai_result_conflict",
+                               "确定性事件 ID 与既有草稿事件内容冲突", Json::object());
+        }
+        if (bMapped && !bEventPresent) {
+            return applyResult(false, "ai_result_conflict",
+                               "既有来源映射的事件已不在草稿中", Json::object());
+        }
+        if (bMapped) {
+            const Json &jsExisting = jsSources[mapSourceByEvent[strEventId]];
+            if (stringOrEmpty(jsExisting, "suggestion_id") != strSuggestionId ||
+                stringOrEmpty(jsExisting, "task_id") != strTaskId ||
+                stringOrEmpty(jsExisting, "window_id") != task.m_strWindowId ||
+                stringOrEmpty(jsExisting, "result_digest") != storedResult.m_strResultDigest ||
+                stringOrEmpty(jsExisting, "source_event_digest") != strSourceDigest ||
+                stringOrEmpty(jsExisting, "imported_event_digest") != strImportedDigest ||
+                (bProductionImport &&
+                 jsExisting.value("evidence_refs", Json::array()) != jsEvidenceRefs)) {
+                return applyResult(false, "ai_result_conflict",
+                                   "同一 suggestion 的既有来源与本次不一致", Json::object());
+            }
+            // 同内容重复导入：返回既有映射，不重复追加。
+            if (setTouchedEventIds.insert(strEventId).second) {
+                jsImportedIds.push_back(strSuggestionId);
+            }
+            continue;
+        }
+        const auto iterBySuggestion = mapSourceBySuggestion.find(strSuggestionId);
+        if (iterBySuggestion != mapSourceBySuggestion.end()) {
+            const std::string strMappedEvent =
+                stringOrEmpty(jsSources[iterBySuggestion->second], "event_id");
+            if (strMappedEvent != strEventId) {
+                return applyResult(false, "ai_result_conflict",
+                                   "同一 suggestion 已映射到不同事件", Json::object());
+            }
+        }
+        // 首次写入：追加事件与来源，或对“同 event_id 同内容但尚无来源”的既有事件补映射。
+        if (!bEventPresent) {
+            mapEventIndex[strEventId] = jsEvents.size();
+            jsEvents.push_back(jsEvent);
+        }
+        Json jsSourceEntry = {{"event_id", strEventId},
+                              {"task_id", strTaskId},
+                              {"window_id", task.m_strWindowId},
+                              {"suggestion_id", strSuggestionId},
+                              {"result_digest", storedResult.m_strResultDigest},
+                              {"source_event", jsSourceEvent},
+                              {"source_event_digest", strSourceDigest},
+                              {"imported_event_digest", strImportedDigest},
+                              {"import_action", "ACCEPT"},
+                              {"reason", ""},
+                              {"edge_confirmed", false},
+                              {"baseline_target", jsBaseline}};
+        if (bProductionImport) {
+            jsSourceEntry["evidence_refs"] = jsEvidenceRefs;
+        }
+        jsSources.push_back(std::move(jsSourceEntry));
+        mapSourceBySuggestion[strSuggestionId] = jsSources.size() - 1;
+        if (setTouchedEventIds.insert(strEventId).second) {
+            jsImportedIds.push_back(strSuggestionId);
+        }
+    }
+    // 合并后仍受既有草稿限额约束。
+    std::string strValidationError;
+    if (!validateAnnotationEvents(jsEvents, u64DurationUs, static_cast<int>(u64MaxEvents),
+                                  static_cast<std::size_t>(u64MaxNoteBytes),
+                                  strValidationError)) {
+        return applyResult(false, "ai_invalid_result", strValidationError, Json::object());
+    }
+    const std::string strDraftJson = dumpJson(jsEvents);
+    if (strDraftJson.size() > u64MaxDraftBytes) {
+        return applyResult(false, "draft_too_large", "合并后的草稿超过上限",
+                           Json{{"actual_bytes", strDraftJson.size()},
+                                {"limit_bytes", u64MaxDraftBytes}});
+    }
+    const std::string strSourcesJson = dumpJson(jsSources);
+    // 来源与事件一一对应，仍给独立上界：防止未来编辑路径让来源记录无限增长。
+    if (strSourcesJson.size() > u64MaxDraftBytes) {
+        return applyResult(false, "draft_too_large", "AI 来源记录超过上限",
+                           Json{{"actual_bytes", strSourcesJson.size()},
+                                {"limit_bytes", u64MaxDraftBytes}});
+    }
+    episode.m_strDraftJson = strDraftJson;
+    episode.m_strAiSourcesJson = strSourcesJson;
+    episode.m_u64DraftRevision = episode.m_u64DraftRevision + 1;
+    episode.i64DraftSavedAtMs = i64Now;
+    const Json jsResponse = {{"draft_revision", episode.m_u64DraftRevision},
+                             {"events", jsEvents},
+                             {"ai_sources", jsSources},
+                             {"imported_ids", jsImportedIds}};
+    std::vector<MetaState::RawWrite> vWrites;
+    vWrites.push_back(MetaState::rawPut(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProjectId, strPackageId, u64EpisodeIndex),
+        encodeAnnotationEpisode(episode)));
+    appendIdempotencyWrite(vWrites, jsCmd, dumpJson(jsResponse));
+    if (!m_meta->applyBatch(vWrites)) {
+        return applyStorageFailureResult("AI 导入落盘失败");
+    }
+    return applyResult(true, "ok", "", jsResponse);
+}
+
+// 带来源的草稿保存（cv31，`put_annotation_draft_ai`）。
+//
+// - 只用于已持久化 ai_sources 的草稿；非 AI 草稿继续走旧 `put_annotation_draft`。
+// - 客户端只能提交事件与 closed `ai_edit_reasons`；来源由服务端读取并用纯对账器维护。
+// - 与旧草稿保存相同的租约/修订/限额检查，外加无条件权限复核与基准复核。
+std::string DistributedEngine::applyPutAnnotationDraftAi(const Json &jsCmd) {
+    std::string strProjectId;
+    std::string strPackageId;
+    std::string strLeaseDigest;
+    std::string strEventsJson;
+    std::string strEpisodeJson;
+    std::string strEditReasonsJson;
+    std::string strActorId;
+    std::string strSessionDigest;
+    uint64_t u64EpisodeIndex = 0;
+    uint64_t u64ExpectedRevision = 0;
+    uint64_t u64MaxEvents = 0;
+    uint64_t u64MaxNoteBytes = 0;
+    uint64_t u64MaxDraftBytes = 0;
+    uint64_t u64DurationUs = 0;
+    int64_t i64Now = 0;
+    if (!readAiImportString(jsCmd, "project_id", strProjectId) ||
+        !readAiImportString(jsCmd, "package_id", strPackageId) ||
+        !readAiImportU64(jsCmd, "episode_index", u64EpisodeIndex) ||
+        !readAiImportString(jsCmd, "lease_digest", strLeaseDigest) ||
+        !readAiImportU64(jsCmd, "expected_revision", u64ExpectedRevision) ||
+        !readAiImportString(jsCmd, "events_json", strEventsJson) ||
+        !readAiImportString(jsCmd, "episode_json", strEpisodeJson) ||
+        !readAiImportString(jsCmd, "ai_edit_reasons_json", strEditReasonsJson) ||
+        !readAiImportU64(jsCmd, "max_events", u64MaxEvents) ||
+        !readAiImportU64(jsCmd, "max_note_bytes", u64MaxNoteBytes) ||
+        !readAiImportU64(jsCmd, "max_draft_bytes", u64MaxDraftBytes) ||
+        !readAiImportU64(jsCmd, "episode_duration_us", u64DurationUs) ||
+        !readAiImportI64(jsCmd, "now_ms", i64Now) ||
+        !readAiImportString(jsCmd, "actor_id", strActorId) ||
+        !readAiImportString(jsCmd, "session_digest", strSessionDigest)) {
+        return applyResult(false, "invalid_request", "AI 草稿保存字段缺失或类型非法",
+                           Json::object());
+    }
+    if (strProjectId.empty() || strPackageId.empty() || !ai::isAiStoreDigest(strLeaseDigest) ||
+        i64Now <= 0 || u64MaxEvents == 0 || u64MaxNoteBytes == 0 || u64MaxDraftBytes == 0 ||
+        strActorId.empty() || strSessionDigest.empty()) {
+        return applyResult(false, "invalid_request", "AI 草稿保存身份或限额字段非法",
+                           Json::object());
+    }
+    const auto optEpisode = m_meta->getGeneric(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProjectId, strPackageId, u64EpisodeIndex));
+    if (!optEpisode.has_value()) {
+        return applyResult(false, "lease_conflict", "尚未领取该 episode", Json::object());
+    }
+    const auto optEpisodeRecord = decodeAnnotationEpisode(*optEpisode);
+    if (!optEpisodeRecord.has_value()) {
+        return applyStorageFailureResult("标注草稿记录损坏");
+    }
+    AnnotationEpisodeRecord episode = *optEpisodeRecord;
+    if (episode.m_strAiSourcesJson.empty()) {
+        return applyResult(false, "ai_invalid_state", "该草稿没有 AI 来源，请使用普通保存",
+                           Json::object());
+    }
+    if (episode.m_strLeaseTokenDigest != strLeaseDigest ||
+        episode.m_strLeasePurpose != "annotation" || episode.i64LeaseExpiresMs <= i64Now ||
+        episode.m_strLeaseUserId != strActorId) {
+        return applyResult(false, "lease_conflict",
+                           "租约已过期、用途/持有者不符或被接管", Json::object());
+    }
+    if (!workflowActorAllowed(strProjectId, strActorId, strSessionDigest, "annotation.edit",
+                              i64Now)) {
+        return applyResult(false, "forbidden", "标注权限或登录已改变", Json::object());
+    }
+    if (workflow::enabled(*m_meta)) {
+        const Json jsFlow =
+            workflow::read(*m_meta, workflow::key(strProjectId, strPackageId, u64EpisodeIndex));
+        const std::string strState = jsFlow.value("state", "UNSUBMITTED");
+        if (strState != "UNSUBMITTED" && strState != "RETURNED" && strState != "APPROVED") {
+            return applyResult(false, "invalid_state", "当前阶段不能修改标注", Json::object());
+        }
+    }
+    if (episode.m_u64DraftRevision != u64ExpectedRevision) {
+        return applyResult(false, "draft_conflict", "草稿修订号不一致", Json::object());
+    }
+    Json jsEvents;
+    Json jsEditReasons;
+    try {
+        jsEvents = parseJsonStrict(strEventsJson, "草稿事件");
+        jsEditReasons = strEditReasonsJson.empty() ? Json::object()
+                                                   : parseJsonStrict(strEditReasonsJson,
+                                                                     "AI 编辑理由");
+    } catch (const std::exception &) {
+        return applyResult(false, "invalid_annotation", "草稿事件或编辑理由不可解析",
+                           Json::object());
+    }
+    if (!jsEvents.is_array()) {
+        return applyResult(false, "invalid_annotation", "草稿事件必须是数组", Json::object());
+    }
+    std::string strValidationError;
+    if (!strEpisodeJson.empty()) {
+        try {
+            const Json jsEpisodeRecord = parseJsonStrict(strEpisodeJson, "episode 记录");
+            if (!validateAnnotationEpisode(jsEpisodeRecord, u64DurationUs, strValidationError)) {
+                return applyResult(false, "invalid_annotation", strValidationError,
+                                   Json::object());
+            }
+        } catch (const std::exception &) {
+            return applyResult(false, "invalid_annotation", "episode 记录不可解析",
+                               Json::object());
+        }
+    }
+    if (!validateAnnotationEvents(jsEvents, u64DurationUs, static_cast<int>(u64MaxEvents),
+                                  static_cast<std::size_t>(u64MaxNoteBytes),
+                                  strValidationError)) {
+        return applyResult(false, "invalid_annotation", strValidationError, Json::object());
+    }
+    const std::string strDraftJson = dumpJson(jsEvents);
+    if (strDraftJson.size() > u64MaxDraftBytes) {
+        return applyResult(false, "draft_too_large", "草稿正文超过上限", Json::object());
+    }
+    Json jsSources;
+    try {
+        jsSources = parseJsonStrict(episode.m_strAiSourcesJson, "AI 来源");
+    } catch (const std::exception &) {
+        return applyStorageFailureResult("AI 来源记录损坏");
+    }
+    if (!jsSources.is_array()) {
+        return applyStorageFailureResult("AI 来源记录不是数组");
+    }
+    // 基准复核：只读当前标签 revision 与当前流程提交/摘要，不读模型任务。
+    std::set<std::string> setDraftEventIds;
+    for (const Json &jsEvent : jsEvents) {
+        if (jsEvent.is_object()) {
+            setDraftEventIds.insert(stringOrEmpty(jsEvent, "event_id"));
+        }
+    }
+    for (const Json &jsSource : jsSources) {
+        if (!jsSource.is_object() || !jsSource.contains("baseline_target")) {
+            return applyStorageFailureResult("AI 来源条目缺少基准");
+        }
+        // 事件已不在草稿中表示只是删除/保留墓碑；允许在基准过期后仍移除陈旧来源。
+        // 同一 event_id 重新出现（撤销）仍会走基准复核，避免用陈旧来源恢复。
+        if (!setDraftEventIds.contains(stringOrEmpty(jsSource, "event_id"))) {
+            continue;
+        }
+        std::string strBaselineCode;
+        std::string strBaselineMessage;
+        if (!aiSourceBaselineMatchesCurrent(*m_meta, strProjectId, strPackageId, u64EpisodeIndex,
+                                             jsSource["baseline_target"], strBaselineCode,
+                                             strBaselineMessage)) {
+            if (strBaselineCode == "database_unavailable") {
+                return applyStorageFailureResult(strBaselineMessage);
+            }
+            return applyResult(false, strBaselineCode, strBaselineMessage, Json::object());
+        }
+    }
+    const ai::AiProvenanceReconciliation reconciliation =
+        ai::reconcileAiAnnotationProvenance(jsSources, jsEvents, jsEditReasons);
+    if (reconciliation.m_eStatus != ai::AiProvenanceStatus::kOk) {
+        Json jsDetail = Json::object();
+        if (reconciliation.m_nEventIndex != ai::kAiProvenanceNoIndex) {
+            jsDetail["event_index"] = reconciliation.m_nEventIndex;
+        }
+        if (reconciliation.m_nSourceIndex != ai::kAiProvenanceNoIndex) {
+            jsDetail["source_index"] = reconciliation.m_nSourceIndex;
+        }
+        return applyResult(false, reconciliation.m_strCode, reconciliation.m_strMessage,
+                           jsDetail);
+    }
+    const std::string strSourcesJson = dumpJson(reconciliation.m_jsSources);
+    if (strSourcesJson.size() > u64MaxDraftBytes) {
+        return applyResult(false, "draft_too_large", "AI 来源记录超过上限", Json::object());
+    }
+    episode.m_strDraftJson = strDraftJson;
+    episode.m_strAiSourcesJson = strSourcesJson;
+    if (!strEpisodeJson.empty()) {
+        episode.m_strEpisodeJson = strEpisodeJson;
+    }
+    episode.m_u64DraftRevision = episode.m_u64DraftRevision + 1;
+    episode.i64DraftSavedAtMs = i64Now;
+    Json jsReviewRequired = Json::array();
+    for (const auto &[strEventId, summary] : reconciliation.m_mapEvents) {
+        if (summary.m_bReviewRequired) {
+            jsReviewRequired.push_back(strEventId);
+        }
+    }
+    const Json jsResponse = {{"draft_revision", episode.m_u64DraftRevision},
+                             {"saved_at_ms", episode.i64DraftSavedAtMs},
+                             {"events", jsEvents},
+                             {"ai_sources", reconciliation.m_jsSources},
+                             {"review_required_event_ids", jsReviewRequired}};
+    std::vector<MetaState::RawWrite> vWrites;
+    vWrites.push_back(MetaState::rawPut(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProjectId, strPackageId, u64EpisodeIndex),
+        encodeAnnotationEpisode(episode)));
+    if (!m_meta->applyBatch(vWrites)) {
+        return applyStorageFailureResult("AI 草稿落盘失败");
+    }
+    return applyResult(true, "ok", "", jsResponse);
 }
 
 // 取当前发布头中该 episode 的标注摘要。
@@ -628,6 +1765,11 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     const std::string strFingerprint = stringOrEmpty(jsCmd, "idempotency_fingerprint");
     const bool bQualityMode =
         jsCmd.value("quality_mode", std::string()) == workflow::kQualityModeAnnotatedMultimodalV1;
+    const bool bAiSubmit = stringOrEmpty(jsCmd, "op") == cmd::kSubmitAnnotationEpisodeAi;
+    Json jsAiAdoptions = Json::array();
+    Json jsAiAdoptionSources = Json::object();
+    std::string strAiSourcesDigest;
+    std::string strAiOldDigest;
     if (workflow::enabled(*m_meta) || bQualityMode) {
         if (!workflowActorAllowed(strProjectId, jsCmd.value("actor_id", ""), jsCmd.value("session_digest", ""), "annotation.edit", jsCmd.value("now_ms", int64_t{0})))
             return applyResult(false, "forbidden", "标注权限或登录已改变", Json::object());
@@ -698,7 +1840,11 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     }
     AnnotationEpisodeRecord episode =
         decodeAnnotationEpisode(*optEpRaw).value_or(AnnotationEpisodeRecord());
-    // 领取令牌与草稿修订号在 apply 内二次校验。
+    // 含 AI 来源的草稿只能走带来源采纳事务的 cv32 提交；旧提交路径继续拦截。
+    if (!episode.m_strAiSourcesJson.empty() && !bAiSubmit) {
+        return applyResult(false, "ai_provenance_required",
+                           "该草稿含 AI 来源，请使用带来源的正式提交", Json::object());
+    }
     if (episode.m_strLeaseTokenDigest != strLeaseDigest) {
         return applyResult(false, "lease_conflict", "租约令牌不匹配", Json::object());
     }
@@ -706,6 +1852,20 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     const int64_t i64Now = jsCmd.value("now_ms", int64_t{0});
     if (i64Now > 0 && episode.i64LeaseExpiresMs > 0 && episode.i64LeaseExpiresMs <= i64Now) {
         return applyResult(false, "lease_conflict", "租约已过期", Json::object());
+    }
+    if (bAiSubmit) {
+        if (episode.i64LeaseExpiresMs <= i64Now) {
+            return applyResult(false, "lease_conflict", "租约已过期", Json::object());
+        }
+        const std::string strActorId = stringOrEmpty(jsCmd, "actor_id");
+        if (episode.m_strLeaseUserId != strActorId) {
+            return applyResult(false, "forbidden", "操作者与租约持有者不符", Json::object());
+        }
+        if (!workflowActorAllowed(strProjectId, strActorId,
+                                  stringOrEmpty(jsCmd, "session_digest"), "annotation.edit",
+                                  i64Now)) {
+            return applyResult(false, "forbidden", "标注权限或登录已改变", Json::object());
+        }
     }
     // 最新版本被删除或回收后不得再提交，以 apply 内的当前状态为准。
     // 发布头为 0 表示从未发布过版本，无从判定，不做拒绝。
@@ -762,6 +1922,121 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     // apply 内不读本机配置，保证确定性。
     const std::string strPath = stringOrEmpty(jsCmd, "annotation_path");
     const std::string strLegacyPath = stringOrEmpty(jsCmd, "legacy_annotation_path");
+    if (bAiSubmit) {
+        if (episode.m_strAiSourcesJson.empty()) {
+            return applyResult(false, "ai_invalid_state", "该草稿没有 AI 来源", Json::object());
+        }
+        Json jsSources;
+        Json jsDraft;
+        Json jsEpisodeRecord = Json::object();
+        try {
+            jsSources = parseJsonStrict(episode.m_strAiSourcesJson, "AI 来源");
+            jsDraft = parseJsonStrict(episode.m_strDraftJson, "草稿事件");
+            if (!episode.m_strEpisodeJson.empty()) {
+                jsEpisodeRecord = parseJsonStrict(episode.m_strEpisodeJson, "episode 记录");
+            }
+        } catch (const std::exception &) {
+            return applyStorageFailureResult("草稿或 AI 来源记录损坏");
+        }
+        if (!jsSources.is_array() || !jsDraft.is_array()) {
+            return applyStorageFailureResult("草稿或 AI 来源记录形状非法");
+        }
+        if (jsonDigest(jsDraft) != stringOrEmpty(jsCmd, "ai_draft_digest") ||
+            jsonDigest(jsSources) != stringOrEmpty(jsCmd, "ai_sources_digest")) {
+            return applyResult(false, "ai_draft_conflict",
+                               "草稿事件或来源在提交期间已变化", Json::object());
+        }
+        strAiSourcesDigest = jsonDigest(jsSources);
+        for (const Json &jsSource : jsSources) {
+            if (!jsSource.is_object()) continue;
+            const std::string strEventId = stringOrEmpty(jsSource, "event_id");
+            if (strEventId.empty()) continue;
+            jsAiAdoptionSources[strEventId] =
+                Json{{"task_id", stringOrEmpty(jsSource, "task_id")},
+                     {"window_id", stringOrEmpty(jsSource, "window_id")},
+                     {"suggestion_id", stringOrEmpty(jsSource, "suggestion_id")},
+                     {"result_digest", stringOrEmpty(jsSource, "result_digest")},
+                     {"baseline_target", jsSource.value("baseline_target", Json::object())},
+                     {"evidence_refs", jsSource.value("evidence_refs", Json::array())}};
+        }
+        // 基准复核：只读当前标签 revision 与当前流程，不依赖 AI 任务是否存在。
+        for (const Json &jsSource : jsSources) {
+            if (!jsSource.is_object() || !jsSource.contains("baseline_target")) {
+                return applyStorageFailureResult("AI 来源条目缺少基准");
+            }
+            std::string strBaselineCode;
+            std::string strBaselineMessage;
+            if (!aiSourceBaselineMatchesCurrent(*m_meta, strProjectId, strPackageId,
+                                                 u64EpisodeIndex, jsSource["baseline_target"],
+                                                 strBaselineCode, strBaselineMessage)) {
+                if (strBaselineCode == "database_unavailable") {
+                    return applyStorageFailureResult(strBaselineMessage);
+                }
+                return applyResult(false, strBaselineCode, strBaselineMessage, Json::object());
+            }
+        }
+        const ai::AiAnnotationAdoptionDerivation derivation =
+            ai::deriveAiAnnotationAdoptions(jsSources, jsDraft);
+        if (derivation.m_eStatus != ai::AiProvenanceStatus::kOk) {
+            const std::string strCode = derivation.m_eStatus ==
+                                                ai::AiProvenanceStatus::kReasonRequired
+                                            ? std::string("ai_reason_required")
+                                            : derivation.m_strCode;
+            return applyResult(false, strCode, derivation.m_strMessage, Json::object());
+        }
+        Json jsDerived = Json::array();
+        for (const ai::AiAnnotationAdoptionDecision &decision : derivation.m_vAdoptions) {
+            jsDerived.push_back(
+                Json{{"event_id", decision.m_strEventId},
+                     {"source_event_digest", decision.m_strSourceEventDigest},
+                     {"current_event_digest", decision.m_strCurrentEventDigest},
+                     {"action", decision.m_strAction},
+                     {"reason", decision.m_strReason}});
+        }
+        Json jsCommandAdoptions;
+        try {
+            jsCommandAdoptions = parseJsonStrict(
+                stringOrEmpty(jsCmd, "ai_adoption_json"), "AI 采纳事实");
+        } catch (const std::exception &) {
+            return applyResult(false, "ai_invalid_result", "AI 采纳事实不可解析",
+                               Json::object());
+        }
+        if (!jsCommandAdoptions.is_array() || jsCommandAdoptions != jsDerived) {
+            return applyResult(false, "ai_result_conflict",
+                               "AI 采纳事实与服务端派生结果不一致", Json::object());
+        }
+        // 发布物必须与 CAS 复核过的已保存事件一致：用同一序列化代码从状态重算 JSONL，
+        // 与命令携带的 Blob 摘要/大小逐字节比对；不发布客户端替代事件。
+        const auto optLabelRaw =
+            m_meta->getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
+        if (!optLabelRaw.has_value()) {
+            return applyResult(false, "ai_stale", "标签集不存在", Json::object());
+        }
+        const auto optLabelSet = decodeAnnotationLabels(*optLabelRaw);
+        if (!optLabelSet.has_value()) {
+            return applyStorageFailureResult("标签集记录损坏");
+        }
+        std::map<std::string, std::string> mapLabelNames;
+        for (const AnnotationLabel &label : optLabelSet->m_vLabels) {
+            if (label.m_bActive) {
+                mapLabelNames[label.m_strLabelId] = label.m_strName;
+            }
+        }
+        std::string strExpectedJsonl;
+        std::string strSerializeError;
+        if (!serializeAnnotationJsonl(u64EpisodeIndex, jsEpisodeRecord, jsDraft, mapLabelNames,
+                                      strExpectedJsonl, strSerializeError)) {
+            return applyResult(false, "ai_invalid_result", strSerializeError, Json::object());
+        }
+        if (sha256Hex(strExpectedJsonl) != strNewDigest ||
+            strExpectedJsonl.size() != jsCmd.value("blob_size", uint64_t{0})) {
+            return applyResult(false, "ai_draft_conflict",
+                               "发布物与已保存草稿/事件上下文不一致", Json::object());
+        }
+        jsAiAdoptions = jsDerived;
+        strAiOldDigest = currentPublishedAnnotationDigest(strProjectId, strPackageId,
+                                                          u64EpisodeIndex, strPath, strLegacyPath);
+    }
     AnnotationReviewRecord reviewRecord;
     bool bHasReview = !strReviewJson.empty();
     std::string strOldDigest;
@@ -878,6 +2153,10 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     episode.m_u64PublishedVersion = version.m_u64Version;
     episode.m_u64DraftRevision = episode.m_u64DraftRevision + 1;
     episode.m_strDraftJson.clear();
+    if (bAiSubmit) {
+        // 采纳事实已同批落盘；草稿级来源随草稿清理，避免发布后仍把来源当未提交状态。
+        episode.m_strAiSourcesJson.clear();
+    }
     episode.m_strLeaseUserId.clear();
     episode.m_strLeaseTokenDigest.clear();
     episode.i64LeaseExpiresMs = 0;
@@ -893,6 +2172,55 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
                        {"manifest_digest", version.m_strManifestDigest},
                        {"submission_id", strSubmissionId},
                        {"published_at", *version.m_strPublishedAt}};
+    if (bAiSubmit) {
+        jsResponse["ai_adoptions"] = jsAiAdoptions;
+    }
+    // cv26 血缘：以 apply 时的复制状态为准复核功能开关。启用时必须已有 Leader 从正式
+    // JSONL 首行提取的紧凑配方；事实在此处按**实际分配**的新版本/Manifest/父版本与
+    // 已核验 Blob 摘要组装，并与业务写同批进 outbox。历史 cv7/cv10 命令不进入本段。
+    Json jsLineageOutbox = Json();
+    if (commandVersionOf(jsCmd) == cmd::kStateConsistencyCommandVersion || bAiSubmit) {
+        lineage::LineageStore lineageStore(*m_meta);
+        lineage::FeatureState lineageFeature;
+        if (!lineageStore.readFeature(lineageFeature)) {
+            return applyStorageFailureResult("血缘功能状态读取失败");
+        }
+        if (lineageFeature.m_bEnabled) {
+            const Json jsRecipe = jsCmd.value("lineage_recipe", Json());
+            if (!jsRecipe.is_object()) {
+                return applyResult(false, "invalid_annotation",
+                                   "血缘投影配方缺失", Json::object());
+            }
+            const auto iterRecipeEpisode = jsRecipe.find("episode_index");
+            if (iterRecipeEpisode == jsRecipe.end() ||
+                !iterRecipeEpisode->is_number_unsigned() ||
+                iterRecipeEpisode->get<uint64_t>() != u64EpisodeIndex) {
+                return applyResult(false, "invalid_annotation",
+                                   "血缘投影配方与 episode 不一致", Json::object());
+            }
+            const Json jsAnnotationVersion = {
+                {"package_id", strPackageId},
+                {"version", version.m_u64Version},
+                {"episode_index", u64EpisodeIndex},
+                {"annotation_digest", strBlobSha256},
+                {"manifest_digest", version.m_strManifestDigest},
+                {"source_ref", {{"package_id", strPackageId}, {"version", u64Latest}}}};
+            lineage::AdapterContext lineageCtx;
+            lineageCtx.m_jsSourceSha256[strPath] = strBlobSha256;
+            Json jsFact;
+            std::string strLineageError;
+            if (!lineage::projectPlatformAnnotation(jsAnnotationVersion, jsRecipe, lineageCtx,
+                                                    jsFact, strLineageError) ||
+                !lineage::validateNativeFact(jsFact, strLineageError)) {
+                return applyResult(false, "invalid_annotation",
+                                   "血缘投影配方无效: " + strLineageError, Json::object());
+            }
+            const std::string strOutboxId = sha256Hex(canonicalJson(jsFact)).substr(0, 32);
+            jsLineageOutbox = {{"outbox_id", strOutboxId},
+                               {"fact", jsFact},
+                               {"created_at", strCreatedAt}};
+        }
+    }
     std::vector<MetaState::RawWrite> vWrites;
     vWrites.push_back(MetaState::rawPut(
         MetaState::cfMeta(), keyPackageVersion(strPackageId, version.m_u64Version),
@@ -936,6 +2264,53 @@ dumpJson({{"status", 201},
                       {"created_at_ms", jsCmd.value("idempotency_created_at_ms", int64_t{0})},
                       {"tenant", strProjectId},
                       {"key", strIdempotencyKey}})));
+    }
+    if (!jsLineageOutbox.is_null()) {
+        const std::string strOutboxId = jsLineageOutbox.value("outbox_id", std::string());
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(),
+            "lineage/outbox/" + encodeSegment(strProjectId) + "/" + strOutboxId,
+            dumpJson(jsLineageOutbox)));
+    }
+    if (bAiSubmit) {
+        // 采纳事实与发布/流转/规则 QC/幂等在同一 WriteBatch；key 绑定 submission_id，
+        // 重放不会产生第二条事实。证据只含来源身份、摘要与冻结基准，不含模型正文。
+        Json jsFacts = Json::array();
+        for (const Json &jsDecision : jsAiAdoptions) {
+            const std::string strEventId = stringOrEmpty(jsDecision, "event_id");
+            const Json jsSource = jsAiAdoptionSources.value(strEventId, Json::object());
+            Json jsFact = {
+                {"event_id", strEventId},
+                {"suggestion_id", jsSource.value("suggestion_id", std::string())},
+                {"task_id", jsSource.value("task_id", std::string())},
+                {"window_id", jsSource.value("window_id", std::string())},
+                {"result_digest", jsSource.value("result_digest", std::string())},
+                {"action", stringOrEmpty(jsDecision, "action")},
+                {"reason", stringOrEmpty(jsDecision, "reason")},
+                {"source_event_digest", stringOrEmpty(jsDecision, "source_event_digest")},
+                {"current_event_digest", stringOrEmpty(jsDecision, "current_event_digest")},
+                {"baseline_target", jsSource.value("baseline_target", Json::object())},
+                {"evidence_refs", jsSource.value("evidence_refs", Json::array())},
+                {"actor_id", strAnnotatorId},
+                {"recorded_at", strCreatedAt}};
+            jsFacts.push_back(std::move(jsFact));
+        }
+        const Json jsRecord = {{"schema", "sp_ai_adoption_v1"},
+                               {"submission_id", strSubmissionId},
+                               {"project_id", strProjectId},
+                               {"package_id", strPackageId},
+                               {"episode_index", u64EpisodeIndex},
+                               {"annotation_version", version.m_u64Version},
+                               {"old_annotation_digest", strAiOldDigest},
+                               {"new_annotation_digest", strNewDigest},
+                               {"sources_digest", strAiSourcesDigest},
+                               {"recorded_at", strCreatedAt},
+                               {"adoptions", jsFacts}};
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(),
+            "ai/adoption/" + encodeSegment(strProjectId) + "/" + encodeSegment(strPackageId) +
+                "/" + encodeUint64(u64EpisodeIndex) + "/" + encodeSegment(strSubmissionId),
+            canonicalJson(jsRecord)));
     }
     if (!m_meta->applyBatch(vWrites)) {
         return applyStorageFailureResult("提交落盘失败");

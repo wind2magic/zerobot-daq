@@ -324,12 +324,12 @@ void RaftNode::start() {
     // - 已播种：绝不被 CLUSTER_NODES 或 RAFT_SEED_MODE 覆盖（播种只发生一次）。
     // - 真正未播种：按 RAFT_SEED_MODE 选择 voters/learners；非法/不安全组合拒绝启动并给出
     //   可行动提示，而不是悄悄退化成单节点自举。
-    const RaftConfState confPersisted = m_pRaftLog->confState();
-    if (!confPersisted.m_bSeeded) {
+    const RaftConfState confInitial = m_pRaftLog->confState();
+    if (!confInitial.m_bSeeded) {
         std::vector<std::string> vSeedVoters;
         std::vector<std::string> vSeedLearners;
         std::string strSeedError;
-        if (!resolveSeedRoles(confPersisted, &vSeedVoters, &vSeedLearners, strSeedError)) {
+        if (!resolveSeedRoles(confInitial, &vSeedVoters, &vSeedLearners, strSeedError)) {
             logError("engine.raft_seed_refused",
                      {{"node_id", m_strNodeId},
                       {"seed_mode", static_cast<int>(m_config.m_eRaftSeedMode)},
@@ -340,37 +340,25 @@ void RaftNode::start() {
             throw std::runtime_error("Raft 成员配置播种失败");
         }
     }
-    // 以持久化 conf 为当前生效与已提交配置；首次启动时它正是刚播种的值。
-    m_confCommitted = m_pRaftLog->confState();
-    m_confActive = m_confCommitted;
+    // 持久化 conf 是唯一权威；启动时先与快照边界/实际保留后缀交叉核对：
+    // - 它声称的配置条目若仍被保留，必须能在实际日志后缀中读到且逐项一致；
+    // - 声称索引超过实际日志且未被快照覆盖时属于损坏，失败启动而不是带着错误投票集服务。
+    //
+    // 先以持久化 conf 建立当前视图；快照携带的配置稍后按基线规则采纳，绝不直接覆盖更新
+    // 的已提交配置。
+    const RaftConfState confPersisted = m_pRaftLog->confState();
+    if (!validatePersistedConfAgainstRetainedLogLocked(confPersisted)) {
+        logWarn("engine.raft_conf_persisted_inconsistent", {{"node_id", m_strNodeId}});
+        throw std::runtime_error("Raft 持久化成员配置与快照边界/日志后缀不一致，拒绝启动");
+    }
+    m_confCommitted = confPersisted;
+    m_confActive = confPersisted;
+    m_confPrevious = confPersisted;
+    m_confPrevious.m_bSeeded = true;
+    m_u64ConfPendingIndex = 0;
     if (m_confCommitted.m_bSeeded) {
         m_vPeers = m_confCommitted.m_vVoters;
         m_vLearners = m_confCommitted.m_vLearners;
-    }
-    // 配置条目的权威是日志中最新的配置条目，含未提交的那条。
-    //
-    // - 重启时若日志尾部有尚未提交的配置条目，必须恢复 active 配置；否则新 Leader 提交它
-    //   时会把旧配置当成新配置持久化。
-    // - commit_index 与 conf_state 分次落盘，崩溃可能留下多条已提交历史配置。
-    // - 只按已持久化且本地确有日志的边界逐条收尾，未提交尾部仍保留单条 pending。
-    const uint64_t u64RecoveredCommit = std::min(m_pRaftLog->commitIndex(), m_pRaftLog->lastIndex());
-    m_u64CommitIndex = u64RecoveredCommit;
-    // 不高于 snapshotIndex 的日志已被压缩，成员配置由快照恢复带回。
-    // 从真实未压缩边界起步，不能逐个点读已不存在的历史索引。
-    for (uint64_t u64Index =
-             std::max(m_confCommitted.m_u64ConfIndex, m_pRaftLog->snapshotIndex()) + 1;
-         u64Index <= m_pRaftLog->lastIndex(); ++u64Index) {
-        const auto optEntry = m_pRaftLog->entryAt(u64Index);
-        if (!optEntry.has_value()) {
-            continue;
-        }
-        RaftConfState conf;
-        if (isConfPayload(optEntry->m_strPayload, &conf)) {
-            if (!adoptConfEntryLocked(u64Index, conf) ||
-                (u64Index <= u64RecoveredCommit && !commitConfLocked())) {
-                throw std::runtime_error("Raft 成员配置日志恢复失败");
-            }
-        }
     }
     // 分块快照接收的残留清理：incoming 目录里的半份文件从不被安装标记引用。
     //
@@ -425,6 +413,11 @@ void RaftNode::start() {
     // - 只有 snapshotIndex 非 0 时才恢复：损坏或空快照若照样恢复，会把仍在正常运行的
     //   状态机整体替换成空状态。
     bool bRestored = false;
+    // 快照携带的成员配置：恢复后作为基线候选，但必须先校验边界、再与持久化已提交配置比较；
+    // 旧内联快照可能携带早于已提交成员变更的配置，不能直接覆盖。
+    std::string strSnapshotConfJson;
+    bool bHaveSnapshotConf = false;
+    bool bInlineSnapshotLoaded = false;
     // format:3 优先：有文件描述符时按描述符恢复，分批传输并按 total_sha256 校验。
     // 无描述符则回退旧 JSON 正文（v2 与旧格式），保证混跑期与回滚限制下仍可恢复。
     if (const auto optFile = m_pRaftLog->loadSnapshotFile(); optFile.has_value()) {
@@ -436,6 +429,8 @@ void RaftNode::start() {
             logWarn("engine.raft_snapshot_file_restore_failed", {{"node_id", m_strNodeId}});
             throw std::runtime_error("Raft 文件快照恢复失败，拒绝启动");
         } else {
+            strSnapshotConfJson = optFile->m_desc.m_strConfJson;
+            bHaveSnapshotConf = !strSnapshotConfJson.empty();
             bRestored = true;
         }
     } else if (const auto optSnapshot = m_pRaftLog->loadSnapshot(); optSnapshot.has_value()) {
@@ -445,13 +440,44 @@ void RaftNode::start() {
             logWarn("engine.raft_snapshot_restore_failed", {{"node_id", m_strNodeId}});
             throw std::runtime_error("Raft 快照恢复失败，拒绝启动");
         } else {
-            std::string strConfJson;
             std::string strConfError;
-            if (!extractSnapshotConf(*optSnapshot, strConfJson, strConfError) ||
-                !adoptSnapshotConfLocked(strConfJson)) {
+            if (!extractSnapshotConf(*optSnapshot, strSnapshotConfJson, strConfError)) {
+                logWarn("engine.raft_snapshot_conf_invalid",
+                        {{"node_id", m_strNodeId}, {"error", strConfError}});
                 throw std::runtime_error("Raft 快照成员配置恢复失败，拒绝启动");
             }
+            bHaveSnapshotConf = !strSnapshotConfJson.empty();
+            bInlineSnapshotLoaded = true;
             bRestored = true;
+        }
+    }
+    // 校验并采纳快照携带的配置基线。inline/file 共享同一合并核心：
+    // - inline 保持历史 fail-closed：已变更节点（本地 conf_index>0）的快照缺 membership_conf
+    //   时拒绝启动；
+    // - file 启动仍以持久化 conf 为权威（历史路径不采纳描述符 conf）；
+    // - 任何路径都不把更旧的快照配置覆盖到持久化已提交配置上。
+    if (bHaveSnapshotConf) {
+        if (!adoptStartupSnapshotConfLocked(strSnapshotConfJson, /*bFileDescriptor=*/!bInlineSnapshotLoaded)) {
+            throw std::runtime_error("Raft 快照成员配置恢复失败，拒绝启动");
+        }
+    } else if (bInlineSnapshotLoaded) {
+        const RaftConfState confLocal = m_pRaftLog->confState();
+        if (confLocal.m_bSeeded && confLocal.m_u64ConfIndex > 0) {
+            logWarn("engine.raft_snapshot_conf_missing", {{"node_id", m_strNodeId}});
+            throw std::runtime_error("Raft 快照成员配置恢复失败，拒绝启动");
+        }
+    }
+    m_confPrevious = m_confCommitted;
+    m_confPrevious.m_bSeeded = true;
+    // 重放实际保留的配置条目：从 authoritative base（快照配置或保留的更新已提交配置）与
+    // 快照边界中较后者之后起步，只在 durable 提交边界内收尾；未提交尾部保留为单条 pending，
+    // 并保留 previous（含回滚依据）。
+    {
+        const uint64_t u64RecoveredCommit =
+            std::min(m_pRaftLog->commitIndex(), m_pRaftLog->lastIndex());
+        m_u64CommitIndex = u64RecoveredCommit;
+        if (!replayRetainedConfEntriesLocked(u64RecoveredCommit)) {
+            throw std::runtime_error("Raft 成员配置日志恢复失败");
         }
     }
     // 启动清理未被当前描述符引用的孤儿快照文件，即提交描述符前崩溃留下的文件。
@@ -710,13 +736,237 @@ bool RaftNode::commitConfLocked() {
     return true;
 }
 
+bool RaftNode::validatePersistedConfAgainstRetainedLogLocked(const RaftConfState &conf) const {
+    if (!conf.m_bSeeded || conf.m_u64ConfIndex == 0) {
+        return true;  // 播种配置没有日志条目可核对
+    }
+    // 已持久化配置的 committed 索引必须自洽且被 durable 提交（或快照边界）支撑：
+    // - committed 不能晚于产生它的 conf 条目；
+    // - conf 条目不能被 durable 提交/快照边界之外的状态声称已提交。
+    const uint64_t u64DurableCommitted =
+        std::max(m_pRaftLog->commitIndex(), m_pRaftLog->snapshotIndex());
+    if (conf.m_u64CommittedIndex > conf.m_u64ConfIndex ||
+        (conf.m_u64CommittedIndex != 0 &&
+         conf.m_u64CommittedIndex != conf.m_u64ConfIndex) ||
+        conf.m_u64ConfIndex > u64DurableCommitted) {
+        logWarn("engine.raft_conf_committed_unsupported",
+                {{"node_id", m_strNodeId},
+                 {"conf_index", conf.m_u64ConfIndex},
+                 {"committed_index", conf.m_u64CommittedIndex},
+                 {"durable_committed", u64DurableCommitted}});
+        return false;
+    }
+    const uint64_t u64SnapshotIndex = m_pRaftLog->snapshotIndex();
+    // 已压进快照的配置条目不再保留，快照携带的配置才是该前缀的权威；下面按基线规则核对。
+    if (conf.m_u64ConfIndex <= u64SnapshotIndex) {
+        return true;
+    }
+    // 声称在快照之后：必须仍能在实际保留后缀中读到完全一致的配置条目。否则 conf_state
+    // 与日志已经分叉，不能据此恢复投票集。
+    const auto optEntry = m_pRaftLog->entryAt(conf.m_u64ConfIndex);
+    if (!optEntry.has_value()) {
+        logWarn("engine.raft_conf_entry_missing",
+                {{"node_id", m_strNodeId}, {"conf_index", conf.m_u64ConfIndex}});
+        return false;
+    }
+    RaftConfState entryConf;
+    if (!isConfPayload(optEntry->m_strPayload, &entryConf) ||
+        entryConf.m_u64ConfIndex != conf.m_u64ConfIndex ||
+        entryConf.m_vVoters != conf.m_vVoters ||
+        entryConf.m_vLearners != conf.m_vLearners) {
+        logWarn("engine.raft_conf_entry_mismatch",
+                {{"node_id", m_strNodeId}, {"conf_index", conf.m_u64ConfIndex}});
+        return false;
+    }
+    return true;
+}
+
+bool RaftNode::replayRetainedConfEntriesLocked(uint64_t u64CommittedBoundary) {
+    // 不高于快照边界的日志已被压缩，成员配置由快照基线（或保留的更新已提交配置）带回。
+    // 从真实未压缩边界起步，不能逐个点读已不存在的历史索引。
+    const uint64_t u64Start =
+        std::max(m_confCommitted.m_u64ConfIndex, m_pRaftLog->snapshotIndex()) + 1;
+    for (uint64_t u64Index = u64Start; u64Index <= m_pRaftLog->lastIndex(); ++u64Index) {
+        const auto optEntry = m_pRaftLog->entryAt(u64Index);
+        if (!optEntry.has_value()) {
+            // 已施加区间允许存在与配置无关的历史空位（例如夹具保留 lastApplied 但删掉该
+            // 条正文）；配置扫描不据此失败。待重放区间的真实缺口由既有业务重放/缺口检查
+            // 负责，保持原有可恢复性判据，不能在这里放宽或改写错误类型。
+            continue;
+        }
+        RaftConfState conf;
+        if (!isConfPayload(optEntry->m_strPayload, &conf)) {
+            continue;
+        }
+        if (!adoptConfEntryLocked(u64Index, conf)) {
+            return false;
+        }
+        if (u64Index <= u64CommittedBoundary && !commitConfLocked()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RaftNode::applySnapshotConfBaselineLocked(const RaftConfState &conf,
+                                               bool bSnapshotWinsAtEqualSeed) {
+    if (conf.m_u64ConfIndex > m_pRaftLog->snapshotIndex()) {
+        logWarn("engine.raft_snapshot_conf_beyond_index",
+                {{"node_id", m_strNodeId}, {"conf_index", conf.m_u64ConfIndex}});
+        return false;
+    }
+    if (conf.m_u64CommittedIndex != 0 &&
+        conf.m_u64CommittedIndex != conf.m_u64ConfIndex) {
+        logWarn("engine.raft_snapshot_conf_committed_unsupported",
+                {{"node_id", m_strNodeId},
+                 {"conf_index", conf.m_u64ConfIndex},
+                 {"committed_index", conf.m_u64CommittedIndex}});
+        return false;
+    }
+    const RaftConfState confLocal = m_pRaftLog->confState();
+    if (confLocal.m_bSeeded && conf.m_u64ConfIndex < confLocal.m_u64ConfIndex) {
+        // 快照携带的是历史配置；持久化已提交配置已推进到更新索引。绝不把更旧的配置写回
+        // conf_state，否则重启后会以旧投票集拒绝合法新 Leader 的复制。
+        logWarn("engine.raft_snapshot_conf_stale_ignored",
+                {{"node_id", m_strNodeId},
+                 {"snapshot_conf_index", conf.m_u64ConfIndex},
+                 {"persisted_conf_index", confLocal.m_u64ConfIndex}});
+        m_confCommitted = confLocal;
+        m_confActive = confLocal;
+        m_confPrevious = confLocal;
+        m_confPrevious.m_bSeeded = true;
+        m_vPeers = confLocal.m_vVoters;
+        m_vLearners = confLocal.m_vLearners;
+        m_u64ConfPendingIndex = 0;
+        return true;
+    }
+    if (confLocal.m_bSeeded && conf.m_u64ConfIndex == confLocal.m_u64ConfIndex) {
+        // 同一配置索引必须逐项一致。
+        if (conf.m_vVoters == confLocal.m_vVoters &&
+            conf.m_vLearners == confLocal.m_vLearners) {
+            m_confCommitted = confLocal;
+            m_confActive = confLocal;
+            m_confPrevious = confLocal;
+            m_confPrevious.m_bSeeded = true;
+            m_vPeers = confLocal.m_vVoters;
+            m_vLearners = confLocal.m_vLearners;
+            m_u64ConfPendingIndex = 0;
+            return true;
+        }
+        // index 0 是播种/集群基线，没有对应日志条目。安装/合法接收时快照基线必须胜出，
+        // 不能被本地 join-learner 的 provisional seed 静默覆盖；启动 file 路径保留持久化
+        // 权威。index >0 的异内容只能是损坏。
+        if (conf.m_u64ConfIndex != 0) {
+            logWarn("engine.raft_snapshot_conf_mismatch",
+                    {{"node_id", m_strNodeId}, {"conf_index", conf.m_u64ConfIndex}});
+            return false;
+        }
+        if (!bSnapshotWinsAtEqualSeed) {
+            logWarn("engine.raft_snapshot_seed_conf_mismatch_keep_local",
+                    {{"node_id", m_strNodeId}});
+            m_confCommitted = confLocal;
+            m_confActive = confLocal;
+            m_confPrevious = confLocal;
+            m_confPrevious.m_bSeeded = true;
+            m_vPeers = confLocal.m_vVoters;
+            m_vLearners = confLocal.m_vLearners;
+            m_u64ConfPendingIndex = 0;
+            return true;
+        }
+        // fallthrough: 采纳快照的 index-0 cluster baseline
+    }
+    // 快照配置更新（或同索引 0 时快照基线胜出）：它覆盖日志被压缩的前缀，作为新的
+    // authoritative base。
+    if (!m_pRaftLog->saveConfState(conf)) {
+        logWarn("engine.raft_snapshot_conf_persist_failed", {{"node_id", m_strNodeId}});
+        return false;
+    }
+    m_confCommitted = conf;
+    m_confActive = conf;
+    m_confPrevious = conf;
+    m_confPrevious.m_bSeeded = true;
+    m_vPeers = conf.m_vVoters;
+    m_vLearners = conf.m_vLearners;
+    m_u64ConfPendingIndex = 0;
+    return true;
+}
+
+bool RaftNode::adoptStartupSnapshotConfLocked(const std::string &strConfJson,
+                                              bool bFileDescriptor) {
+    if (strConfJson.empty()) {
+        return true;  // 旧快照无配置：由调用方按 inline/file 既有语义决定是否失败关闭
+    }
+    RaftConfState conf;
+    std::string strConfError;
+    if (!parseConfStateJson(strConfJson, &conf, &strConfError)) {
+        logWarn("engine.raft_snapshot_conf_invalid",
+                {{"node_id", m_strNodeId}, {"error", strConfError}});
+        return false;
+    }
+    // inline 启动沿用历史：同索引 0 冲突时以快照基线为准；file 启动以持久化 conf 为权威
+    // （历史 file 路径不采纳描述符 conf），共享同一合并核心避免两套逻辑漂移。
+    return applySnapshotConfBaselineLocked(conf, /*bSnapshotWinsAtEqualSeed=*/!bFileDescriptor);
+}
+
+bool RaftNode::installSnapshotWouldDropPersistedConfLocked(
+    uint64_t u64SnapshotIndex, uint64_t u64SnapshotTerm, const std::string &strConfJson) const {
+    if (strConfJson.empty()) {
+        return false;  // 缺 conf 的拒绝由既有检查负责
+    }
+    RaftConfState confSnapshot;
+    std::string strConfError;
+    if (!parseConfStateJson(strConfJson, &confSnapshot, &strConfError)) {
+        return false;  // 形状错误由调用方先拒绝
+    }
+    const RaftConfState confLocal = m_pRaftLog->confState();
+    if (!confLocal.m_bSeeded || confLocal.m_u64ConfIndex == 0 ||
+        confSnapshot.m_u64ConfIndex >= confLocal.m_u64ConfIndex) {
+        // 同索引 >0 的异内容是损坏：在落盘前拒绝；index 0 的基线与本地 provisional seed
+        // 不同是合法接收场景，交给共享合并核心采纳快照基线。
+        if (confLocal.m_bSeeded && confSnapshot.m_u64ConfIndex == confLocal.m_u64ConfIndex &&
+            confSnapshot.m_u64ConfIndex != 0 &&
+            (confSnapshot.m_vVoters != confLocal.m_vVoters ||
+             confSnapshot.m_vLearners != confLocal.m_vLearners)) {
+            logWarn("engine.raft_snapshot_conf_mismatch_before_install",
+                    {{"node_id", m_strNodeId}, {"conf_index", confSnapshot.m_u64ConfIndex}});
+            return true;
+        }
+        return false;  // 快照携带同等或更新的可信配置
+    }
+    // 快照配置更旧：只能依赖保留的本地配置条目。若快照边界覆盖该条目、条目已缺失，
+    // 或安装会丢弃承载它的后缀，则拒绝——不能仅按索引保留一个条目已消失的 conf。
+    if (confLocal.m_u64ConfIndex <= u64SnapshotIndex) {
+        logWarn("engine.raft_snapshot_conf_would_drop_committed",
+                {{"node_id", m_strNodeId},
+                 {"snapshot_index", u64SnapshotIndex},
+                 {"persisted_conf_index", confLocal.m_u64ConfIndex}});
+        return true;
+    }
+    if (!m_pRaftLog->entryAt(confLocal.m_u64ConfIndex).has_value()) {
+        logWarn("engine.raft_snapshot_conf_entry_missing_before_install",
+                {{"node_id", m_strNodeId},
+                 {"persisted_conf_index", confLocal.m_u64ConfIndex}});
+        return true;
+    }
+    const auto optTermAtBoundary = m_pRaftLog->termAt(u64SnapshotIndex);
+    if (!optTermAtBoundary.has_value() || *optTermAtBoundary != u64SnapshotTerm) {
+        logWarn("engine.raft_snapshot_conf_suffix_would_drop",
+                {{"node_id", m_strNodeId},
+                 {"snapshot_index", u64SnapshotIndex},
+                 {"persisted_conf_index", confLocal.m_u64ConfIndex}});
+        return true;
+    }
+    return false;
+}
+
 namespace {
 // 只回答"顶层 cv 是否恰为受约束的数值"。
 //
 // - 只接受整数值（无符号或有符号且为正）：字符串 "13"、13.5、负数、缺省都不算。
 // - 与 apply 侧边界的数值语义一致（那条路径只在数字时才比较版本），但不复制它的回落表。
-// - 13 是 P3 的历史私有选择器；24 是已登记的 cv24 血缘维护族。两者共用同一把追加锁内
-//   的在途成员配置复核，避免"命令版本检查通过、真正追加前成员配置才在途"的竞态。
+// - 13 是 P3 的历史私有选择器；24 是已登记的 cv24 血缘维护族；26 是状态一致性族；
+//   27 是 OpenAI 配置写入；30 是草稿 AI 来源写入。它们共用同一把追加锁内的在途成员配置
+//   复核，避免"命令版本检查通过、真正追加前成员配置才在途"的竞态。
 bool predecessorConfCvIsGuarded(const Json &jsCommand) {
     const auto iterCv = jsCommand.find("cv");
     if (iterCv == jsCommand.end()) {
@@ -732,7 +982,20 @@ bool predecessorConfCvIsGuarded(const Json &jsCommand) {
         return false;
     };
     return fnIsNumber(13) || fnIsNumber(cmd::kLineageMaintenanceCommandVersion) ||
-           fnIsNumber(cmd::kFeedbackReservationCommandVersion);
+           fnIsNumber(cmd::kFeedbackReservationCommandVersion) ||
+           fnIsNumber(cmd::kStateConsistencyCommandVersion) ||
+           fnIsNumber(cmd::kAiOpenAiCommandVersion) ||
+           fnIsNumber(cmd::kAiControlCommandVersion) ||
+           fnIsNumber(cmd::kAiFrozenTaskCommandVersion) ||
+           fnIsNumber(cmd::kAiAnnotationProvenanceCommandVersion) ||
+           fnIsNumber(cmd::kAiAnnotationDraftCommandVersion) ||
+           fnIsNumber(cmd::kAiAnnotationSubmitCommandVersion) ||
+           fnIsNumber(cmd::kAiProductionCommandVersion) ||
+           fnIsNumber(cmd::kAiConfigMetadataCommandVersion) ||
+           fnIsNumber(cmd::kAiQcActivationCommandVersion) ||
+           fnIsNumber(cmd::kAiQcEpisodeCommandVersion) ||
+           fnIsNumber(cmd::kAiQcSyncEpisodeCommandVersion) ||
+           fnIsNumber(cmd::kAnnotationRebindPreviewCommandVersion);
 }
 }  // namespace
 
@@ -1429,6 +1692,9 @@ void RaftNode::becomeLeader() {
     // 领导代际递增：异步复制的过期结果据此丢弃。
     ++m_u64LeaderEpoch;
     m_mapPeerApplyProgress.clear();
+    // 新领导代际必须丢弃上一任期/上一届领导的能力缓存；否则没有 refresh 在途时，
+    // 再次当选会沿用旧表。测试注入应在当选后完成。
+    m_mapPeerSnapshotCapabilities.clear();
     // 新 Leader 必须在本任期追加一条空条目（Raft §5/§6）。
     //
     // - advanceCommitIndex 只提交当前任期且多数派已匹配的条目。

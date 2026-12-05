@@ -1448,11 +1448,32 @@ bool RaftNode::handleInstallSnapshotLocked(uint64_t u64Term, const std::string &
         }
     } else {
         RaftConfState conf;
-        if (!parseConfStateJson(strConfJson, &conf, &strConfError) ||
-            conf.m_u64ConfIndex > u64SnapshotIndex) {
+        if (!parseConfStateJson(strConfJson, &conf, &strConfError)) {
+            logWarn("engine.raft_snapshot_conf_invalid",
+                    {{"node_id", m_strNodeId}, {"error", strConfError}});
+            return false;
+        }
+        if (conf.m_u64ConfIndex > u64SnapshotIndex) {
             logWarn("engine.raft_snapshot_conf_beyond_index", {{"node_id", m_strNodeId}});
             return false;
         }
+        // 与完成入口相同的窄形状判据：committed_index 非 0 时必须等于 conf_index。
+        // 在预落盘前拒绝，避免写入一个必然无法完成的 pending。
+        if (conf.m_u64CommittedIndex != 0 &&
+            conf.m_u64CommittedIndex != conf.m_u64ConfIndex) {
+            logWarn("engine.raft_snapshot_conf_committed_unsupported",
+                    {{"node_id", m_strNodeId},
+                     {"conf_index", conf.m_u64ConfIndex},
+                     {"committed_index", conf.m_u64CommittedIndex}});
+            return false;
+        }
+    }
+    // 先验证：若快照配置比持久化已提交配置旧，且安装会丢弃承载该配置条目的日志后缀，
+    // 必须在这里拒绝，不能落盘后再按索引保留一个条目已消失的 conf。
+    if (installSnapshotWouldDropPersistedConfLocked(u64SnapshotIndex, u64SnapshotTerm,
+                                                    strConfJson)) {
+        logWarn("engine.raft_snapshot_install_conf_rejected", {{"node_id", m_strNodeId}});
+        return false;
     }
     // 安装协议：两个 RocksDB 库的写入不是原子事务，用持久化安装标记加可重入恢复跨越
     // 两库之间的时间窗口。
@@ -1636,12 +1657,26 @@ bool RaftNode::installSnapshotFileLocked(const SnapshotFileDescriptor &desc, uin
                         {{"node_id", m_strNodeId}, {"conf_index", conf.m_u64ConfIndex}});
                 return false;
             }
+            if (conf.m_u64CommittedIndex != 0 &&
+                conf.m_u64CommittedIndex != conf.m_u64ConfIndex) {
+                logWarn("engine.raft_snapshot_conf_committed_unsupported",
+                        {{"node_id", m_strNodeId},
+                         {"conf_index", conf.m_u64ConfIndex},
+                         {"committed_index", conf.m_u64CommittedIndex}});
+                return false;
+            }
         } else {
             const RaftConfState localConf = m_pRaftLog->confState();
             if (localConf.m_u64ConfIndex > 0) {
                 logWarn("engine.raft_snapshot_conf_missing", {{"node_id", m_strNodeId}});
                 return false;
             }
+        }
+        // 先验证：快照配置更旧且安装会丢弃承载其条目的后缀时拒绝，绝不先落盘再按索引保留。
+        if (installSnapshotWouldDropPersistedConfLocked(u64SnapshotIndex, u64SnapshotTerm,
+                                                        desc.m_strConfJson)) {
+            logWarn("engine.raft_snapshot_install_conf_rejected", {{"node_id", m_strNodeId}});
+            return false;
         }
         // 第一步：Raft 库在同一 sync 批次持久化文件描述符、边界、冲突后缀处理结果与安装
         // 标记。
@@ -1999,9 +2034,12 @@ bool RaftNode::handleInstallSnapshotChunked(const SnapshotChunkMessage &msg) {
 }
 
 bool RaftNode::chunkedSnapshotSendEnabledLocked() const {
-    // 门控：① 配置允许（SNAPSHOT_SEND_FORMAT=3）；② 全体远端 peer 已
+    // 生成门控：① 配置允许（SNAPSHOT_SEND_FORMAT=3）；② 全体远端 peer 已
     // 上报支持 format:3 分块快照（最大格式/新 RPC/CF schema 三项）。缺一即走旧格式与旧
     // 方法。未上报的 peer 缺失于表 → 不达标 → fail-closed 继续旧路径。
+    //
+    // 这只决定**新快照的导出格式**：已有 format:3 描述符的发送按目标单独判定，
+    // 不能被一个离线/旧版本成员阻断健康节点追赶。
     if (m_config.m_u32SnapshotSendFormat < kSnapshotLocalMaxFormat) {
         return false;
     }
@@ -2017,35 +2055,79 @@ bool RaftNode::chunkedSnapshotSendEnabledLocked() const {
     return true;
 }
 
+bool RaftNode::snapshotV3SendableToPeerLocked(const std::string &strPeer) const {
+    // 已有 format:3 描述符没有内联正文；能否发送只取决于**该目标**显式上报的能力。
+    // 不读取当前生成门（SNAPSHOT_SEND_FORMAT）也不要求其它成员可达：生成策略与已有
+    // 描述符的可发送性必须分开。
+    const auto iter = m_mapPeerSnapshotCapabilities.find(strPeer);
+    return iter != m_mapPeerSnapshotCapabilities.end() && iter->second.supportsFormat3Chunked();
+}
+
 void RaftNode::refreshPeerSnapshotCapabilities() {
-    // 仅当发送格式为 3 时才需要能力表（默认 v2 路径不需要，也避免周期性 RPC）。
-    if (m_config.m_u32SnapshotSendFormat < kSnapshotFormat ||
-        m_pTransport == nullptr) {
+    // 需要能力表的两种情况：配置允许生成 format:3；或本地已有 format:3 描述符（可能来自
+    // 回滚前/旧配置）。后者不读取当前生成门——已有描述符的可发送性不应被生成策略限制。
+    bool bNeedCapabilities = m_config.m_u32SnapshotSendFormat >= kSnapshotFormat;
+    if (!bNeedCapabilities) {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        if (m_pRaftLog != nullptr) {
+            try {
+                const auto optRecord = m_pRaftLog->loadSnapshotFile();
+                bNeedCapabilities =
+                    optRecord.has_value() && !optRecord->m_desc.m_strPath.empty() &&
+                    optRecord->m_desc.m_u64Index == m_pRaftLog->snapshotIndex() &&
+                    optRecord->m_desc.m_u64Term == m_pRaftLog->snapshotTerm();
+            } catch (const std::exception &) {
+                bNeedCapabilities = false;
+            }
+        }
+    }
+    if (!bNeedCapabilities || m_pTransport == nullptr) {
         return;
     }
+    // 捕获 Leader 身份与任期：结果只在同一 eRole/leaderEpoch/term 内发布，避免跨任期
+    // 把旧应答写进新领导代际的能力表。
+    uint64_t u64LeaderEpoch = 0;
+    uint64_t u64Term = 0;
     std::vector<std::string> vPeers;
     {
         std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
-        if (m_eRole != RaftRole::kLeader) {
-            return;  // 非 Leader 不刷新（降级后表自然失效，回到旧能力判定）
+        if (m_eRole != RaftRole::kLeader || m_pRaftLog == nullptr) {
+            return;
         }
+        u64LeaderEpoch = m_u64LeaderEpoch;
+        u64Term = m_pRaftLog->currentTerm();
         for (const std::string &strPeer : replicationPeersLocked()) {
             if (strPeer != m_strNodeId) {
                 vPeers.push_back(strPeer);
             }
         }
     }
+    // 串行、有界：每个 peer 一次带 transport 自身截止的只读 RPC，不新增无界线程。
     std::map<std::string, SnapshotCapabilities> mapCaps;
     for (const std::string &strPeer : vPeers) {
-        // 锁外发 RPC（Membership 只读幂等）。
-        const auto optCaps = m_pTransport->membershipSnapshotCapabilities(strPeer);
-        if (optCaps.has_value()) {
-            mapCaps[strPeer] = *optCaps;
+        try {
+            const auto optCaps = m_pTransport->membershipSnapshotCapabilities(strPeer);
+            if (optCaps.has_value()) {
+                mapCaps[strPeer] = *optCaps;
+            }
+        } catch (const std::exception &) {
+            // 该目标本轮按未上报处理；不放弃其它目标。
+        } catch (...) {
         }
     }
-    // 整体替换：不可达/未上报的 peer 从表中消失（fail-closed 按旧能力）。
-    std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
-    m_mapPeerSnapshotCapabilities = std::move(mapCaps);
+    {
+        std::lock_guard<std::mutex> lkGuard(m_mtxRaft);
+        // 领导身份/任期/代际已变化：丢弃本轮结果。不要清空能力表——可能已有新任期
+        // 的 refresh 先完成并发布了新 cache；清空会把新结果误删。新领导代际在
+        // becomeLeader 时已清空旧表。
+        if (m_eRole != RaftRole::kLeader || m_u64LeaderEpoch != u64LeaderEpoch ||
+            m_pRaftLog == nullptr || m_pRaftLog->currentTerm() != u64Term) {
+            return;
+        }
+        // 整体替换：不可达/未上报的 peer 从表中消失（fail-closed 按旧能力）。已有 v3
+        // 描述符仍只按存活目标的能力发送，不因这个成员缺失而阻断其它目标。
+        m_mapPeerSnapshotCapabilities = std::move(mapCaps);
+    }
 }
 
 bool RaftNode::adoptSnapshotConfLocked(const std::string &strConfJson) {
@@ -2064,17 +2146,10 @@ bool RaftNode::adoptSnapshotConfLocked(const std::string &strConfJson) {
                 {{"node_id", m_strNodeId}, {"error", strConfError}});
         return false;
     }
-    if (!m_pRaftLog->saveConfState(conf)) {
-        logWarn("engine.raft_snapshot_conf_persist_failed", {{"node_id", m_strNodeId}});
-        return false;
-    }
-    // 安装快照会截断本地日志：active/committed 都切到快照携带的配置，并丢弃在途变更。
-    m_confCommitted = conf;
-    m_confActive = conf;
-    m_vPeers = conf.m_vVoters;
-    m_vLearners = conf.m_vLearners;
-    m_u64ConfPendingIndex = 0;
-    return true;
+    // 安装/恢复的边界由快照决定：同索引 0 冲突时快照 cluster baseline 必须胜出，不能
+    // 被本地 join-learner provisional seed 覆盖；同索引 >0 异内容或更旧快照配置的降级由
+    // 共享合并核心统一裁决。
+    return applySnapshotConfBaselineLocked(conf, /*bSnapshotWinsAtEqualSeed=*/true);
 }
 
 bool RaftNode::resumePendingInstallLocked(bool bValidatedActivationFenceInstall) {
@@ -2125,6 +2200,14 @@ bool RaftNode::resumePendingInstallLocked(bool bValidatedActivationFenceInstall)
                     {{"node_id", m_strNodeId}, {"index", u64Index}});
             return false;  // 文件缺失/大小不符：拒绝，绝不据此"恢复成功"
         }
+        // 标记已在盘上；若持久化配置更新且承载它的后缀已被本次安装丢弃，fail-closed，
+        // 不进入恢复/ACK（保留标记与现场）。
+        if (installSnapshotWouldDropPersistedConfLocked(optMarker->m_u64Index,
+                                                        optMarker->m_u64Term,
+                                                        optMarker->m_desc.m_strConfJson)) {
+            logWarn("engine.raft_snapshot_install_conf_rejected", {{"node_id", m_strNodeId}});
+            return false;
+        }
         // 恢复会整体替换 MetaState，必须等在飞 apply 结束并递增代次。
         //
         // 在飞条目跨代次时不发布边界，其施加减本就会被恢复覆盖。
@@ -2139,6 +2222,18 @@ bool RaftNode::resumePendingInstallLocked(bool bValidatedActivationFenceInstall)
         // 恢复成功后采纳快照携带的 conf：在写完成标记之前落盘，崩溃重入时重复采纳是幂等的。
         if (!adoptSnapshotConfLocked(optMarker->m_desc.m_strConfJson)) {
             return false;
+        }
+        // 共同完成入口：在清标记/ACK/服务前，按真实 retained suffix 与 durable commit
+        // 重建同源配置尾（已有 pending 或已提交的新配置都恢复）。失败保持标记。
+        {
+            const uint64_t u64ConfBoundary =
+                std::min(std::max(m_pRaftLog->commitIndex(), optMarker->m_u64Index),
+                         m_pRaftLog->lastIndex());
+            m_u64CommitIndex = std::max(m_u64CommitIndex, u64ConfBoundary);
+            if (!replayRetainedConfEntriesLocked(u64ConfBoundary)) {
+                logWarn("engine.raft_snapshot_conf_replay_failed", {{"node_id", m_strNodeId}});
+                return false;
+            }
         }
         // 故障注入点：MetaState 已恢复、完成标记清除之前崩溃。
         failpoint("snapshot_install_after_restore_before_complete");
@@ -2165,6 +2260,20 @@ bool RaftNode::resumePendingInstallLocked(bool bValidatedActivationFenceInstall)
                 {{"node_id", m_strNodeId}, {"index", u64Index}});
         return false;
     }
+    // 先解析快照携带的 conf 并在恢复前做落盘前语义检查：更新已提交配置的承载条目若
+    // 已随安装丢失，则 fail-closed（保留标记，不 ACK/服务）。
+    std::string strConfJson;
+    std::string strConfError;
+    if (!extractSnapshotConf(*optSnapshot, strConfJson, strConfError)) {
+        logWarn("engine.raft_snapshot_conf_invalid",
+                {{"node_id", m_strNodeId}, {"error", strConfError}});
+        return false;
+    }
+    if (installSnapshotWouldDropPersistedConfLocked(optMarker->m_u64Index, optMarker->m_u64Term,
+                                                    strConfJson)) {
+        logWarn("engine.raft_snapshot_install_conf_rejected", {{"node_id", m_strNodeId}});
+        return false;
+    }
     // 恢复整体替换 MetaState，必须先等在飞 apply 结束。
     quiesceApplyLocked(true);
     // 用已持久化的快照恢复 MetaState。恢复必须可重复执行：restoreSnapshotJson 是
@@ -2174,13 +2283,19 @@ bool RaftNode::resumePendingInstallLocked(bool bValidatedActivationFenceInstall)
         return false;
     }
     // 恢复成功后采纳快照正文携带的 conf：崩溃重入重复采纳是幂等的。
+    if (!adoptSnapshotConfLocked(strConfJson)) {
+        logWarn("engine.raft_snapshot_conf_restore_failed",
+                {{"node_id", m_strNodeId}, {"error", strConfError}});
+        return false;
+    }
+    // 共同完成入口：清标记/ACK/服务前重建同源配置尾（见文件分支同段）。
     {
-        std::string strConfJson;
-        std::string strConfError;
-        if (!extractSnapshotConf(*optSnapshot, strConfJson, strConfError) ||
-            !adoptSnapshotConfLocked(strConfJson)) {
-            logWarn("engine.raft_snapshot_conf_restore_failed",
-                    {{"node_id", m_strNodeId}, {"error", strConfError}});
+        const uint64_t u64ConfBoundary =
+            std::min(std::max(m_pRaftLog->commitIndex(), optMarker->m_u64Index),
+                     m_pRaftLog->lastIndex());
+        m_u64CommitIndex = std::max(m_u64CommitIndex, u64ConfBoundary);
+        if (!replayRetainedConfEntriesLocked(u64ConfBoundary)) {
+            logWarn("engine.raft_snapshot_conf_replay_failed", {{"node_id", m_strNodeId}});
             return false;
         }
     }

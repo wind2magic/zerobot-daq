@@ -1866,6 +1866,114 @@ details.wb-banner > .wb-banner {
   background: var(--material-card);
 }
 
+/* AI 分段质检区：不参与压缩，跳转时留一点顶部余量。 */
+.rwc-ai-qc {
+  flex: none;
+  scroll-margin-top: 8px;
+}
+
+/* AI 质检结果：在工作台（固定高度）之外的兄弟区域，按页面自然流排布。
+   不再自带滚动容器，也不再挤占 .rw-console 的高度；整页滚动即可看全。
+   scroll-margin-top 让跳转后的标题不被 sticky 顶栏盖住。 */
+.rwc-results {
+  margin-top: 8px;
+  scroll-margin-top: calc(var(--top-bar-h) + 8px);
+}
+
+/* 结果表：宽屏按表格铺满整行；长词换行，不靠横向滚动看全。 */
+.rwc-results .list {
+  width: 100%;
+}
+
+.rwc-results .list th,
+.rwc-results .list td {
+  overflow-wrap: anywhere;
+}
+
+/* 证据条目：内容换行、尺寸受控，列表标记不被裁掉（不做通用隐藏）。 */
+.rwc-results .list td ul {
+  max-width: 100%;
+  padding-left: 18px;
+}
+
+.rwc-results .list td li,
+.rwc-results .list td summary {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* 证据 ID 与「定位」允许换行：最后一条不再被裁掉几个像素。 */
+.rwc-results .list td li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 4px;
+  min-width: 0;
+}
+
+.rwc-results .list td li > code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* details 里内嵌的列表保持与外层一致的缩进与宽度。 */
+.rwc-results .list td details > ul {
+  max-width: 100%;
+  padding-left: 18px;
+}
+
+.rwc-results .list td details > summary {
+  cursor: pointer;
+}
+
+/* 桌面宽屏：证据列留一点专属最小宽度，避免挤压最后一行的定位按钮。 */
+@media (min-width: 1101px) {
+  .rwc-results .list td[data-label="证据"] {
+    min-width: 11rem;
+  }
+}
+
+/* 窄屏：表格行改卡片堆叠（结论/建议/证据/定位按钮都在），不强制横向滚动。 */
+@media (max-width: 1100px) {
+  .rwc-results .list,
+  .rwc-results .list tbody,
+  .rwc-results .list tr,
+  .rwc-results .list td {
+    display: block;
+    width: 100%;
+  }
+
+  .rwc-results .list thead {
+    display: none;
+  }
+
+  .rwc-results .list tr {
+    border: var(--hairline-width) solid var(--hairline);
+    border-radius: var(--radius-card);
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+
+  .rwc-results .list td {
+    border: 0;
+    padding: 2px 0;
+  }
+
+  .rwc-results .list td::before {
+    content: attr(data-label);
+    display: inline-block;
+    min-width: 5.5em;
+    margin-inline-end: 6px;
+    color: var(--text-3);
+    font-size: var(--type-micro-size);
+  }
+}
+
+/* 播放栏里的 AI 质检入口：与「播放」同一排的主动作。 */
+.rwc-ai-qc-entry {
+  margin-inline-start: 4px;
+}
+
 /* 曲线面板：四行流（左右臂 / 左右夹爪），记录实线、目标虚线。
    图形用固定 viewBox 拉伸，宽度不依赖布局测量；颜色只走令牌，深浅两套主题自动适配。 */
 .rwc-curves {

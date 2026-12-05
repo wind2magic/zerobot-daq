@@ -1447,6 +1447,37 @@ sp::engine::lineage::ProjectedRecord makePackageRecord(const Json &jsFact) {
     return record;
 }
 
+// consistent 批次测试用的普通记录（非更正）。
+sp::engine::lineage::ProjectedRecord makeNormalRecord(const std::string &strComponent,
+                                                      const std::string &strVersion,
+                                                      const std::string &strRecordId,
+                                                      const Json &jsSubject,
+                                                      const Json &jsPayload) {
+    sp::engine::lineage::ProjectedRecord record;
+    record.m_strRecordType = "training_run";
+    record.m_strRecordId = strRecordId;
+    record.m_strProducerComponent = strComponent;
+    record.m_strProducerVersion = strVersion;
+    record.m_jsSubject = jsSubject;
+    record.m_jsPayload = jsPayload.is_null() ? Json{{"schema_version", 1}} : jsPayload;
+    return record;
+}
+
+// consistent 批次测试用的更正记录。
+sp::engine::lineage::ProjectedRecord makeCorrectionRecord(const std::string &strComponent,
+                                                          const std::string &strVersion,
+                                                          const std::string &strRecordId,
+                                                          const std::string &strSupersedes,
+                                                          const Json &jsSubject) {
+    sp::engine::lineage::ProjectedRecord record =
+        makeNormalRecord(strComponent, strVersion, strRecordId, jsSubject, Json());
+    record.m_jsCorrection = {{"supersedes_record_id", strSupersedes},
+                             {"corrected_by", strComponent},
+                             {"corrected_at", "2026-11-30T00:00:00Z"},
+                             {"reason", "consistent-test"}};
+    return record;
+}
+
 void testLineageStoreIngest(const fs::path &pathRoot) {
     using namespace sp::engine;
     using namespace sp::engine::lineage;
@@ -2227,15 +2258,19 @@ void testLineageCommands(const fs::path &pathRoot) {
         (void)store.ingestRecords(strProject, {parentRec}, "2026-11-12T00:00:02Z", {}, outParent,
                                   strWaitError);
         check(store.hasPendingReview(strProject), "复核用例：待复核队列非空");
-        sp::Json jsExtra = jsPackage;
-        jsExtra["native_id"] = "pkg-extra/2.0";
-        std::string strNormError;
-        check(sp::engine::lineage::normalizeNativeFact(jsExtra, strNormError),
-              "复核用例：触发事实可规范化");
-        EngineResult ingested = engine.lineageIngest(strProject, {jsExtra});
-        check(ingested.m_nStatus == 200 &&
-                  ingested.m_jsBody.value("reviewed", size_t{0}) >= 1,
-              "复核用例：登记后自动排空队列");
+        // cv26：登记后不再自动排空；显式提交带实际 apply 索引的 review_drain。
+        sp::Json jsDrain = sp::parseJsonStrict(
+            sp::engine::cmd::encodeLineageReviewDrain(strProject, 10, "2026-11-12T00:00:03Z"),
+            "lineage review drain");
+        jsDrain[sp::engine::lineage::kAuthField] = sp::engine::lineage::makeAuth(
+            strProject, sp::engine::lineage::kActorInternal, std::string(), std::string(),
+            std::string(), 0, 0);
+        const sp::Json jsDrainResult =
+            sp::parseJsonStrict(applyCommandForTest(engine, sp::dumpJson(jsDrain)),
+                                "lineage review drain result");
+        check(jsDrainResult.value("ok", false) &&
+                  jsDrainResult["response"].value("reviewed", size_t{0}) >= 1,
+              "复核用例：显式 cv26 review_drain 结清队列");
     }
 
     // P1-1：授权谓词与 internal 白名单（纯函数，apply 与 HTTP 共用）。
@@ -3107,6 +3142,1116 @@ void testIngestRecordsPlanStorageFailureAtomic(const fs::path &pathRoot) {
     meta.close();
 }
 
+// ---------------------------------------------------------------------------
+// consistent 语义（cv26 边界）：批内暂存可见、两种父子顺序、确定性身份裁决。
+// legacy 默认行为仍由上列既有用例与本节末尾的 legacy 对照组锁定。
+// ---------------------------------------------------------------------------
+void testLineageConsistentBatchStaging(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    using sp::dumpJson;
+    using sp::parseJsonStrict;
+    const std::string strProject = "99999999999999999999999999999991";
+    const std::string strReceivedAt = "2026-11-30T00:00:00Z";
+    const Json jsSubject = {{"kind", "run"}, {"id", "run-consistent"}};
+
+    // A. 子记录在前、父记录在同批次之后：两者都 accepted，状态按输入顺序。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-child-first";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-child-first");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord parent = makeNormalRecord("trainer/service", "svc-1",
+                                                  "run-c/child-first-parent", jsSubject, Json());
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1",
+                                                     "run-c/child-first",
+                                                     "run-c/child-first-parent", jsSubject);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {child, parent}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：子先父后同批登记成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "accepted" &&
+                  outcome.m_vStatuses[1] == "accepted",
+              "consistent：子先父后按输入顺序双 accepted");
+        check(outcome.m_nAccepted == 2 && outcome.m_u64RegistrationSeq == 2,
+              "consistent：子先父后两条事实均推进序号");
+        const auto optChildIdentity =
+            store.readIdentity(strProject, "trainer/service", "run-c/child-first");
+        const auto optParentIdentity =
+            store.readIdentity(strProject, "trainer/service", "run-c/child-first-parent");
+        check(optChildIdentity.has_value() && optParentIdentity.has_value(),
+              "consistent：子与父身份都已落盘");
+        if (optChildIdentity.has_value() && optParentIdentity.has_value()) {
+            const auto optChildFact = store.readFact(
+                strProject, "run-c/child-first",
+                optChildIdentity->value("record_sha256", ""));
+            const auto optParentFact = store.readFact(
+                strProject, "run-c/child-first-parent",
+                optParentIdentity->value("record_sha256", ""));
+            check(optParentFact.has_value() && optChildFact.has_value() &&
+                      optParentFact->value("first_seq", uint64_t{0}) == 1 &&
+                      optChildFact->value("first_seq", uint64_t{0}) == 2,
+                  "consistent：父先实际接受（父 first_seq=1、子 first_seq=2）");
+        }
+        check(!store.hasPendingReview(strProject), "consistent：同批父子不留下待复核项");
+        meta.close();
+    }
+
+    // B. 父记录在前、子记录在后：同样双 accepted。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-parent-first";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-parent-first");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord parent = makeNormalRecord("trainer/service", "svc-1",
+                                                  "run-c/parent-first-parent", jsSubject, Json());
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1",
+                                                     "run-c/parent-first",
+                                                     "run-c/parent-first-parent", jsSubject);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {parent, child}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：父先子后同批登记成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "accepted" &&
+                  outcome.m_vStatuses[1] == "accepted",
+              "consistent：父先子后按输入顺序双 accepted");
+        check(outcome.m_nAccepted == 2 && outcome.m_u64RegistrationSeq == 2,
+              "consistent：父先子后两条事实均推进序号");
+        check(!store.hasPendingReview(strProject), "consistent：父先子后不留下待复核项");
+        meta.close();
+    }
+
+    // C. 同批同身份异摘要：首个 accepted，后者 conflict，不覆盖身份映射。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-identity-conflict";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-identity-conflict");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord first =
+            makeNormalRecord("trainer/service", "svc-1", "run-c/same-identity", jsSubject,
+                             Json{{"schema_version", 1}, {"v", 1}});
+        ProjectedRecord second =
+            makeNormalRecord("trainer/service", "svc-1", "run-c/same-identity", jsSubject,
+                             Json{{"schema_version", 1}, {"v", 2}});
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {first, second}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：同身份异摘要批次提交成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "accepted" &&
+                  outcome.m_vStatuses[1] == "conflict",
+              "consistent：同身份异摘要首个 accepted、后者 conflict");
+        check(outcome.m_nAccepted == 1 && outcome.m_nConflicts == 1 &&
+                  outcome.m_u64RegistrationSeq == 1,
+              "consistent：同身份异摘要只推进一次序号");
+        const auto optIdentity =
+            store.readIdentity(strProject, "trainer/service", "run-c/same-identity");
+        check(optIdentity.has_value(), "consistent：同身份异摘要身份存在");
+        if (optIdentity.has_value()) {
+            const std::string strSha = optIdentity->value("record_sha256", "");
+            const auto optFact = store.readFact(strProject, "run-c/same-identity", strSha);
+            check(optFact.has_value() && optFact->value("payload", Json::object()).value("v", 0) == 1,
+                  "consistent：身份保留首个摘要对应的事实");
+        }
+        std::vector<Json> vConflicts;
+        check(store.listConflicts(strProject, vConflicts) && !vConflicts.empty(),
+              "consistent：同身份异摘要写入矛盾组");
+        meta.close();
+    }
+
+    // D. 同批跨 producer 父引用：子 invalid（不是 pending），父照常接收。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-cross-producer";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-cross-producer");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord parent =
+            makeNormalRecord("other/service", "svc-9", "run-c/cross-parent", jsSubject, Json());
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1",
+                                                     "run-c/cross-child",
+                                                     "run-c/cross-parent", jsSubject);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {child, parent}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：同批跨 producer 批次提交成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "invalid" &&
+                  outcome.m_vStatuses[1] == "accepted",
+              "consistent：同批跨 producer 子 invalid、父 accepted");
+        check(outcome.m_nPendingReference == 0, "consistent：同批跨 producer 不落为 pending");
+        check(!store.hasPendingReview(strProject), "consistent：跨 producer 不入待复核队列");
+        meta.close();
+    }
+
+    // E. 同 producer 候选未就绪时，不能被其它 producer 同名记录误判为 cross-producer。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-cross-producer-mixed";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-cross-producer-mixed");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1",
+                                                     "run-c/mixed-child",
+                                                     "run-c/mixed-parent", jsSubject);
+        ProjectedRecord other =
+            makeNormalRecord("other/service", "svc-9", "run-c/mixed-parent", jsSubject, Json());
+        ProjectedRecord same =
+            makeNormalRecord("trainer/service", "svc-1", "run-c/mixed-parent", jsSubject, Json());
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {child, other, same}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：同 producer 候选 + 其它 producer 同名批次成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 3 && outcome.m_vStatuses[0] == "accepted" &&
+                  outcome.m_vStatuses[1] == "accepted" &&
+                  outcome.m_vStatuses[2] == "accepted",
+              "consistent：同 producer 候选存在时子不被其它 producer 误判 invalid");
+        check(outcome.m_nPendingReference == 0 && outcome.m_nAccepted == 3,
+              "consistent：混合 producer 用例全部实际接受");
+        check(store.readIdentity(strProject, "trainer/service", "run-c/mixed-child").has_value(),
+              "consistent：混合 producer 子身份已落盘");
+        meta.close();
+    }
+
+    // F. first-ready 规则：等待父的候选用先就绪者作为 winner，且实际落盘与 winner 一致。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-first-ready";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-first-ready");
+        meta.open();
+        LineageStore store(meta);
+        const Json jsAltSubject = {{"kind", "run"}, {"id", "run-first-ready-alt"}};
+        ProjectedRecord waiting = makeCorrectionRecord(
+            "trainer/service", "svc-1", "run-c/first-ready-a", "run-c/first-ready-parent",
+            jsSubject);
+        ProjectedRecord ready = makeNormalRecord(
+            "trainer/service", "svc-1", "run-c/first-ready-a", jsAltSubject,
+            Json{{"schema_version", 1}, {"v", 2}});
+        ProjectedRecord parent = makeNormalRecord("trainer/service", "svc-1",
+                                                  "run-c/first-ready-parent", jsSubject, Json());
+        ProjectedRecord dependent = makeCorrectionRecord(
+            "trainer/service", "svc-1", "run-c/first-ready-child", "run-c/first-ready-a",
+            jsAltSubject);
+        // 输入序：waiting(0) 需要父；ready(1) 无依赖；parent(2)；dependent(3) 依赖 winner。
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {waiting, ready, parent, dependent}, strReceivedAt,
+                                  {}, outcome, strIngestError, IngestSemantics::kConsistent),
+              "consistent：first-ready 批次提交成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 4 && outcome.m_vStatuses[0] == "conflict" &&
+                  outcome.m_vStatuses[1] == "accepted" &&
+                  outcome.m_vStatuses[2] == "accepted" &&
+                  outcome.m_vStatuses[3] == "accepted",
+              "consistent：first-ready 先就绪者 accepted、等待候选 conflict");
+        check(outcome.m_nAccepted == 3 && outcome.m_nConflicts == 1 &&
+                  outcome.m_u64RegistrationSeq == 3,
+              "consistent：first-ready 只接受 3 条事实");
+        const auto optIdentity =
+            store.readIdentity(strProject, "trainer/service", "run-c/first-ready-a");
+        check(optIdentity.has_value(), "consistent：first-ready 身份存在");
+        if (optIdentity.has_value()) {
+            const auto optFact = store.readFact(strProject, "run-c/first-ready-a",
+                                                optIdentity->value("record_sha256", ""));
+            check(optFact.has_value() &&
+                      optFact->value("payload", Json::object()).value("v", 0) == 2,
+                  "consistent：实际落盘事实来自先就绪的 winner（v=2），不是等待候选");
+        }
+        check(store.readIdentity(strProject, "trainer/service", "run-c/first-ready-child")
+                  .has_value(),
+              "consistent：依赖 winner 的更正已解锁接受");
+        meta.close();
+    }
+
+    // G. 同批纯更正环：两条都 invalid，不永久 pending。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-cycle";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-cycle");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord first = makeCorrectionRecord("trainer/service", "svc-1", "run-c/cycle-a",
+                                                     "run-c/cycle-b", jsSubject);
+        ProjectedRecord second = makeCorrectionRecord("trainer/service", "svc-1", "run-c/cycle-b",
+                                                      "run-c/cycle-a", jsSubject);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {first, second}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "consistent：同批纯更正环提交完成：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "invalid" &&
+                  outcome.m_vStatuses[1] == "invalid",
+              "consistent：同批纯更正环两条都 invalid");
+        check(outcome.m_nAccepted == 0 && outcome.m_nPendingReference == 0 &&
+                  outcome.m_u64RegistrationSeq == 0,
+              "consistent：纯更正环不推进序号、不产生 pending");
+        check(!store.hasPendingReview(strProject), "consistent：纯更正环不入待复核队列");
+        meta.close();
+    }
+
+    // H. ingestFacts 也透传 kConsistent：同身份异摘要首个 accepted、后者 conflict。
+    {
+        const fs::path pathDb = pathRoot / "lineage-consistent-ingest-facts";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-consistent-ingest-facts");
+        meta.open();
+        LineageStore store(meta);
+        Json jsFirst = makePackageFact();
+        std::string strFactError;
+        check(normalizeNativeFact(jsFirst, strFactError),
+              "consistent ingestFacts：首个事实可规范化");
+        Json jsSecond = jsFirst;
+        jsSecond["native_ref"]["sha256"] = sha('f');
+        check(normalizeNativeFact(jsSecond, strFactError),
+              "consistent ingestFacts：同身份异摘要事实可规范化");
+        IngestOutcome outcome;
+        check(store.ingestFacts(strProject, {jsFirst, jsSecond}, strReceivedAt, outcome,
+                                strFactError, IngestSemantics::kConsistent),
+              "consistent ingestFacts：批次提交成功：" + strFactError);
+        check(outcome.m_vStatuses.size() == 2 && outcome.m_vStatuses[0] == "accepted" &&
+                  outcome.m_vStatuses[1] == "conflict" &&
+                  outcome.m_u64RegistrationSeq == 1,
+              "consistent ingestFacts：同身份异摘要首个 accepted、后者 conflict");
+        meta.close();
+    }
+
+    // I. legacy 对照：默认语义仍保留旧行为（同批子先父后 → 子 pending，且不排入复核）。
+    {
+        const fs::path pathDb = pathRoot / "lineage-legacy-child-first";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-legacy-child-first");
+        meta.open();
+        LineageStore store(meta);
+        ProjectedRecord parent = makeNormalRecord("trainer/service", "svc-1",
+                                                  "run-c/legacy-parent", jsSubject, Json());
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1",
+                                                     "run-c/legacy-child", "run-c/legacy-parent",
+                                                     jsSubject);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {child, parent}, strReceivedAt, {}, outcome,
+                                  strIngestError),
+              "legacy 对照：默认入口登记成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 &&
+                  outcome.m_vStatuses[0] == "pending_reference" &&
+                  outcome.m_vStatuses[1] == "accepted",
+              "legacy 对照：子先父后仍按旧行为 pending");
+        check(outcome.m_nPendingReference == 1 && outcome.m_u64RegistrationSeq == 1,
+              "legacy 对照：pending 不推进序号、父记录推进到 1");
+        check(!store.readIdentity(strProject, "trainer/service", "run-c/legacy-child").has_value(),
+              "legacy 对照：pending 子未写入身份");
+        check(!store.hasPendingReview(strProject),
+              "legacy 对照：同批暂存不可见，队列未建立（旧行为未改变）");
+        meta.close();
+    }
+
+    // J. legacy 已存在 PARALLEL_CORRECTION 时，P′ 只追加当前摘要并 revision +1；
+    //    旧父摘要只在新建组时插入（HEAD:514–535 语义）。
+    {
+        const fs::path pathDb = pathRoot / "lineage-legacy-conflict-revision";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-legacy-conflict-revision");
+        meta.open();
+        LineageStore store(meta);
+        const std::string strProjectJ = "99999999999999999999999999999999";
+        const Json jsSubjectJ = {{"kind", "run"}, {"id", "run-rev"}};
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "rev/p", jsSubjectJ,
+                             Json{{"schema_version", 1}, {"v", 1}});
+        ProjectedRecord child1 =
+            makeCorrectionRecord("trainer/service", "svc-1", "rev/c1", "rev/p", jsSubjectJ);
+        ProjectedRecord child2 =
+            makeCorrectionRecord("trainer/service", "svc-1", "rev/c2", "rev/p", jsSubjectJ);
+        ProjectedRecord other =
+            makeNormalRecord("trainer/service", "svc-1", "rev/p", jsSubjectJ,
+                             Json{{"schema_version", 1}, {"v", 2}});
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProjectJ, {parent}, "t0", {}, outcome, strIngestError),
+              "冲突 revision：P 登记成功：" + strIngestError);
+        const std::string strParentSha =
+            store.readIdentity(strProjectJ, "trainer/service", "rev/p")
+                .value_or(Json::object())
+                .value("record_sha256", std::string());
+        check(!strParentSha.empty(), "冲突 revision：P 身份摘要存在");
+        check(store.ingestRecords(strProjectJ, {child1}, "t1", {}, outcome, strIngestError),
+              "冲突 revision：兄弟 1 登记成功：" + strIngestError);
+        check(store.ingestRecords(strProjectJ, {child2}, "t2", {}, outcome, strIngestError),
+              "冲突 revision：兄弟 2 登记成功：" + strIngestError);
+        const auto fnParallel = [](const std::vector<Json> &vConflicts) -> const Json * {
+            for (const Json &jsConflict : vConflicts) {
+                if (jsConflict.value("reason_code", std::string()) == "PARALLEL_CORRECTION") {
+                    return &jsConflict;
+                }
+            }
+            return nullptr;
+        };
+        std::vector<Json> vBefore;
+        check(store.listConflicts(strProjectJ, vBefore), "冲突 revision：读取初始冲突组");
+        const Json *pBefore = fnParallel(vBefore);
+        check(pBefore != nullptr && pBefore->value("revision", uint64_t{0}) == 3 &&
+                  pBefore->value("variants", Json::array()).size() == 2,
+              "冲突 revision：两个兄弟形成 revision=3 / 2 variants");
+        check(store.ingestRecords(strProjectJ, {other}, "t3", {}, outcome, strIngestError) &&
+                  outcome.m_nConflicts == 1,
+              "冲突 revision：P′ 按旧语义 conflict");
+        std::vector<Json> vAfter;
+        check(store.listConflicts(strProjectJ, vAfter), "冲突 revision：读取更新后冲突组");
+        const Json *pAfter = fnParallel(vAfter);
+        check(pAfter != nullptr, "冲突 revision：PARALLEL_CORRECTION 组仍存在");
+        if (pAfter != nullptr) {
+            const Json vVariants = pAfter->value("variants", Json::array());
+            check(pAfter->value("revision", uint64_t{0}) == 4,
+                  "冲突 revision：P′ 只在既有组上 +1（不是 +2）");
+            check(vVariants.size() == 3 &&
+                      vVariants[0].value("record_id", std::string()) == "rev/c1" &&
+                      vVariants[1].value("record_id", std::string()) == "rev/c2" &&
+                      vVariants[2].value("record_id", std::string()) == "rev/p",
+                  "冲突 revision：旧变体顺序/内容不变，P′ 追加在末尾");
+            bool bOldShaPresent = false;
+            for (const Json &jsVariant : vVariants) {
+                if (jsVariant.value("record_sha256", std::string()) == strParentSha) {
+                    bOldShaPresent = true;
+                }
+            }
+            check(!bOldShaPresent, "冲突 revision：既有组未补入旧父摘要");
+        }
+        meta.close();
+    }
+
+    // K. 同批未接受的其它 producer 同名候选不能作为终态跨源证据：
+    //    A:c→A:p、B:p→B:q 两父均未到 → 两者 pending；真 A:p 到达后复核 A:c 成功。
+    //    同批真已接受的其它 producer 事实仍由 D 用例保持 invalid。
+    {
+        const fs::path pathDb = pathRoot / "lineage-cross-producer-pending";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-cross-producer-pending");
+        meta.open();
+        LineageStore store(meta);
+        const Json jsSubjectK = {{"kind", "run"}, {"id", "run-cross-pending"}};
+        ProjectedRecord aChild =
+            makeCorrectionRecord("trainer/a", "svc-1", "a/c", "p", jsSubjectK);
+        ProjectedRecord bPending =
+            makeCorrectionRecord("trainer/b", "svc-1", "p", "q", jsSubjectK);
+        IngestOutcome outcome;
+        std::string strIngestError;
+        check(store.ingestRecords(strProject, {aChild, bPending}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "跨源 pending：同批双 pending 登记成功：" + strIngestError);
+        check(outcome.m_vStatuses.size() == 2 &&
+                  outcome.m_vStatuses[0] == "pending_reference" &&
+                  outcome.m_vStatuses[1] == "pending_reference" &&
+                  outcome.m_u64RegistrationSeq == 0,
+              "跨源 pending：未接受的其它 producer 候选不把 A:c 判 invalid");
+        ProjectedRecord aParent = makeNormalRecord("trainer/a", "svc-1", "p", jsSubjectK, Json());
+        check(store.ingestRecords(strProject, {aParent}, strReceivedAt, {}, outcome,
+                                  strIngestError, IngestSemantics::kConsistent),
+              "跨源 pending：真 A:p 登记成功：" + strIngestError);
+        check(store.hasPendingReview(strProject), "跨源 pending：A:p 到达后进入复核队列");
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 10, 900, nProcessed,
+                                                 strIngestError) &&
+                  nProcessed == 1,
+              "跨源 pending：复核 A:c 结清 1 条：" + strIngestError);
+        check(store.readIdentity(strProject, "trainer/a", "a/c").has_value(),
+              "跨源 pending：A:c 最终登记成功");
+        check(!store.readIdentity(strProject, "trainer/b", "p").has_value(),
+              "跨源 pending：B:p 仍等待 B:q，未被当作事实");
+        meta.close();
+    }
+}
+
+// consistent 复核队列：每次 drain 的 limit、>100 等待者不丢弃、同 apply 索引不翻页。
+void testReviewQueueConsistentDrain(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    using sp::dumpJson;
+    using sp::parseJsonStrict;
+    const std::string strProject = "99999999999999999999999999999992";
+    const std::string strReceivedAt = "2026-11-30T00:00:01Z";
+    const Json jsSubject = {{"kind", "run"}, {"id", "run-drain"}};
+    const fs::path pathDb = pathRoot / "lineage-review-consistent-drain";
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    MetaState meta(config, "lineage-review-consistent-drain");
+    meta.open();
+    LineageStore store(meta);
+    std::string strError;
+
+    std::vector<ProjectedRecord> vChildren;
+    vChildren.reserve(130);
+    for (int n = 0; n < 130; ++n) {
+        char szId[32];
+        std::snprintf(szId, sizeof(szId), "run-drain/child-%03d", n);
+        vChildren.push_back(makeCorrectionRecord("trainer/service", "svc-1", szId,
+                                                 "run-drain/parent", jsSubject));
+    }
+    IngestOutcome childrenOutcome;
+    check(store.ingestRecords(strProject, vChildren, strReceivedAt, {}, childrenOutcome, strError,
+                              IngestSemantics::kConsistent),
+          "复核 drain：130 条等待者登记成功：" + strError);
+    check(childrenOutcome.m_nPendingReference == 130 && childrenOutcome.m_u64RegistrationSeq == 0,
+          "复核 drain：父未到时 130 条全部 pending 且不推进序号");
+
+    IngestOutcome parentOutcome;
+    ProjectedRecord parent =
+        makeNormalRecord("trainer/service", "svc-1", "run-drain/parent", jsSubject, Json());
+    check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                              IngestSemantics::kConsistent),
+          "复核 drain：父记录登记成功：" + strError);
+    check(parentOutcome.m_nAccepted == 1 && parentOutcome.m_u64RegistrationSeq == 1,
+          "复核 drain：父记录推进序号到 1");
+    const std::string strQueueKey =
+        "lineage/review/" + encodeSegment(strProject) + "/1";
+    const std::string strProgressKey =
+        "lineage/review/progress/" + encodeSegment(strProject);
+    const auto fnItems = [&](const std::string &strKey) {
+        Json jsItems = Json::array();
+        const auto optValue = meta.getGeneric(MetaState::cfMeta(), strKey);
+        if (!optValue.has_value()) {
+            return jsItems;
+        }
+        try {
+            jsItems = parseJsonStrict(*optValue, "review queue").value("items", Json::array());
+        } catch (const std::exception &) {
+            jsItems = Json::array();
+        }
+        return jsItems;
+    };
+    check(store.hasPendingReview(strProject), "复核 drain：父到达后进入待复核队列");
+    check(fnItems(strQueueKey).size() == 130,
+          "复核 drain：同一父下的 130 条等待者全部入队（未截断为 100）");
+
+    struct DrainStep {
+        uint64_t m_u64ApplyIndex;
+        size_t m_nLimit;
+        size_t m_nExpectedProcessed;
+        size_t m_nExpectedRemaining;
+        uint64_t m_u64ExpectedSeq;
+    };
+    const std::vector<DrainStep> vSteps = {
+        {100, 40, 40, 90, 41}, {101, 40, 40, 50, 81}, {102, 40, 40, 10, 121},
+        {103, 40, 10, 0, 131}};
+    for (const DrainStep &step : vSteps) {
+        size_t nProcessed = 0;
+        std::string strDrainError;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, step.m_nLimit,
+                                                 step.m_u64ApplyIndex, nProcessed,
+                                                 strDrainError),
+              "复核 drain：applyIndex=" + std::to_string(step.m_u64ApplyIndex) + " 成功：" +
+                  strDrainError);
+        check(nProcessed == step.m_nExpectedProcessed,
+              "复核 drain：limit 是每次 drain 上限（processed=" +
+                  std::to_string(nProcessed) + "）");
+        check(fnItems(strQueueKey).size() == step.m_nExpectedRemaining,
+              "复核 drain：未选中项保留在队列（remaining=" +
+                  std::to_string(fnItems(strQueueKey).size()) + "）");
+        uint64_t u64Seq = 0;
+        check(store.readRegistrationSeq(strProject, u64Seq) &&
+                  u64Seq == step.m_u64ExpectedSeq,
+              "复核 drain：序号按实际结清项推进");
+        const auto optMarker = meta.getGeneric(MetaState::cfMeta(), strProgressKey);
+        check(optMarker.has_value(), "复核 drain：进度标记已落盘");
+        if (optMarker.has_value()) {
+            const Json jsMarker = parseJsonStrict(*optMarker, "review progress");
+            check(jsMarker.value("apply_index", uint64_t{0}) == step.m_u64ApplyIndex,
+                  "复核 drain：进度标记记录当前 apply 索引");
+            check(jsMarker.value("processed", uint64_t{0}) ==
+                      static_cast<uint64_t>(step.m_nExpectedProcessed),
+                  "复核 drain：进度标记记录本次结清数");
+        }
+    }
+    check(!meta.getGeneric(MetaState::cfMeta(), strQueueKey).has_value(),
+          "复核 drain：队列全部结清后删除队列键");
+    check(!store.hasPendingReview(strProject), "复核 drain：结清后无待复核项");
+
+    // 同一 apply 索引重放：不得消费下一页，也不得重复推进序号。
+    size_t nReplay = 0;
+    std::string strReplayError;
+    check(store.processReviewQueueConsistent(strProject, strReceivedAt, 40, 103, nReplay,
+                                             strReplayError),
+          "复核重放：同一 apply 索引返回成功：" + strReplayError);
+    check(nReplay == 10, "复核重放：返回上次结清数而不是继续消费");
+    uint64_t u64SeqAfterReplay = 0;
+    check(store.readRegistrationSeq(strProject, u64SeqAfterReplay) && u64SeqAfterReplay == 131,
+          "复核重放：同一 apply 索引不推进序号");
+    std::vector<Json> vFacts;
+    check(store.listFacts(strProject, vFacts) && vFacts.size() == 131,
+          "复核 drain：事实总数 = 父 1 + 子 130");
+    meta.close();
+}
+
+// consistent 复核队列：非终态、CAS 不匹配、畸形/墓碑证据保留；失败窗口同批不半写。
+void testReviewQueueConsistentRetainsEvidence(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    using sp::dumpJson;
+    using sp::parseJsonStrict;
+    const std::string strReceivedAt = "2026-11-30T00:00:02Z";
+    const Json jsSubject = {{"kind", "run"}, {"id", "run-retain"}};
+    const std::string strProgressSuffix = "lineage/review/progress/";
+
+    // A. CAS 不匹配：父身份摘要变化时保留队列项，不消费。
+    {
+        const std::string strProject = "99999999999999999999999999999993";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-cas";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-cas");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1", "cas/child",
+                                                     "cas/parent", jsSubject);
+        IngestOutcome childOutcome;
+        check(store.ingestRecords(strProject, {child}, strReceivedAt, {}, childOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "CAS 用例：等待者登记成功：" + strError);
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "cas/parent", jsSubject, Json());
+        IngestOutcome parentOutcome;
+        check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "CAS 用例：父记录登记成功：" + strError);
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/1";
+        const std::string strIdentityKey =
+            LineageStore::identityKey(strProject, "trainer/service", "cas/parent");
+        const auto optOriginal = meta.getGeneric(MetaState::cfMeta(), strIdentityKey);
+        check(optOriginal.has_value(), "CAS 用例：父身份存在");
+        check(meta.putGeneric(MetaState::cfMeta(), strIdentityKey,
+                              dumpJson({{"record_sha256", sha('f')}, {"first_seq", 1}})),
+              "CAS 用例：模拟父身份被替换");
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 10, 200, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "CAS 用例：摘要不匹配时本轮不结清");
+        uint64_t u64Seq = 0;
+        check(store.readRegistrationSeq(strProject, u64Seq) && u64Seq == 1,
+              "CAS 用例：不匹配不推进序号");
+        check(meta.getGeneric(MetaState::cfMeta(), strQueueKey).has_value(),
+              "CAS 用例：队列键保留");
+        if (optOriginal.has_value()) {
+            check(meta.putGeneric(MetaState::cfMeta(), strIdentityKey, *optOriginal),
+                  "CAS 用例：恢复父身份");
+        }
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 10, 201, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "CAS 用例：恢复后重新结清");
+        check(!meta.getGeneric(MetaState::cfMeta(), strQueueKey).has_value(),
+              "CAS 用例：结清后删除队列键");
+        meta.close();
+    }
+
+    // B. 畸形项、非终态项与旧 CONSUMED 墓碑：保留且不重建事实。
+    {
+        const std::string strProject = "99999999999999999999999999999994";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-malformed";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-malformed");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1", "mal/child",
+                                                     "mal/parent", jsSubject);
+        IngestOutcome childOutcome;
+        check(store.ingestRecords(strProject, {child}, strReceivedAt, {}, childOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "畸形用例：等待者登记成功：" + strError);
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "mal/parent", jsSubject, Json());
+        IngestOutcome parentOutcome;
+        check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "畸形用例：父记录登记成功：" + strError);
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/1";
+        const auto optQueue = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+        check(optQueue.has_value(), "畸形用例：队列存在");
+        if (optQueue.has_value()) {
+            Json jsQueue = parseJsonStrict(*optQueue, "queue");
+            jsQueue["items"].push_back(Json{{"record_id", "missing-record-field"}});
+            jsQueue["items"].push_back(Json{{"record", "{not-json"}});
+            const Json jsBadSubjectEnvelope = {
+                {"record_type", "training_run"},
+                {"record_id", "bad-subject"},
+                {"producer", {{"component", "trainer/service"}, {"version", "svc-1"}}},
+                {"occurred_at", nullptr},
+                {"event_seq", nullptr},
+                {"correction", nullptr},
+                {"payload", {{"schema_version", 1}}}};
+            jsQueue["items"].push_back(Json{{"record", dumpJson(jsBadSubjectEnvelope)},
+                                            {"subject", {{"kind", "latest"}, {"id", "x"}}},
+                                            {"links", Json::array()},
+                                            {"gaps", Json::array()}});
+            // expected_parent 非空但 correction 非对象：必须 retained，不能当普通 fact 消费。
+            const Json jsExpectedNoCorrection = {
+                {"record_type", "training_run"},
+                {"record_id", "expected-no-correction"},
+                {"producer", {{"component", "trainer/service"}, {"version", "svc-1"}}},
+                {"occurred_at", nullptr},
+                {"event_seq", nullptr},
+                {"correction", "not-an-object"},
+                {"payload", {{"schema_version", 1}}}};
+            jsQueue["items"].push_back(Json{{"record", dumpJson(jsExpectedNoCorrection)},
+                                            {"record_id", "expected-no-correction"},
+                                            {"expected_parent_sha256", sha('a')},
+                                            {"links", Json::array()},
+                                            {"gaps", Json::array()}});
+            // correction 对象但 supersedes wrong type：fnSupersedes 不得 .value 抛异常。
+            const Json jsBadSupersedes = {
+                {"record_type", "training_run"},
+                {"record_id", "bad-supersedes"},
+                {"producer", {{"component", "trainer/service"}, {"version", "svc-1"}}},
+                {"occurred_at", nullptr},
+                {"event_seq", nullptr},
+                {"correction",
+                 {{"supersedes_record_id", 5}, {"corrected_by", "trainer/service"}}},
+                {"payload", {{"schema_version", 1}}}};
+            jsQueue["items"].push_back(Json{{"record", dumpJson(jsBadSupersedes)},
+                                            {"record_id", "bad-supersedes"},
+                                            {"links", Json::array()},
+                                            {"gaps", Json::array()}});
+            check(meta.putGeneric(MetaState::cfMeta(), strQueueKey, dumpJson(jsQueue)),
+                  "畸形用例：追加畸形项");
+        }
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 10, 210, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "畸形用例：有效项结清 1 条");
+        const auto optAfter = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+        check(optAfter.has_value(), "畸形用例：队列键保留");
+        if (optAfter.has_value()) {
+            const Json jsAfter = parseJsonStrict(*optAfter, "queue");
+            check(jsAfter.value("items", Json::array()).size() == 5,
+                  "畸形用例：五条畸形证据原样保留");
+        }
+        check(!store.readIdentity(strProject, "trainer/service", "expected-no-correction")
+                   .has_value() &&
+                  !store.readIdentity(strProject, "trainer/service", "bad-supersedes")
+                       .has_value(),
+              "畸形用例：expected/坏类型 correction 项未被消费为 fact");
+        // 非终态项：其更正父仍未到达，drain 后应保持 pending 并留在队列。
+        const std::string strQueueKey2 = "lineage/review/" + encodeSegment(strProject) + "/99";
+        const Json jsEnvelope = {
+            {"record_type", "training_run"},
+            {"record_id", "nonterm/child"},
+            {"producer", {{"component", "trainer/service"}, {"version", "svc-1"}}},
+            {"occurred_at", nullptr},
+            {"event_seq", nullptr},
+            {"correction",
+             {{"supersedes_record_id", "nonterm/missing-parent"},
+              {"corrected_by", "trainer/service"},
+              {"corrected_at", strReceivedAt},
+              {"reason", "nonterminal"}}},
+            {"payload", {{"schema_version", 1}}}};
+        const Json jsItem = {{"record", dumpJson(jsEnvelope)},
+                             {"subject", jsSubject},
+                             {"links", Json::array()},
+                             {"gaps", Json::array()},
+                             {"received_at", strReceivedAt}};
+        const Json jsQueue2 = {{"project_id", strProject},
+                               {"parent_record_id", "nonterm/parent"},
+                               {"parent_seq", 99},
+                               {"items", Json::array({jsItem})}};
+        check(meta.putGeneric(MetaState::cfMeta(), strQueueKey2, dumpJson(jsQueue2)),
+              "非终态用例：预置非终态队列项");
+        // 旧墓碑：consistent drain 不得把它重建为完整队列。
+        const std::string strTombstoneKey =
+            "lineage/review/" + encodeSegment(strProject) + "/98";
+        check(meta.putGeneric(MetaState::cfMeta(), strTombstoneKey,
+                              dumpJson({{"state", "CONSUMED"}, {"consumed_at", strReceivedAt}})),
+              "墓碑用例：预置旧 CONSUMED 键");
+        std::vector<Json> vFactsBefore;
+        check(store.listFacts(strProject, vFactsBefore), "非终态用例：读取事实起点");
+        const size_t nFactsCountBefore = vFactsBefore.size();
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 10, 211, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "非终态用例：pending 项不结清");
+        const auto optNonterm = meta.getGeneric(MetaState::cfMeta(), strQueueKey2);
+        check(optNonterm.has_value(), "非终态用例：队列键保留");
+        if (optNonterm.has_value()) {
+            check(parseJsonStrict(*optNonterm, "queue")
+                      .value("items", Json::array())
+                      .size() == 1,
+                  "非终态用例：pending 项原样保留");
+        }
+        const auto optTombstone = meta.getGeneric(MetaState::cfMeta(), strTombstoneKey);
+        check(optTombstone.has_value() &&
+                  parseJsonStrict(*optTombstone, "tombstone").value("state", "") == "CONSUMED",
+              "墓碑用例：旧墓碑保持 CONSUMED，不被重建");
+        std::vector<Json> vFactsAfter;
+        check(store.listFacts(strProject, vFactsAfter) &&
+                  vFactsAfter.size() == nFactsCountBefore,
+              "非终态/墓碑用例：未凭空生成事实");
+        meta.close();
+    }
+
+    // C. 失败窗口：applyBatch 注入失败时事实/队列/进度标记都不落盘；重试同索引可成功。
+    {
+        const std::string strProject = "99999999999999999999999999999995";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-failure";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-failure");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        std::vector<ProjectedRecord> vChildren;
+        for (int n = 0; n < 3; ++n) {
+            char szId[32];
+            std::snprintf(szId, sizeof(szId), "fail/child-%d", n);
+            vChildren.push_back(makeCorrectionRecord("trainer/service", "svc-1", szId,
+                                                     "fail/parent", jsSubject));
+        }
+        IngestOutcome childOutcome;
+        check(store.ingestRecords(strProject, vChildren, strReceivedAt, {}, childOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "失败窗口：等待者登记成功：" + strError);
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "fail/parent", jsSubject, Json());
+        IngestOutcome parentOutcome;
+        check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "失败窗口：父记录登记成功：" + strError);
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/1";
+        const std::string strProgressKey =
+            strProgressSuffix + encodeSegment(strProject);
+        const auto fnQueueSize = [&]() {
+            const auto optValue = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+            if (!optValue.has_value()) {
+                return size_t{0};
+            }
+            try {
+                return parseJsonStrict(*optValue, "queue").value("items", Json::array()).size();
+            } catch (const std::exception &) {
+                return size_t{0};
+            }
+        };
+        check(fnQueueSize() == 3, "失败窗口：队列初始 3 条");
+        const auto vBeforeFailure = snapshotPrefix(meta, "lineage/");
+        meta.failNextBatchForTest();
+        size_t nProcessed = 0;
+        check(!store.processReviewQueueConsistent(strProject, strReceivedAt, 2, 300, nProcessed,
+                                                  strError),
+              "失败窗口：注入 applyBatch 失败返回 false");
+        check(strError == "血缘批次落盘失败", "失败窗口：错误文案为批次落盘失败");
+        check(sameSnapshot(vBeforeFailure, snapshotPrefix(meta, "lineage/")),
+              "失败窗口：lineage 全量键值与失败前逐键逐值一致");
+        check(fnQueueSize() == 3, "失败窗口：队列条目未被删除");
+        uint64_t u64Seq = 0;
+        check(store.readRegistrationSeq(strProject, u64Seq) && u64Seq == 1,
+              "失败窗口：序号未推进");
+        check(!meta.getGeneric(MetaState::cfMeta(), strProgressKey).has_value(),
+              "失败窗口：进度标记未落盘");
+        check(!store.readIdentity(strProject, "trainer/service", "fail/child-0").has_value(),
+              "失败窗口：等待者事实未落盘");
+
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 2, 300, nProcessed,
+                                                 strError) &&
+                  nProcessed == 2,
+              "失败窗口：同索引重试成功结清 2 条");
+        check(fnQueueSize() == 1, "失败窗口：重试后剩余 1 条");
+        check(store.readRegistrationSeq(strProject, u64Seq) && u64Seq == 3,
+              "失败窗口：重试后序号推进到 3");
+        const auto optMarker = meta.getGeneric(MetaState::cfMeta(), strProgressKey);
+        check(optMarker.has_value(), "失败窗口：重试后进度标记存在");
+        if (optMarker.has_value()) {
+            const Json jsMarker = parseJsonStrict(*optMarker, "marker");
+            check(jsMarker.value("apply_index", uint64_t{0}) == 300 &&
+                      jsMarker.value("processed", uint64_t{0}) == 2,
+                  "失败窗口：进度标记与本次结清数一致");
+        }
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 2, 301, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "失败窗口：下一索引结清剩余 1 条");
+        check(!meta.getGeneric(MetaState::cfMeta(), strQueueKey).has_value(),
+              "失败窗口：剩余项结清后删除队列键");
+        meta.close();
+    }
+}
+
+// consistent 复核队列：游标按稳定 record_id 越过非终态/畸形前缀；扫描预算与处理上限分离；
+// 队列删除后可按 key 续扫，扫到尾部绕回。
+void testReviewQueueConsistentCursor(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    using sp::dumpJson;
+    using sp::parseJsonStrict;
+    const std::string strReceivedAt = "2026-11-30T00:00:03Z";
+    const Json jsSubject = {{"kind", "run"}, {"id", "run-cursor"}};
+    const auto fnEnvelope = [](const std::string &strRecordId, bool bCorrection,
+                               const std::string &strSupersedes) {
+        return Json{{"record_type", "training_run"},
+                    {"record_id", strRecordId},
+                    {"producer", {{"component", "trainer/service"}, {"version", "svc-1"}}},
+                    {"occurred_at", nullptr},
+                    {"event_seq", nullptr},
+                    {"correction",
+                     bCorrection
+                         ? Json{{"supersedes_record_id", strSupersedes},
+                                {"corrected_by", "trainer/service"},
+                                {"corrected_at", "2026-11-30T00:00:00Z"},
+                                {"reason", "cursor"}}
+                         : Json()},
+                    {"payload", {{"schema_version", 1}}}};
+    };
+
+    // A. 非终态前缀 + 可处理项：游标越过 pending 项，删除后仍按 record_id 续扫，尾部绕回。
+    {
+        const std::string strProject = "99999999999999999999999999999996";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-cursor";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-cursor");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1", "cursor/child",
+                                                     "cursor/parent", jsSubject);
+        IngestOutcome childOutcome;
+        check(store.ingestRecords(strProject, {child}, strReceivedAt, {}, childOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "游标用例：等待者登记成功：" + strError);
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "cursor/parent", jsSubject, Json());
+        IngestOutcome parentOutcome;
+        check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "游标用例：父记录登记成功：" + strError);
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/1";
+        const auto optQueue = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+        check(optQueue.has_value(), "游标用例：队列存在");
+        if (optQueue.has_value()) {
+            Json jsQueue = parseJsonStrict(*optQueue, "queue");
+            const Json vValid = jsQueue.value("items", Json::array());
+            check(vValid.is_array() && vValid.size() == 1, "游标用例：原队列含 1 个有效项");
+            Json jsNonterm = {{"record", dumpJson(fnEnvelope("cursor/nonterm", true,
+                                                             "cursor/missing-parent"))},
+                              {"record_id", "cursor/nonterm"},
+                              {"subject", jsSubject},
+                              {"links", Json::array()},
+                              {"gaps", Json::array()},
+                              {"received_at", strReceivedAt}};
+            Json vItems = Json::array({jsNonterm});
+            for (const Json &jsItem : vValid) {
+                vItems.push_back(jsItem);
+            }
+            jsQueue["items"] = vItems;
+            check(meta.putGeneric(MetaState::cfMeta(), strQueueKey, dumpJson(jsQueue)),
+                  "游标用例：预置 [pending, 可处理] 两项");
+        }
+        const std::string strProgressKey =
+            "lineage/review/progress/" + encodeSegment(strProject);
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 400, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "游标用例：第一轮只选中 pending 项、不结清");
+        {
+            const auto optMarker = meta.getGeneric(MetaState::cfMeta(), strProgressKey);
+            check(optMarker.has_value(), "游标用例：第一轮写游标");
+            if (optMarker.has_value()) {
+                const Json jsMarker = parseJsonStrict(*optMarker, "marker");
+                check(jsMarker.value("resume_key", std::string()) == strQueueKey &&
+                          jsMarker.value("resume_offset", uint64_t{99}) == 1,
+                      "游标用例：游标指向下一项的重写后 offset");
+            }
+        }
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 401, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "游标用例：第二轮从 record_id 续扫并结清可处理项");
+        const auto fnQueueSize = [&]() {
+            const auto optValue = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+            if (!optValue.has_value()) {
+                return size_t{0};
+            }
+            try {
+                return parseJsonStrict(*optValue, "queue").value("items", Json::array()).size();
+            } catch (const std::exception &) {
+                return size_t{0};
+            }
+        };
+        check(fnQueueSize() == 1, "游标用例：仅删除已结清项，pending 项保留");
+        check(store.readIdentity(strProject, "trainer/service", "cursor/child").has_value(),
+              "游标用例：可处理项已实际登记");
+        // 第三轮：不命中 limit 上限，扫到尾部后游标重置为从头开始。
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 402, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "游标用例：尾部重置并重新选中 pending");
+        {
+            const auto optMarker = meta.getGeneric(MetaState::cfMeta(), strProgressKey);
+            check(optMarker.has_value(), "游标用例：空扫也写游标");
+            if (optMarker.has_value()) {
+                const Json jsMarker = parseJsonStrict(*optMarker, "marker");
+                check(jsMarker.value("resume_key", std::string()).empty(),
+                      "游标用例：扫到尾部后游标绕回空");
+            }
+        }
+        // 追加第二个队列 key，验证 limit 用尽后下一轮跨 key 续扫。
+        const std::string strQueueKey2 = "lineage/review/" + encodeSegment(strProject) + "/2";
+        const Json jsQueue2 = {
+            {"project_id", strProject},
+            {"parent_record_id", "cursor/other-parent"},
+            {"parent_seq", 2},
+            {"items", Json::array({Json{{"record", dumpJson(fnEnvelope("cursor/second", false,
+                                                                      ""))},
+                                        {"record_id", "cursor/second"},
+                                        {"links", Json::array()},
+                                        {"gaps", Json::array()},
+                                        {"received_at", strReceivedAt}}})}};
+        check(meta.putGeneric(MetaState::cfMeta(), strQueueKey2, dumpJson(jsQueue2)),
+              "游标用例：预置第二个队列 key");
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 403, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "游标用例：选中 /1 的 pending 项后因 limit 停在 /2 之前");
+        check(fnQueueSize() == 1, "游标用例：pending 项保留");
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 404, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "游标用例：下一轮跨 key 结清 /2");
+        check(store.readIdentity(strProject, "trainer/service", "cursor/second").has_value(),
+              "游标用例：第二个队列 key 的项已登记");
+        meta.close();
+    }
+
+    // B. 扫描预算：大量畸形项先耗尽预算，下一轮继续并结清后方有效项。
+    {
+        const std::string strProject = "99999999999999999999999999999997";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-scan-budget";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-scan-budget");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/2";
+        Json jsQueue = {{"project_id", strProject},
+                        {"parent_record_id", "budget/parent"},
+                        {"parent_seq", 2},
+                        {"items", Json::array()}};
+        for (int n = 0; n < 400; ++n) {
+            char szId[32];
+            std::snprintf(szId, sizeof(szId), "budget-bad-%03d", n);
+            jsQueue["items"].push_back(Json{{"record_id", szId}});
+        }
+        jsQueue["items"].push_back(
+            Json{{"record", dumpJson(fnEnvelope("budget-good", false, ""))},
+                 {"record_id", "budget-good"},
+                 {"links", Json::array()},
+                 {"gaps", Json::array()},
+                 {"received_at", strReceivedAt}});
+        check(meta.putGeneric(MetaState::cfMeta(), strQueueKey, dumpJson(jsQueue)),
+              "扫描预算用例：预置 400 畸形项 + 1 有效项");
+        const std::string strProgressKey =
+            "lineage/review/progress/" + encodeSegment(strProject);
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 500, nProcessed,
+                                                 strError) &&
+                  nProcessed == 0,
+              "扫描预算用例：第一轮只消耗扫描预算、不结清");
+        {
+            const auto optMarker = meta.getGeneric(MetaState::cfMeta(), strProgressKey);
+            check(optMarker.has_value(), "扫描预算用例：第一轮写游标");
+            if (optMarker.has_value()) {
+                const Json jsMarker = parseJsonStrict(*optMarker, "marker");
+                check(jsMarker.value("resume_offset", uint64_t{0}) == 320,
+                      "扫描预算用例：游标停在本轮最后扫描项之后");
+            }
+        }
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 501, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "扫描预算用例：第二轮续扫并结清后方有效项");
+        check(store.readIdentity(strProject, "trainer/service", "budget-good").has_value(),
+              "扫描预算用例：后方有效项已登记");
+        meta.close();
+    }
+
+    // C. 复核保留原始 source/received_at。
+    {
+        const std::string strProject = "99999999999999999999999999999998";
+        const fs::path pathDb = pathRoot / "lineage-review-consistent-source";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        MetaState meta(config, "lineage-review-consistent-source");
+        meta.open();
+        LineageStore store(meta);
+        std::string strError;
+        ProjectedRecord child = makeCorrectionRecord("trainer/service", "svc-1", "src/child",
+                                                     "src/parent", jsSubject);
+        IngestOutcome childOutcome;
+        check(store.ingestRecords(strProject, {child}, strReceivedAt, {}, childOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "source 用例：等待者登记成功：" + strError);
+        ProjectedRecord parent =
+            makeNormalRecord("trainer/service", "svc-1", "src/parent", jsSubject, Json());
+        IngestOutcome parentOutcome;
+        check(store.ingestRecords(strProject, {parent}, strReceivedAt, {}, parentOutcome, strError,
+                                  IngestSemantics::kConsistent),
+              "source 用例：父记录登记成功：" + strError);
+        const std::string strQueueKey = "lineage/review/" + encodeSegment(strProject) + "/1";
+        const std::string strOriginalReceivedAt = "2020-01-01T00:00:00Z";
+        const Json jsOriginalSource = {{"path", "original/path"},
+                                       {"sha256", sha('a')},
+                                       {"locator",
+                                        {{"kind", "json_pointer"}, {"value", ""}}}};
+        const auto optQueue = meta.getGeneric(MetaState::cfMeta(), strQueueKey);
+        check(optQueue.has_value(), "source 用例：队列存在");
+        if (optQueue.has_value()) {
+            Json jsQueue = parseJsonStrict(*optQueue, "queue");
+            if (!jsQueue["items"].empty()) {
+                jsQueue["items"][0]["source"] = jsOriginalSource;
+                jsQueue["items"][0]["received_at"] = strOriginalReceivedAt;
+            }
+            check(meta.putGeneric(MetaState::cfMeta(), strQueueKey, dumpJson(jsQueue)),
+                  "source 用例：把原始 source/received_at 写回等待项");
+        }
+        size_t nProcessed = 0;
+        check(store.processReviewQueueConsistent(strProject, strReceivedAt, 1, 600, nProcessed,
+                                                 strError) &&
+                  nProcessed == 1,
+              "source 用例：复核结清");
+        const auto optIdentity = store.readIdentity(strProject, "trainer/service", "src/child");
+        check(optIdentity.has_value(), "source 用例：子身份存在");
+        if (optIdentity.has_value()) {
+            const auto optFact =
+                store.readFact(strProject, "src/child", optIdentity->value("record_sha256", ""));
+            check(optFact.has_value(), "source 用例：子事实存在");
+            if (optFact.has_value()) {
+                check(optFact->value("received_at", std::string()) == strOriginalReceivedAt,
+                      "source 用例：保留原始 received_at");
+                check(optFact->value("source", Json::object()) == jsOriginalSource,
+                      "source 用例：保留原始 source");
+            }
+        }
+        meta.close();
+    }
+}
+
 // U0：全 already_received 的批次基础写集合为空，计划仍须执行以支持只写幂等。
 void testIngestRecordsPlanRunsOnAllDuplicateBatch(const fs::path &pathRoot) {
     using namespace sp::engine::lineage;
@@ -3944,6 +5089,10 @@ int main() {
     testIngestRecordsPlanRejectsKeyCollision(pathRoot);
     testIngestRecordsPlanRunsOnAllDuplicateBatch(pathRoot);
     testIngestRecordsPlanStorageFailureAtomic(pathRoot);
+    testLineageConsistentBatchStaging(pathRoot);
+    testReviewQueueConsistentDrain(pathRoot);
+    testReviewQueueConsistentRetainsEvidence(pathRoot);
+    testReviewQueueConsistentCursor(pathRoot);
     std::cout << "血缘核心：" << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures
               << " 项\n";
     return g_nEngineFailures == 0 ? 0 : 1;

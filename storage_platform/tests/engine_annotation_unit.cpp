@@ -3,6 +3,11 @@
 // support 与 fixtures）。
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
+#include "engine/ai_config.h"
+#include "engine/engine_internal.h"
+#include "engine/ai_task_store.h"
+#include "engine/lineage.h"
+#include "engine/lineage_store.h"
 #include "engine/workflow.h"
 
 
@@ -11,6 +16,292 @@
 // applySubmitAnnotationEpisode 曾在 apply 内读本机时钟（created_at）与取随机数
 // （submission_id）：多节点下各副本落盘不同，failover 后同键重放拿到的
 // submission_id 也与首次响应不一致。
+// cv26 标注提交血缘 outbox：Leader 从正式 JSONL 提取紧凑配方；apply 在分配实际版本/
+// Manifest/父版本后组装 platform_annotation 事实并与业务写同批落 outbox。验证：
+//   - 同批：直接 apply 后 outbox 已有事实（尚未 drain）；
+//   - 实际版本/摘要/父版本：连续两个 episode 得到 v2/v3，v3 的 expected_parent 为 2；
+//   - 失败不留半状态：功能启用但缺配方 -> invalid_annotation，无新版本/无 outbox；
+//   - 非血缘业务不变：功能关闭时无配方提交照常成功且不写 outbox；
+//   - 最终 drain：API 成功提交后排空既有 outbox 并登记事实/确认条目。
+void testAnnotationSubmitLineageOutbox(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const std::string strProject = "proj-lin-outbox";
+    const std::string strPackageId(32, 'b');
+    const std::string strCreatedAt = "2026-11-30T00:00:00Z";
+    const std::string strPublishedAt = "2026-11-30T00:00:01Z";
+    const int64_t i64NowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    const std::string strRawPath = "ds/meta/info.json";
+
+    fs::remove_all(pathRoot / "annotation-lineage-outbox");
+    sp::Config config = makeEngineConfig(pathRoot / "annotation-lineage-outbox");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "标注血缘 outbox：引擎启动");
+    waitEngineLeader(engine, "标注血缘 outbox");
+    MetaState *pMeta = metaStateForTest(engine);
+
+    const sp::Json jsRawEntries = sp::Json::array(
+        {{{"path", strRawPath}, {"role", "raw"}, {"blob_id", std::string(32, 'c')}}});
+    const std::string strRawDigest = sp::rawMappingDigest(jsRawEntries);
+    check(sp::parseJsonStrict(
+              applyCommandForTest(engine,
+                                  cmd::encodePutPackageMeta(
+                                      strPackageId,
+                                      sp::dumpJson({{"package_id", strPackageId},
+                                                    {"project_id", strProject},
+                                                    {"next_version", 2},
+                                                    {"latest_version", 1},
+                                                    {"created_at", strCreatedAt}}))),
+              "血缘 outbox pkg")
+              .value("ok", false),
+          "标注血缘 outbox：包记录");
+    check(sp::parseJsonStrict(
+              applyCommandForTest(
+                  engine,
+                  cmd::encodePutPackageVersion(
+                      strPackageId, 1,
+                      sp::dumpJson({{"package_id", strPackageId},
+                                    {"version", 1},
+                                    {"state", "PUBLISHED"},
+                                    {"created_at", strCreatedAt},
+                                    {"published_at", strCreatedAt},
+                                    {"manifest", {{"metadata", sp::Json::object()},
+                                                  {"entries", jsRawEntries}}}}))),
+              "血缘 outbox ver")
+              .value("ok", true),
+          "标注血缘 outbox：发布版本 1");
+
+    const auto fnLeaseDigest = [](uint64_t u64Episode) {
+        return sp::tokenDigest("lease-lin-" + std::to_string(u64Episode));
+    };
+    const auto fnSeedEpisode = [&](uint64_t u64Episode) {
+        AnnotationEpisodeRecord episode;
+        episode.m_strProjectId = strProject;
+        episode.m_strPackageId = strPackageId;
+        episode.m_u64EpisodeIndex = u64Episode;
+        episode.m_u64PublishedVersion = 1;
+        episode.m_u64DraftRevision = 0;
+        episode.m_strLeaseUserId = "user-lin-outbox";
+        episode.m_strLeaseTokenDigest = fnLeaseDigest(u64Episode);
+        episode.i64LeaseExpiresMs = i64NowMs + 3600000;
+        episode.m_strDraftJson = "[]";
+        check(pMeta->putGeneric(MetaState::cfMeta(),
+                                keyAnnotationEpisode(strProject, strPackageId, u64Episode),
+                                encodeAnnotationEpisode(episode)),
+              "标注血缘 outbox：写 episode " + std::to_string(u64Episode));
+    };
+    const auto fnJsonl = [](uint64_t u64Episode) {
+        return std::string("{\"schema_version\":2,\"record\":\"episode\",\"episode_index\":") +
+               std::to_string(u64Episode) +
+               ",\"instruction\":null,\"outcome\":null}\n";
+    };
+    const auto fnSeedBlob = [&](const std::string &strBlobId, const std::string &strJsonl) {
+        ObjectRecord object;
+        object.m_strObjectId = strBlobId;
+        object.m_strTenant = strProject;
+        object.m_u64Size = strJsonl.size();
+        object.m_u64Version = 1;
+        object.m_strSha256 = sp::sha256Hex(strJsonl);
+        object.m_eState = ObjectState::kCommitted;
+        object.i64CreatedAtMs = i64NowMs;
+        check(pMeta->putObject(object), "标注血缘 outbox：写 Blob " + strBlobId);
+    };
+    const auto fnSubmitCommand = [&](uint64_t u64Episode, const std::string &strBlobId,
+                                     const std::string &strJsonl, const std::string &strIdemKey,
+                                     bool bRecipe) {
+        sp::Json js = sp::parseJsonStrict(
+            cmd::encodeSubmitAnnotationEpisode(
+                strProject, strPackageId, u64Episode, fnLeaseDigest(u64Episode), 0, 1, 0, "",
+                sp::annotationJsonlPath("annotation/v2/", u64Episode), "", "",
+                "user-lin-outbox", strBlobId, strJsonl.size(), sp::sha256Hex(strJsonl),
+                strPublishedAt, strCreatedAt, std::string(32, '1' + static_cast<char>(u64Episode)),
+                10000, strIdemKey, "fp-" + strIdemKey, i64NowMs, i64NowMs),
+            "lineage submit command");
+        js["cv"] = cmd::kStateConsistencyCommandVersion;
+        if (bRecipe) {
+            js["lineage_recipe"] = sp::Json{{"episode_index", u64Episode}, {"line", 1}};
+        }
+        return sp::dumpJson(js);
+    };
+    const std::string strOutboxPrefix =
+        "lineage/outbox/" + encodeSegment(strProject) + "/";
+    const auto fnOutbox = [&]() {
+        std::vector<std::pair<std::string, sp::Json>> vOut;
+        for (const auto &entry : pMeta->scanGenericWithKeys(MetaState::cfMeta(), strOutboxPrefix)) {
+            try {
+                vOut.emplace_back(entry.m_strKey,
+                                  sp::parseJsonStrict(entry.m_strValue, "outbox entry"));
+            } catch (const std::exception &) {
+            }
+        }
+        return vOut;
+    };
+
+    lineage::LineageStore lineageStore(*pMeta);
+    uint64_t u64FeatureRevision = 0;
+    check(lineageStore.writeFeature(true, 0, u64FeatureRevision) && u64FeatureRevision == 1,
+          "标注血缘 outbox：启用血缘功能");
+
+    // 1) episode 0 提交：v2 与 outbox 同批；事实使用实际版本/摘要/行号。
+    fnSeedEpisode(0);
+    const std::string strJsonl0 = fnJsonl(0);
+    const std::string strBlob0(32, 'd');
+    fnSeedBlob(strBlob0, strJsonl0);
+    const sp::Json jsSubmit0 = sp::parseJsonStrict(
+        applyCommandForTest(engine,
+                            fnSubmitCommand(0, strBlob0, strJsonl0, "idem-lin-0", true)),
+        "lineage submit 0");
+    check(jsSubmit0.value("ok", false), "标注血缘 outbox：episode 0 提交成功");
+    const sp::Json jsResp0 = jsSubmit0.value("response", sp::Json::object());
+    check(jsResp0.value("version", 0ULL) == 2ULL,
+          "标注血缘 outbox：episode 0 分配版本 2");
+    const std::string strManifest0 = jsResp0.value("manifest_digest", std::string());
+    auto vOutbox0 = fnOutbox();
+    check(vOutbox0.size() == 1, "标注血缘 outbox：episode 0 同批写出一条 outbox");
+    if (vOutbox0.size() == 1) {
+        const sp::Json &jsEntry = vOutbox0[0].second;
+        const sp::Json &jsFact = jsEntry.value("fact", sp::Json::object());
+        const std::string strOutboxId = jsEntry.value("outbox_id", std::string());
+        check(strOutboxId.size() == 32 &&
+                  strOutboxId == sp::sha256Hex(sp::canonicalJson(jsFact)).substr(0, 32) &&
+                  vOutbox0[0].first == strOutboxPrefix + strOutboxId,
+              "标注血缘 outbox：键与 outbox_id 由事实摘要派生");
+        check(jsFact.value("record_type", "") == "platform_annotation" &&
+                  jsFact["subject"].value("version", 0ULL) == 2ULL &&
+                  jsFact["subject"].value("episode_index", 0ULL) == 0ULL &&
+                  jsFact["subject"].value("digest", std::string()) == sp::sha256Hex(strJsonl0) &&
+                  jsFact["source_ref"].value("manifest_digest", std::string()) == strManifest0 &&
+                  jsFact["source"]["locator"].value("value", 0ULL) == 1ULL,
+              "标注血缘 outbox：事实使用实际分配版本/摘要与 JSONL 行号");
+        std::string strFactError;
+        check(lineage::validateNativeFact(jsFact, strFactError),
+              "标注血缘 outbox：事实通过 native_fact 校验");
+    }
+
+    // 2) episode 1 提交：v3 的 expected_parent 是实际父版本 2，outbox 第二条指向 v3。
+    fnSeedEpisode(1);
+    const std::string strJsonl1 = fnJsonl(1);
+    const std::string strBlob1(32, 'e');
+    fnSeedBlob(strBlob1, strJsonl1);
+    const sp::Json jsSubmit1 = sp::parseJsonStrict(
+        applyCommandForTest(engine,
+                            fnSubmitCommand(1, strBlob1, strJsonl1, "idem-lin-1", true)),
+        "lineage submit 1");
+    check(jsSubmit1.value("ok", false), "标注血缘 outbox：episode 1 提交成功");
+    const sp::Json jsResp1 = jsSubmit1.value("response", sp::Json::object());
+    check(jsResp1.value("version", 0ULL) == 3ULL,
+          "标注血缘 outbox：episode 1 分配版本 3");
+    const auto optVersion3 = pMeta->getPackageVersion(strPackageId, 3);
+    check(optVersion3.has_value() &&
+              sp::parseJsonStrict(*optVersion3, "version 3").value("expected_parent_version", 0ULL) ==
+                  2ULL,
+          "标注血缘 outbox：v3 的父版本是实际发布头 2");
+    const auto vOutbox1 = fnOutbox();
+    check(vOutbox1.size() == 2, "标注血缘 outbox：两个 episode 各一条 outbox");
+    bool bEpisode1Fact = false;
+    for (const auto &item : vOutbox1) {
+        const sp::Json &jsFact = item.second.value("fact", sp::Json::object());
+        if (jsFact["subject"].value("episode_index", ~uint64_t{0}) == 1ULL) {
+            bEpisode1Fact = jsFact["subject"].value("version", 0ULL) == 3ULL &&
+                            jsFact["source_ref"].value("manifest_digest", std::string()) ==
+                                jsResp1.value("manifest_digest", std::string());
+        }
+    }
+    check(bEpisode1Fact, "标注血缘 outbox：episode 1 事实指向实际版本 3 与摘要");
+
+    // 3) 功能启用但缺配方：确定性拒绝，不产生版本 4/outbox，旧状态不动。
+    fnSeedEpisode(2);
+    const std::string strJsonl2 = fnJsonl(2);
+    const std::string strBlob2(32, 'f');
+    fnSeedBlob(strBlob2, strJsonl2);
+    const sp::Json jsMissingRecipe = sp::parseJsonStrict(
+        applyCommandForTest(engine,
+                            fnSubmitCommand(2, strBlob2, strJsonl2, "idem-lin-2", false)),
+        "lineage submit missing recipe");
+    check(jsMissingRecipe.value("code", "") == "invalid_annotation" &&
+              !jsMissingRecipe.value("ok", true),
+          "标注血缘 outbox：启用功能时缺配方被拒（" +
+              jsMissingRecipe.value("message", std::string()) + "）");
+    check(!pMeta->getPackageVersion(strPackageId, 4).has_value() &&
+              fnOutbox().size() == 2 &&
+              pMeta->getPackageMeta(strPackageId).has_value() &&
+              sp::parseJsonStrict(*pMeta->getPackageMeta(strPackageId), "pkg after fail")
+                      .value("latest_version", 0ULL) == 3ULL,
+          "标注血缘 outbox：缺配方失败不留下新版本/outbox/发布头推进");
+
+    // 4) 功能关闭：非血缘业务不变，cv26 提交无配方照常成功且不写 outbox。
+    uint64_t u64FeatureOffRevision = 0;
+    check(lineageStore.writeFeature(false, u64FeatureRevision, u64FeatureOffRevision) &&
+              u64FeatureOffRevision == 2,
+          "标注血缘 outbox：关闭血缘功能");
+    fnSeedEpisode(3);
+    const std::string strJsonl3 = fnJsonl(3);
+    const std::string strBlob3(32, '1');
+    fnSeedBlob(strBlob3, strJsonl3);
+    const sp::Json jsDisabled = sp::parseJsonStrict(
+        applyCommandForTest(engine,
+                            fnSubmitCommand(3, strBlob3, strJsonl3, "idem-lin-3", false)),
+        "lineage submit disabled");
+    check(jsDisabled.value("ok", false) &&
+              jsDisabled.value("response", sp::Json::object()).value("version", 0ULL) == 4ULL &&
+              fnOutbox().size() == 2,
+          "标注血缘 outbox：功能关闭时提交照常成功且不写 outbox");
+
+    // 5) 重新启用后走 API 提交，成功后立即 drain 既有 outbox：事实登记、条目确认。
+    uint64_t u64FeatureOnRevision = 0;
+    check(lineageStore.writeFeature(true, u64FeatureOffRevision, u64FeatureOnRevision) &&
+              u64FeatureOnRevision == 3,
+          "标注血缘 outbox：重新启用血缘功能");
+    AnnotationWorkspaceRecord workspace;
+    workspace.m_strProjectId = strProject;
+    workspace.m_strPackageId = strPackageId;
+    workspace.m_u64SourceVersion = 1;
+    workspace.m_strRawDigest = strRawDigest;
+    workspace.m_strPrepState = "READY";
+    workspace.i64UpdatedAtMs = i64NowMs;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationWorkspace(strProject, strPackageId),
+                            encodeAnnotationWorkspace(workspace)),
+          "标注血缘 outbox：工作区 READY");
+    const EngineResult resApi = engine.annotationSubmit(
+        strProject, strPackageId, 2, "lease-lin-2", 0, 1, "idem-lin-api-2", sp::Json::object(),
+        "user-lin-outbox", sp::Json{{"session_digest", ""}});
+    check(resApi.m_nStatus == 201,
+          "标注血缘 outbox：API 提交 201（实际 " + std::to_string(resApi.m_nStatus) + " " +
+              resApi.m_jsBody.dump() + "）");
+    check(resApi.m_jsBody.value("version", 0ULL) == 5ULL,
+          "标注血缘 outbox：API 提交分配版本 5");
+    const auto vOutboxAfterDrain = fnOutbox();
+    check(vOutboxAfterDrain.size() == 3,
+          "标注血缘 outbox：drain 后仍是三条待确认条目（episode 3 无血缘）");
+    bool bAllAcked = !vOutboxAfterDrain.empty();
+    for (const auto &item : vOutboxAfterDrain) {
+        if (!item.second.value("acked", false)) {
+            bAllAcked = false;
+        }
+    }
+    check(bAllAcked, "标注血缘 outbox：API 成功后既有 outbox 已全部确认");
+    if (vOutbox0.size() == 1) {
+        const sp::Json &jsFact0 = vOutbox0[0].second.value("fact", sp::Json::object());
+        const std::string strNativeId0 = jsFact0.value("native_id", std::string());
+        std::vector<sp::Json> vFacts;
+        bool bFound0 = false;
+        if (lineageStore.listFacts(strProject, vFacts)) {
+            for (const sp::Json &jsFact : vFacts) {
+                if (jsFact.value("record_id", std::string()) == strNativeId0) {
+                    bFound0 = true;
+                }
+            }
+        }
+        check(bFound0, "标注血缘 outbox：drain 后 episode 0 事实已登记");
+    }
+    check(pMeta->maxCommandVersion() >= cmd::kStateConsistencyCommandVersion,
+          "标注血缘 outbox：提交使用 cv26 水位");
+    engine.stop();
+}
+
 void testAnnotationSubmitDeterminism(const fs::path &pathRoot) {
     using namespace sp::engine;
     const std::string strProject = "proj-det";
@@ -2148,8 +2439,8 @@ void testAnnotationQualitySubmissionFreeze(const fs::path &pathRoot) {
     check(resSubmit.m_nStatus == 201,
           "新版提交：启用配置后提交 201（实际 " + std::to_string(resSubmit.m_nStatus) + " " +
               resSubmit.m_jsBody.dump() + "）");
-    check(pMeta->maxCommandVersion() == cmd::kQualitySubmissionCommandVersion,
-          "新版提交：提交命令使用 cv=10（实际水位 " +
+    check(pMeta->maxCommandVersion() == cmd::kStateConsistencyCommandVersion,
+          "新版提交：主提交命令使用 cv=26（实际水位 " +
               std::to_string(pMeta->maxCommandVersion()) + "）");
     check(resSubmit.m_jsBody.value("generation", 0ULL) == 1ULL &&
               resSubmit.m_jsBody.value("quality_mode", "") ==
@@ -2663,6 +2954,808 @@ void testAnnotationReviewPaginationReadErrors(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// AI 候选写入草稿（cv30）：服务端解析权威成功结果、确定性 event_id、草稿级 ai_sources、
+// 幂等回放、过期/伪造/跨项目拒绝、整批原子与重启后恢复。
+//
+// 判别性：去掉 apply 内的 getAiWindowResult/冻结上下文复核，或让普通 PUT 覆盖含来源的草稿，
+// 本用例会在“伪造/陈旧被拒”“来源仍存在”处失败。
+void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using sp::Json;
+    const std::string strProject = "proj-ai-import";
+    const std::string strOtherProject = "proj-ai-other";
+    const std::string strPackageId(32, 'a');
+    const std::string strOtherPackageId(32, 'd');
+    const std::string strUser = "user-ai-import";
+    const std::string strLeaseToken = "lease-ai-import";
+    const std::string strLeaseDigest = sp::tokenDigest(strLeaseToken);
+    const std::string strTaskId(32, '1');
+    const std::string strOtherTaskId(32, '9');
+    const std::string strLabelId(32, 'c');
+    const std::string strSid1(32, '2');
+    const std::string strSid2(32, '3');
+    const std::string strSid3(32, '4');
+    const std::string strSidEdge(32, '5');
+    const uint64_t u64StartUs = 0;
+    const uint64_t u64EndUs = 9000000;
+    const uint64_t u64LabelRevision = 7;
+    const int64_t i64NowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    const std::string strManifestDigest(64, 'b');
+    const std::string strInputDigest(64, 'e');
+    const std::string strRequestDigest(64, 'f');
+    const std::string strEvidenceDigest(64, '0');
+    const std::string strCallKey(32, '6');
+    const std::string strWorker = "ai-worker";
+    const std::string strSessionDigest(64, 'a');
+
+    fs::remove_all(pathRoot / "annot-ai-import");
+    sp::Config config = makeEngineConfig(pathRoot / "annot-ai-import");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config);
+    check(engine.start(), "AI 导入：引擎启动");
+    waitEngineLeader(engine, "AI 导入");
+    MetaState *pMeta = metaStateForTest(engine);
+
+    // 显式 per-project 夹具激活（没有用户可调用的 HTTP 激活入口），并准备可信会话、用户
+    // 与 annotation.edit 授权；apply 现在无条件复核权限与租约持有者。
+    check(engine.enableAiAdmissionForTest(strProject), "AI 导入：per-project admission 夹具");
+    WebUserRecord webUser;
+    webUser.m_strUserId = strUser;
+    webUser.m_strUsername = "ai-import-user";
+    webUser.m_strUsernameNormalized = "ai-import-user";
+    webUser.m_strDisplayName = "AI Import User";
+    webUser.m_bDisabled = false;
+    webUser.i64CreatedAtMs = i64NowMs - 1000;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyUser(strUser), encodeWebUser(webUser)),
+          "AI 导入：用户记录写入");
+    WebUserProjectRecord grant;
+    grant.m_strUserId = strUser;
+    grant.m_strProjectId = strProject;
+    grant.m_bCanWrite = true;
+    grant.m_jsPermissions = sp::Json::array({"data.read", "annotation.edit"});
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyUserProject(strUser, strProject),
+                            encodeUserProject(grant)),
+          "AI 导入：annotation.edit 授权写入");
+    WebSessionRecord session;
+    session.m_strDigest = strSessionDigest;
+    session.m_strUserId = strUser;
+    session.m_strProjectId = strProject;
+    session.m_strKind = "program";
+    session.m_strScope = "metadata,transfer";
+    session.i64CreatedAtMs = i64NowMs - 1000;
+    session.i64LastSeenAtMs = i64NowMs - 1000;
+    session.i64AbsoluteExpiresMs = i64NowMs + 3600000;
+    session.m_bRevoked = false;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyWebSession(strSessionDigest),
+                            encodeWebSession(session)),
+          "AI 导入：可信会话写入");
+
+    // 源包版本 1（PUBLISHED，摘要与任务冻结源一致）。
+    sp::Json jsEntries = sp::Json::array();
+    jsEntries.push_back({{"path", "ds/meta/info.json"}, {"role", "raw"}, {"blob_id", "b-raw-ai"}});
+    const std::string strRawDigest = sp::rawMappingDigest(jsEntries);
+    const std::string strPackageJson =
+        sp::dumpJson({{"package_id", strPackageId},
+                      {"project_id", strProject},
+                      {"next_version", 2},
+                      {"latest_version", 1},
+                      {"created_at", "2026-11-30T00:00:00Z"}});
+    const std::string strVersionJson = sp::dumpJson(
+        {{"package_id", strPackageId},
+         {"version", 1},
+         {"state", "PUBLISHED"},
+         {"created_at", "2026-11-30T00:00:00Z"},
+         {"published_at", "2026-11-30T00:00:00Z"},
+         {"manifest_digest", strManifestDigest},
+         {"manifest", {{"metadata", sp::Json::object()}, {"entries", jsEntries}}}});
+    check(sp::parseJsonStrict(
+              applyCommandForTest(engine, cmd::encodePutPackageMeta(strPackageId, strPackageJson)),
+              "ai import pkg")
+              .value("ok", false),
+          "AI 导入：包记录写入");
+    check(sp::parseJsonStrict(
+              applyCommandForTest(engine,
+                                  cmd::encodePutPackageVersion(strPackageId, 1,
+                                                               strVersionJson)),
+              "ai import ver")
+              .value("ok", true),
+          "AI 导入：版本 1 发布");
+
+    // 标签集 revision=7，含一个启用标签。
+    AnnotationLabel label;
+    label.m_strLabelId = strLabelId;
+    label.m_strName = "reach";
+    label.m_strColor = "#112233";
+    label.m_bActive = true;
+    AnnotationLabelSetRecord labels;
+    labels.m_strProjectId = strProject;
+    labels.m_u64Revision = u64LabelRevision;
+    labels.m_vLabels.push_back(label);
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProject),
+                            encodeAnnotationLabels(labels)),
+          "AI 导入：标签集写入");
+
+    // 工作区 READY（annotationAiImport 只要求存在/可读）。
+    AnnotationWorkspaceRecord workspace;
+    workspace.m_strProjectId = strProject;
+    workspace.m_strPackageId = strPackageId;
+    workspace.m_u64SourceVersion = 1;
+    workspace.m_strRawDigest = strRawDigest;
+    workspace.m_strPrepState = "READY";
+    workspace.i64UpdatedAtMs = i64NowMs;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationWorkspace(strProject, strPackageId),
+                            encodeAnnotationWorkspace(workspace)),
+          "AI 导入：工作区 READY");
+
+    // 当前标注用途租约，草稿 revision=0。
+    AnnotationEpisodeRecord episode;
+    episode.m_strProjectId = strProject;
+    episode.m_strPackageId = strPackageId;
+    episode.m_u64EpisodeIndex = 0;
+    episode.m_u64PublishedVersion = 1;
+    episode.m_u64DraftRevision = 0;
+    episode.m_strDraftJson = "[]";
+    episode.m_strLeaseUserId = strUser;
+    episode.m_strLeasePurpose = "annotation";
+    episode.m_strLeaseTokenDigest = strLeaseDigest;
+    episode.i64LeaseExpiresMs = i64NowMs + 3600000;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0),
+                            encodeAnnotationEpisode(episode)),
+          "AI 导入：租约与空草稿写入");
+
+    // 权威 AI 任务/窗口/成功结果。
+    ai::MetaStateAiTaskStoreIo io(*pMeta);
+    Json jsConfig = {{"schema", "sp_ai_openai_config_v1"}, {"revision", 1},
+                     {"protocol", "openai_response"}};
+    check(pMeta->putGeneric(MetaState::cfMeta(), ai::kOpenAiConfigCurrentKey,
+                            sp::dumpJson(jsConfig)),
+          "AI 导入：冻结配置写入");
+    ai::AiTaskCreateCommand create;
+    create.m_strProjectId = strProject;
+    create.m_strTaskId = strTaskId;
+    create.m_strWindowId = ai::aiWindowId(strTaskId, "0", u64StartUs, u64EndUs);
+    create.m_strCreatedBy = "creator-ai";
+    create.m_i64CreatedAtMs = i64NowMs - 1000;
+    create.m_eKind = ai::AiTaskKind::kAnnotationCandidate;
+    create.m_source = ai::AiSourceRef{strPackageId, 1, strManifestDigest};
+    create.m_strInputManifestDigest = strInputDigest;
+    create.m_strPreviewPackageId = "pkg-preview-ai";
+    create.m_u64PreviewVersion = 1;
+    create.m_strPreviewManifestDigest = strManifestDigest;
+    create.m_strEpisodeId = "0";
+    create.m_u64EpisodeDurationUs = 10000000;
+    create.m_u64StartUs = u64StartUs;
+    create.m_u64EndUs = u64EndUs;
+    create.m_target.m_eKind = ai::AiTaskKind::kAnnotationCandidate;
+    create.m_target.m_annotation.m_u64LabelRevision = u64LabelRevision;
+    create.m_strModelProfileId = "profile-ai";
+    create.m_u64ModelProfileRevision = 1;
+    create.m_strPromptId = "prompt-ai";
+    create.m_u64PromptRevision = 1;
+    create.m_strServiceConfigDigest = sp::jsonDigest(jsConfig);
+    create.m_strRequestParametersDigest = strRequestDigest;
+    create.m_strConsentDigest = strEvidenceDigest;
+    check(ai::createAiTask(io, create).m_eStatus == ai::AiStoreStatus::kApplied,
+          "AI 导入：任务创建");
+    ai::AiTaskClaimCommand claim;
+    claim.m_strProjectId = strProject;
+    claim.m_strTaskId = strTaskId;
+    claim.m_strOwnerUserId = strWorker;
+    claim.m_u64ExpectedAttempt = 0;
+    claim.m_strLeaseDigest = strLeaseDigest;
+    claim.m_i64LeaseExpiresMs = i64NowMs + 600000;
+    claim.m_i64NowMs = i64NowMs;
+    check(ai::claimAiTask(io, claim).m_eStatus == ai::AiStoreStatus::kApplied,
+          "AI 导入：任务领取");
+    ai::AiWindowCallCommand call;
+    call.m_strProjectId = strProject;
+    call.m_strTaskId = strTaskId;
+    call.m_strWindowId = create.m_strWindowId;
+    call.m_strOwnerUserId = strWorker;
+    call.m_u64Attempt = 1;
+    call.m_strLeaseDigest = strLeaseDigest;
+    call.m_strCallKey = strCallKey;
+    call.m_strRequestDigest = strRequestDigest;
+    call.m_strEvidenceManifestDigest = strEvidenceDigest;
+    call.m_strEvidenceManifestJson = "{}";
+    call.m_i64NowMs = i64NowMs;
+    const ai::AiWindowCallResult called = ai::beginAiWindowCall(io, call);
+    check(called.m_eStatus == ai::AiStoreStatus::kApplied && called.m_bAuthorized,
+          "AI 导入：begin-call 授权");
+
+    const auto fnItem = [&](const std::string &strSid, const std::string &strKind,
+                            uint64_t u64Start, uint64_t u64End, bool bEdge,
+                            const Json &jsAttrs) {
+        return Json{{"suggestion_id", strSid},
+                    {"kind", strKind},
+                    {"label_id", strLabelId},
+                    {"start_us", u64Start},
+                    {"end_us", u64End},
+                    {"edge_truncated", bEdge},
+                    {"attrs", jsAttrs},
+                    {"rationale", "model prose must not be persisted"},
+                    {"evidence_refs", Json::array()}};
+    };
+    Json jsProjection = Json::array();
+    jsProjection.push_back(fnItem(strSid1, "interval", 1000000, 2000000, false,
+                                  Json{{"arm", "left"}, {"object_id", nullptr}}));
+    jsProjection.push_back(fnItem(strSid2, "point", 3000000, 3000000, false,
+                                  Json{{"arm", nullptr}, {"object_id", "obj-1"}}));
+    jsProjection.push_back(fnItem(strSid3, "interval", 4000000, 5000000, false,
+                                  Json{{"arm", nullptr}, {"object_id", nullptr}}));
+    jsProjection.push_back(fnItem(strSidEdge, "interval", 0, 1000000, true, Json::object()));
+    Json jsResult = {{"schema", "sp_ai_result_v1"}, {"items", Json::array()}};
+    ai::AiWindowResultCommand result;
+    result.m_strProjectId = strProject;
+    result.m_strTaskId = strTaskId;
+    result.m_strWindowId = create.m_strWindowId;
+    result.m_strOwnerUserId = strWorker;
+    result.m_u64Attempt = 1;
+    result.m_strLeaseDigest = strLeaseDigest;
+    result.m_strCallKey = strCallKey;
+    result.m_i64NowMs = i64NowMs;
+    result.m_eOutcome = ai::AiWindowOutcome::kSucceeded;
+    result.m_strRequestDigest = strRequestDigest;
+    result.m_strEvidenceManifestDigest = strEvidenceDigest;
+    result.m_strResultJson = sp::canonicalJson(jsResult);
+    result.m_strResultDigest = sp::jsonDigest(jsResult);
+    result.m_strProjectionJson = sp::canonicalJson(jsProjection);
+    const ai::AiWindowSuccessResult recorded =
+        ai::recordAiWindowSuccessAndFinalize(io, result);
+    check(recorded.m_eStatus == ai::AiStoreStatus::kApplied ||
+              recorded.m_eStatus == ai::AiStoreStatus::kReplayed,
+          "AI 导入：成功结果落盘");
+
+    // 无租约/伪造令牌：apply 在写入前拒绝。
+    EngineResult resNoLease = engine.annotationAiImport(
+        strProject, strPackageId, 0, "forged-lease", 0, strTaskId, {strSid1},
+        "ai-import-nolease", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resNoLease.m_nStatus == 409 &&
+              resNoLease.m_jsBody["error"].value("code", std::string()) == "lease_conflict",
+          "AI 导入：伪造/无租约 -> 409 lease_conflict（实际 " +
+              std::to_string(resNoLease.m_nStatus) + " " +
+              sp::dumpJson(resNoLease.m_jsBody) + "）");
+    // 操作者与租约持有者不符（即使持有另一份有效会话）也必须拒绝。
+    EngineResult resWrongActor = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1},
+        "ai-import-wrong-actor", "user-other", Json{{"session_digest", strSessionDigest}});
+    check(resWrongActor.m_nStatus == 409 &&
+              resWrongActor.m_jsBody["error"].value("code", std::string()) == "lease_conflict",
+          "AI 导入：操作者非租约持有者 -> 409 lease_conflict");
+
+    // 正常导入两条候选。
+    EngineResult resImport = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1, strSid2},
+        "ai-import-1", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resImport.m_nStatus == 200 &&
+              resImport.m_jsBody.value("draft_revision", uint64_t{0}) == 1 &&
+              resImport.m_jsBody.value("events", Json::array()).size() == 2 &&
+              resImport.m_jsBody.value("ai_sources", Json::array()).size() == 2 &&
+              resImport.m_jsBody.value("imported_ids", Json::array()).size() == 2,
+          "AI 导入：两条候选写入草稿（实际 " + std::to_string(resImport.m_nStatus) + " " +
+              sp::dumpJson(resImport.m_jsBody) + "）");
+    const Json jsImported = resImport.m_jsBody.value("events", Json::array());
+    const Json jsSourcesImported = resImport.m_jsBody.value("ai_sources", Json::array());
+    check(jsImported.size() == 2 &&
+              jsImported[0].value("kind", std::string()) == "interval" &&
+              jsImported[1].value("kind", std::string()) == "point" &&
+              jsImported[0].value("attrs", Json::object()).value("arm", std::string()) == "left" &&
+              !jsImported[1].value("attrs", Json::object()).contains("arm") &&
+              jsImported[1].value("attrs", Json::object()).value("object_id", std::string()) ==
+                  "obj-1" &&
+              jsImported[0].value("note", std::string("x")).empty() &&
+              jsImported[0].value("event_id", std::string()).size() == 32,
+          "AI 导入：事件归一化（null attrs 省略、note 为空、确定性 ID）");
+    check(jsSourcesImported[0].value("task_id", std::string()) == strTaskId &&
+              jsSourcesImported[0].value("window_id", std::string()) == create.m_strWindowId &&
+              jsSourcesImported[0].value("result_digest", std::string()) == result.m_strResultDigest &&
+              jsSourcesImported[0].value("source_event_digest", std::string()).size() == 64 &&
+              jsSourcesImported[0].value("imported_event_digest", std::string()).size() == 64 &&
+              jsSourcesImported[0].value("baseline_target", Json::object())
+                      .value("label_revision", uint64_t{0}) == u64LabelRevision &&
+              sp::dumpJson(jsSourcesImported).find("model prose") == std::string::npos,
+          "AI 导入：来源为紧凑证据快照且不含模型正文");
+
+    // 同一 Idempotency-Key 同正文重放：同一结果、不重复写事件。
+    EngineResult resReplay = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1, strSid2},
+        "ai-import-1", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resReplay.m_nStatus == 200 &&
+              resReplay.m_jsBody.value("draft_revision", uint64_t{0}) == 1 &&
+              resReplay.m_jsBody.value("events", Json::array()).size() == 2 &&
+              resReplay.m_jsBody.value("ai_sources", Json::array()).size() == 2,
+          "AI 导入：同键重放返回原结果（实际 " + std::to_string(resReplay.m_nStatus) + " " +
+              sp::dumpJson(resReplay.m_jsBody) + "）");
+    // 同键异正文：409 idempotency_conflict。
+    EngineResult resKeyConflict = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1},
+        "ai-import-1", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resKeyConflict.m_nStatus == 409 &&
+              resKeyConflict.m_jsBody["error"].value("code", std::string()) ==
+                  "idempotency_conflict",
+          "AI 导入：同键异正文 -> 409 idempotency_conflict");
+
+    // 整批原子：第一条新候选合法、第二条截断候选非法 -> 整批拒绝，草稿不推进。
+    EngineResult resAtomic = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 1, strTaskId, {strSid3, strSidEdge},
+        "ai-import-atomic", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resAtomic.m_nStatus == 422 &&
+              resAtomic.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_edge_confirmation_required",
+          "AI 导入：截断候选整批拒绝（实际 " + std::to_string(resAtomic.m_nStatus) + " " +
+              sp::dumpJson(resAtomic.m_jsBody) + "）");
+    const auto optEpisodeAfterAtomicRaw =
+        pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optEpisodeAfterAtomic =
+        optEpisodeAfterAtomicRaw.has_value()
+            ? decodeAnnotationEpisode(*optEpisodeAfterAtomicRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optEpisodeAfterAtomic.has_value() &&
+              optEpisodeAfterAtomic->m_u64DraftRevision == 1 &&
+              sp::parseJsonStrict(optEpisodeAfterAtomic->m_strDraftJson, "draft").size() == 2 &&
+              sp::parseJsonStrict(optEpisodeAfterAtomic->m_strAiSourcesJson, "sources").size() == 2,
+          "AI 导入：失败批不产生部分事件/来源，修订号不变");
+    // 伪造的 suggestion_id（形状合法但不在权威投影）必须整批拒绝，且不写草稿。
+    EngineResult resForged = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 1, strTaskId, {std::string(32, '7')},
+        "ai-import-forged", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resForged.m_nStatus == 422 &&
+              resForged.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_suggestion_not_found",
+          "AI 导入：伪造候选 ID -> 422 ai_suggestion_not_found");
+    const auto optEpisodeAfterForgedRaw =
+        pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optEpisodeAfterForged =
+        optEpisodeAfterForgedRaw.has_value()
+            ? decodeAnnotationEpisode(*optEpisodeAfterForgedRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optEpisodeAfterForged.has_value() &&
+              optEpisodeAfterForged->m_u64DraftRevision == 1 &&
+              sp::parseJsonStrict(optEpisodeAfterForged->m_strDraftJson, "draft").size() == 2,
+          "AI 导入：伪造候选不推进修订号");
+    check(engine.annotationSaveDraft(strProject, strPackageId, 0, strLeaseToken, 1,
+                                     Json::array(), Json::object())
+                  .m_nStatus == 409,
+          "AI 导入：含来源的草稿拒绝普通 draft PUT（不改动/不清空来源）");
+
+    // cv31 来源感知保存：只读服务端来源，客户端不能自带 ai_sources。
+    const std::string strEvent0 = jsImported[0].value("event_id", std::string());
+    const std::string strEvent1 = jsImported[1].value("event_id", std::string());
+    Json jsLatestEvents = jsImported;
+    EngineResult resSave0 = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 1, jsLatestEvents, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSave0.m_nStatus == 200 &&
+              resSave0.m_jsBody.value("draft_revision", uint64_t{0}) == 2 &&
+              resSave0.m_jsBody.value("ai_sources", Json::array()).size() == 2 &&
+              resSave0.m_jsBody.value("review_required_event_ids", Json::array()).empty(),
+          "AI 保存：无改动保存成功且返回来源（实际 " + std::to_string(resSave0.m_nStatus) + " " +
+              sp::dumpJson(resSave0.m_jsBody) + "）");
+    // 修改有来源事件并提供当前内容修订理由 -> ATTACHED，理由持久化，无 review_required。
+    Json jsEdited = jsImported;
+    jsEdited[0]["note"] = "人工调整";
+    Json jsReasons = Json::object();
+    jsReasons[strEvent0] = "调整了动作边界";
+    EngineResult resSaveEdit = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 2, jsEdited, Json::object(), jsReasons,
+        strUser, Json{{"session_digest", strSessionDigest}});
+    const Json jsEditedSources = resSaveEdit.m_jsBody.value("ai_sources", Json::array());
+    check(resSaveEdit.m_nStatus == 200 &&
+              resSaveEdit.m_jsBody.value("draft_revision", uint64_t{0}) == 3 &&
+              jsEditedSources.size() == 2 &&
+              jsEditedSources[0].value("state", std::string()) == "ATTACHED" &&
+              jsEditedSources[0].value("reason", std::string()) == "调整了动作边界" &&
+              !jsEditedSources[0].value("review_required", true),
+          "AI 保存：有理由的调整保留 ATTACHED 与理由");
+    jsLatestEvents = jsEdited;
+    // 再次修改但未给理由：允许保存草稿，但标记 review_required（提交必须失败）。
+    Json jsNoReason = jsEdited;
+    jsNoReason[0]["note"] = "再次调整";
+    EngineResult resSaveNoReason = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 3, jsNoReason, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSaveNoReason.m_nStatus == 200 &&
+              resSaveNoReason.m_jsBody.value("draft_revision", uint64_t{0}) == 4 &&
+              resSaveNoReason.m_jsBody.value("review_required_event_ids", Json::array()).size() == 1,
+          "AI 保存：无理由调整标 review_required 但不阻断保存");
+    // 非法理由（指向不存在事件）整批拒绝，旧草稿/修订/租约保持。
+    Json jsBadReasons = Json::object();
+    jsBadReasons[std::string(32, '8')] = "错位理由";
+    EngineResult resBadReason = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 4, jsNoReason, Json::object(), jsBadReasons,
+        strUser, Json{{"session_digest", strSessionDigest}});
+    check(resBadReason.m_nStatus == 422 &&
+              resBadReason.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_provenance_reason_unknown_event",
+          "AI 保存：非法理由 -> 422 且不写草稿（实际 " +
+              std::to_string(resBadReason.m_nStatus) + " " +
+              sp::dumpJson(resBadReason.m_jsBody) + "）");
+    const auto optAfterBadReasonRaw =
+        pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optAfterBadReason =
+        optAfterBadReasonRaw.has_value()
+            ? decodeAnnotationEpisode(*optAfterBadReasonRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optAfterBadReason.has_value() && optAfterBadReason->m_u64DraftRevision == 4 &&
+              optAfterBadReason->m_strLeaseTokenDigest == strLeaseDigest,
+          "AI 保存：非法理由不推进修订号、不丢租约");
+    // 删除有来源事件 -> REMOVED；同一 event_id 撤销恢复 -> ATTACHED。
+    Json jsDeleted = Json::array();
+    jsDeleted.push_back(jsImported[0]);
+    EngineResult resDelete = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 4, jsDeleted, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resDelete.m_nStatus == 200 &&
+              resDelete.m_jsBody.value("ai_sources", Json::array())[1].value(
+                  "state", std::string()) == "REMOVED",
+          "AI 保存：删除来源事件标 REMOVED 并保留来源记录");
+    EngineResult resUndo = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken,
+        resDelete.m_jsBody.value("draft_revision", uint64_t{0}), jsImported, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resUndo.m_nStatus == 200 &&
+              resUndo.m_jsBody.value("ai_sources", Json::array())[1].value(
+                  "state", std::string()) == "ATTACHED",
+          "AI 保存：同一 event_id 撤销恢复 ATTACHED");
+    jsLatestEvents = jsImported;
+
+    // 跨项目：另一个项目即使有工作区/租约与权限，也不能用本项目的任务 ID 导入。
+    check(engine.enableAiAdmissionForTest(strOtherProject),
+          "AI 导入：另一项目 admission 夹具");
+    WebUserProjectRecord otherGrant;
+    otherGrant.m_strUserId = strUser;
+    otherGrant.m_strProjectId = strOtherProject;
+    otherGrant.m_bCanWrite = true;
+    otherGrant.m_jsPermissions = sp::Json::array({"data.read", "annotation.edit"});
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyUserProject(strUser, strOtherProject),
+                            encodeUserProject(otherGrant)),
+          "AI 导入：另一项目 annotation.edit 授权");
+    AnnotationWorkspaceRecord otherWorkspace;
+    otherWorkspace.m_strProjectId = strOtherProject;
+    otherWorkspace.m_strPackageId = strOtherPackageId;
+    otherWorkspace.m_u64SourceVersion = 1;
+    otherWorkspace.m_strRawDigest = strRawDigest;
+    otherWorkspace.m_strPrepState = "READY";
+    otherWorkspace.i64UpdatedAtMs = i64NowMs;
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationWorkspace(strOtherProject, strOtherPackageId),
+                            encodeAnnotationWorkspace(otherWorkspace)),
+          "AI 导入：另一项目工作区写入");
+    AnnotationEpisodeRecord otherEpisode;
+    otherEpisode.m_strProjectId = strOtherProject;
+    otherEpisode.m_strPackageId = strOtherPackageId;
+    otherEpisode.m_u64EpisodeIndex = 0;
+    otherEpisode.m_u64DraftRevision = 0;
+    otherEpisode.m_strDraftJson = "[]";
+    otherEpisode.m_strLeaseUserId = strUser;
+    otherEpisode.m_strLeasePurpose = "annotation";
+    otherEpisode.m_strLeaseTokenDigest = strLeaseDigest;
+    otherEpisode.i64LeaseExpiresMs = i64NowMs + 3600000;
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationEpisode(strOtherProject, strOtherPackageId, 0),
+                            encodeAnnotationEpisode(otherEpisode)),
+          "AI 导入：另一项目租约写入");
+    EngineResult resCross = engine.annotationAiImport(
+        strOtherProject, strOtherPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1},
+        "ai-import-cross", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resCross.m_nStatus == 404 &&
+              resCross.m_jsBody["error"].value("code", std::string()) == "not_found",
+          "AI 导入：跨项目任务 ID -> 404 not_found（实际 " +
+              std::to_string(resCross.m_nStatus) + " " + sp::dumpJson(resCross.m_jsBody) + "）");
+    // 非正到期时刻不再被当作“无到期”：0 必须在租约阶段拒绝。
+    otherEpisode.i64LeaseExpiresMs = 0;
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationEpisode(strOtherProject, strOtherPackageId, 0),
+                            encodeAnnotationEpisode(otherEpisode)),
+          "AI 导入：另一项目租约到期改为 0");
+    EngineResult resZeroLease = engine.annotationAiImport(
+        strOtherProject, strOtherPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1},
+        "ai-import-zero-lease", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resZeroLease.m_nStatus == 409 &&
+              resZeroLease.m_jsBody["error"].value("code", std::string()) == "lease_conflict",
+          "AI 导入：非正到期时刻 -> 409 lease_conflict");
+
+    // 重启后来源仍可读：新引擎在同一个 pathRoot 上重开，领取返回草稿与来源。
+    const auto optBeforeRestartRaw =
+        pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optBeforeRestart =
+        optBeforeRestartRaw.has_value()
+            ? decodeAnnotationEpisode(*optBeforeRestartRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optBeforeRestart.has_value(), "AI 保存：重启前读取草稿记录");
+    const std::string strDraftBeforeRestart =
+        optBeforeRestart.has_value() ? optBeforeRestart->m_strDraftJson : std::string();
+    engine.stop();
+    DistributedEngine reopened(config);
+    check(reopened.start(), "AI 导入：重启引擎启动");
+    waitEngineLeader(reopened, "AI 导入重启");
+    const EngineResult resReopen = reopened.annotationClaim(strProject, strPackageId, 0, strUser);
+    check(resReopen.m_nStatus == 201 &&
+              resReopen.m_jsBody.value("ai_sources", Json::array()).size() == 2 &&
+              resReopen.m_jsBody.value("draft", Json::array()).size() == 2 &&
+              sp::dumpJson(resReopen.m_jsBody.value("draft", Json::array())) ==
+                  strDraftBeforeRestart,
+          "AI 导入：重启后领取恢复草稿与来源（实际 " + std::to_string(resReopen.m_nStatus) +
+              " " + sp::dumpJson(resReopen.m_jsBody) + "）");
+    const EngineResult resGet = reopened.annotationGetEpisode(strProject, strPackageId, 1, 0);
+    check(resGet.m_nStatus == 200 &&
+              resGet.m_jsBody.value("ai_sources", Json::array()).size() == 2,
+          "AI 导入：GET episode 返回草稿来源（只读，不含令牌/正文）");
+    check(sp::dumpJson(resGet.m_jsBody).find("lease_token") == std::string::npos &&
+              sp::dumpJson(resGet.m_jsBody).find("model prose") == std::string::npos,
+          "AI 导入：读取响应不暴露令牌或模型正文");
+
+    const std::string strReopenLease =
+        resReopen.m_jsBody.value("lease_token", std::string());
+    const uint64_t u64ReopenRevision =
+        resReopen.m_jsBody.value("draft_revision", uint64_t{0});
+    check(!strReopenLease.empty(), "AI 导入：重启后领取拿到新令牌");
+
+    // 正式提交：同一 episode 增加第三条来源，先制造无理由调整（提交必须拒绝），
+    // 再给出理由并删除第三条（提交只采纳仍在的两条：ADJUST + ACCEPT）。
+    EngineResult resThird = reopened.annotationAiImport(
+        strProject, strPackageId, 0, strReopenLease, u64ReopenRevision, strTaskId, {strSid3},
+        "ai-import-third", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resThird.m_nStatus == 200 &&
+              resThird.m_jsBody.value("draft_revision", uint64_t{0}) == 7 &&
+              resThird.m_jsBody.value("events", Json::array()).size() == 3,
+          "AI 提交：第三条来源导入（实际 " + std::to_string(resThird.m_nStatus) + " " +
+              sp::dumpJson(resThird.m_jsBody) + "）");
+    Json jsThree = resThird.m_jsBody.value("events", Json::array());
+    Json jsNoReasonSubmit = jsThree;
+    jsNoReasonSubmit[0]["note"] = "无理由提交";
+    EngineResult resSaveRequired = reopened.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strReopenLease, 7, jsNoReasonSubmit, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSaveRequired.m_nStatus == 200 &&
+              resSaveRequired.m_jsBody.value("draft_revision", uint64_t{0}) == 8 &&
+              resSaveRequired.m_jsBody.value("review_required_event_ids", Json::array()).size() == 1,
+          "AI 提交：无理由调整标记 review_required");
+    EngineResult resSubmitRequired = reopened.annotationSubmit(
+        strProject, strPackageId, 0, strReopenLease, 8, 1, "ai-submit-required",
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSubmitRequired.m_nStatus == 422 &&
+              resSubmitRequired.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_invalid_result",
+          "AI 提交：调整缺少当前修订理由 -> 422 且不发布（实际 " +
+              std::to_string(resSubmitRequired.m_nStatus) + " " +
+              sp::dumpJson(resSubmitRequired.m_jsBody) + "）");
+    const auto optAfterRequiredRaw = metaStateForTest(reopened)->getGeneric(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optAfterRequired =
+        optAfterRequiredRaw.has_value()
+            ? decodeAnnotationEpisode(*optAfterRequiredRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optAfterRequired.has_value() && optAfterRequired->m_u64DraftRevision == 8 &&
+              optAfterRequired->m_u64PublishedVersion == 1 &&
+              !optAfterRequired->m_strLeaseTokenDigest.empty(),
+          "AI 提交：理由拒绝不发布、不推进、不丢租约");
+
+    Json jsFinalEvents = Json::array();
+    jsFinalEvents.push_back(jsThree[0]);
+    jsFinalEvents.push_back(jsThree[1]);
+    jsFinalEvents[0]["note"] = "最终调整";
+    Json jsFinalReasons = Json::object();
+    jsFinalReasons[strEvent0] = "最终调整理由";
+    EngineResult resSaveFinal = reopened.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strReopenLease, 8, jsFinalEvents, Json::object(),
+        jsFinalReasons, strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSaveFinal.m_nStatus == 200 &&
+              resSaveFinal.m_jsBody.value("draft_revision", uint64_t{0}) == 9 &&
+              resSaveFinal.m_jsBody.value("ai_sources", Json::array()).size() == 3,
+          "AI 提交：有理由调整并删除第三条来源");
+    EngineResult resSubmit = reopened.annotationSubmit(
+        strProject, strPackageId, 0, strReopenLease, 9, 1, "ai-submit-ok", Json::object(),
+        strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSubmit.m_nStatus == 201 &&
+              resSubmit.m_jsBody.value("version", uint64_t{0}) == 2 &&
+              !resSubmit.m_jsBody.value("submission_id", std::string()).empty() &&
+              resSubmit.m_jsBody.value("ai_adoptions", Json::array()).size() == 2,
+          "AI 提交：发布成功并写入两条采纳事实（ADJUST + ACCEPT）");
+    const Json jsAdoptions = resSubmit.m_jsBody.value("ai_adoptions", Json::array());
+    bool bHasAdjust = false;
+    bool bHasAccept = false;
+    for (const Json &jsAdoption : jsAdoptions) {
+        const std::string strAction = jsAdoption.value("action", std::string());
+        bHasAdjust = bHasAdjust || strAction == "ADJUST";
+        bHasAccept = bHasAccept || strAction == "ACCEPT";
+    }
+    check(jsAdoptions.size() == 2 && bHasAdjust && bHasAccept,
+          "AI 提交：ACCEPT/ADJUST 与服务端派生一致，删除的来源不采纳");
+    const std::string strAdoptionPrefix = "ai/adoption/" + sp::engine::encodeSegment(strProject) +
+                                          "/" + sp::engine::encodeSegment(strPackageId) + "/";
+    auto vAdoptionRows =
+        metaStateForTest(reopened)->scanGenericWithKeys(MetaState::cfMeta(), strAdoptionPrefix);
+    check(vAdoptionRows.size() == 1, "AI 提交：同一 submission 只写一条采纳事实记录");
+    const auto optAfterSubmitRaw = metaStateForTest(reopened)->getGeneric(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optAfterSubmit =
+        optAfterSubmitRaw.has_value() ? decodeAnnotationEpisode(*optAfterSubmitRaw)
+                                      : std::optional<AnnotationEpisodeRecord>();
+    check(optAfterSubmit.has_value() && optAfterSubmit->m_u64PublishedVersion == 2 &&
+              optAfterSubmit->m_strDraftJson.empty() &&
+              optAfterSubmit->m_strAiSourcesJson.empty(),
+          "AI 提交：发布版本推进且草稿/来源清理与发布同批");
+    EngineResult resSubmitReplay = reopened.annotationSubmit(
+        strProject, strPackageId, 0, strReopenLease, 9, 1, "ai-submit-ok", Json::object(),
+        strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSubmitReplay.m_nStatus == 201 &&
+              resSubmitReplay.m_jsBody.value("submission_id", std::string()) ==
+                  resSubmit.m_jsBody.value("submission_id", std::string()) &&
+              metaStateForTest(reopened)
+                      ->scanGenericWithKeys(MetaState::cfMeta(), strAdoptionPrefix)
+                      .size() == 1,
+          "AI 提交：同键重放返回原事实且不重复采纳/QC");
+    reopened.stop();
+}
+
+void testAnnotationRebindPreview(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const std::string strProject = "proj-rebind-preview";
+    const std::string strPackageId(32, 'a');
+    const std::string strPreviewId(32, 'b');
+    const std::string strOldIndex(32, 'c');
+    const std::string strNewIndex(32, 'd');
+    const std::string strCamera(32, 'e');
+    const std::string strRawDigest = sp::sha256Hex("rebind-raw-map");
+    const std::string strOldManifest = sp::sha256Hex("rebind-old-manifest");
+    const std::string strNewManifest = sp::sha256Hex("rebind-new-manifest");
+    const std::string strOldIndexSha = sp::sha256Hex("rebind-old-index");
+    const std::string strNewIndexSha = sp::sha256Hex("rebind-new-index");
+    const std::string strCameraSha = sp::sha256Hex("rebind-camera");
+    const int64_t i64NowMs = 1700000000123;
+
+    fs::remove_all(pathRoot / "annotation-rebind-preview");
+    sp::Config config = makeEngineConfig(pathRoot / "annotation-rebind-preview");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "预览重绑：引擎启动");
+    waitEngineLeader(engine, "预览重绑");
+    MetaState *pMeta = metaStateForTest(engine);
+
+    const auto fnSeedObject = [&](const std::string &strBlobId, const std::string &strSha) {
+        ObjectRecord object;
+        object.m_strObjectId = strBlobId;
+        object.m_strTenant = strProject;
+        object.m_u64Size = 12;
+        object.m_u32ChunkCount = 1;
+        object.m_u64Version = 1;
+        object.m_strSha256 = strSha;
+        object.m_eState = ObjectState::kCommitted;
+        object.i64CreatedAtMs = 1;
+        check(pMeta->putObject(object), "预览重绑：写对象 " + strBlobId);
+    };
+    fnSeedObject(strOldIndex, strOldIndexSha);
+    fnSeedObject(strNewIndex, strNewIndexSha);
+    fnSeedObject(strCamera, strCameraSha);
+
+    PackageStore sourcePackage;
+    sourcePackage.m_strPackageId = strPackageId;
+    sourcePackage.m_strProjectId = strProject;
+    sourcePackage.m_u64NextVersion = 2;
+    sourcePackage.m_u64LatestVersion = 1;
+    sourcePackage.m_strCreatedAt = "2026-01-01T00:00:00Z";
+    pMeta->putPackageMeta(strPackageId, packageToJson(sourcePackage));
+    PackageStore previewPackage;
+    previewPackage.m_strPackageId = strPreviewId;
+    previewPackage.m_strProjectId = strProject;
+    previewPackage.m_u64NextVersion = 3;
+    previewPackage.m_u64LatestVersion = 2;
+    previewPackage.m_strCreatedAt = "2026-01-01T00:00:00Z";
+    pMeta->putPackageMeta(strPreviewId, packageToJson(previewPackage));
+
+    const auto fnManifest = [&](const std::string &strIndexBlobId) {
+        return sp::Json{{"metadata", sp::Json::object()},
+                        {"entries",
+                         sp::Json::array(
+                             {{{"path", "previews/index.json"},
+                               {"role", "auxiliary"},
+                               {"blob_id", strIndexBlobId}},
+                              {{"path", "previews/episodes/000000/cam0.mp4"},
+                               {"role", "auxiliary"},
+                               {"blob_id", strCamera},
+                               {"sha256", strCameraSha}}})}};
+    };
+    const auto fnSeedVersion = [&](uint64_t u64Version, const std::string &strIndexBlobId,
+                                   const std::string &strManifestDigest) {
+        VersionStore version;
+        version.m_strPackageId = strPreviewId;
+        version.m_u64Version = u64Version;
+        version.m_u64ExpectedParent = u64Version > 1 ? u64Version - 1 : 0;
+        version.m_strState = "PUBLISHED";
+        version.m_strNote = "rebind";
+        version.m_optSource = sp::Json{{"package_id", strPackageId}, {"version", 1}};
+        version.m_optManifest = fnManifest(strIndexBlobId);
+        version.m_strManifestDigest = strManifestDigest;
+        version.m_strCreatedAt = "2026-01-01T00:00:00Z";
+        version.m_strPublishedAt = "2026-01-01T00:00:01Z";
+        check(pMeta->putPackageVersion(strPreviewId, u64Version,
+                                       sp::dumpJson(versionToJson(version, 2))),
+              "预览重绑：预览版本 " + std::to_string(u64Version));
+    };
+    fnSeedVersion(1, strOldIndex, strOldManifest);
+    fnSeedVersion(2, strNewIndex, strNewManifest);
+
+    AnnotationWorkspaceRecord workspace;
+    workspace.m_strProjectId = strProject;
+    workspace.m_strPackageId = strPackageId;
+    workspace.m_u64SourceVersion = 1;
+    workspace.m_strRawDigest = strRawDigest;
+    workspace.m_strPrepState = "READY";
+    workspace.m_strTaskId = "task-rebind";
+    workspace.m_u64PrepRevision = 7;
+    workspace.m_strPreviewPackageId = strPreviewId;
+    workspace.m_u64PreviewVersion = 1;
+    workspace.m_strIndexBlobId = strOldIndex;
+    workspace.m_nProgress = 100;
+    workspace.i64UpdatedAtMs = 111;
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationWorkspace(strProject, strPackageId),
+                            encodeAnnotationWorkspace(workspace)),
+          "预览重绑：工作区记录");
+    AnnotationEpisodeRecord episode;
+    episode.m_strProjectId = strProject;
+    episode.m_strPackageId = strPackageId;
+    episode.m_u64EpisodeIndex = 0;
+    episode.m_u64PublishedVersion = 1;
+    episode.m_u64DraftRevision = 4;
+    episode.m_strDraftJson = "[]";
+    episode.m_strAnnotatorId = "annotator-rebind";
+    episode.m_u64ReviewSeq = 2;
+    const std::string strEpisodeJson = encodeAnnotationEpisode(episode);
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationEpisode(strProject, strPackageId, 0), strEpisodeJson),
+          "预览重绑：标注记录");
+
+    const std::string strCommand = cmd::encodeRebindAnnotationPreviewV1(
+        strProject, strPackageId, strPreviewId, 1, 2, strOldIndex, strNewIndex, 7,
+        strRawDigest, strPackageId, 1, strOldManifest, strNewManifest, strOldIndexSha,
+        strNewIndexSha, i64NowMs);
+    sp::Json jsApplied = sp::parseJsonStrict(
+        applyCommandForTest(engine, strCommand), "预览重绑 apply");
+    check(jsApplied.value("ok", false),
+          "预览重绑：apply 成功（实际 " + sp::dumpJson(jsApplied) + "）");
+
+    const auto optAfterRaw = pMeta->getGeneric(MetaState::cfMeta(),
+                                               keyAnnotationWorkspace(strProject, strPackageId));
+    const auto optAfter =
+        optAfterRaw.has_value() ? decodeAnnotationWorkspace(*optAfterRaw)
+                                : std::optional<AnnotationWorkspaceRecord>();
+    check(optAfter.has_value() && optAfter->m_strPrepState == "READY" &&
+              optAfter->m_strPreviewPackageId == strPreviewId &&
+              optAfter->m_u64PreviewVersion == 2 &&
+              optAfter->m_strIndexBlobId == strNewIndex &&
+              optAfter->m_u64PrepRevision == 8 && optAfter->i64UpdatedAtMs == i64NowMs &&
+              optAfter->m_u64SourceVersion == 1 && optAfter->m_strRawDigest == strRawDigest &&
+              optAfter->m_strTaskId == "task-rebind" && optAfter->m_nProgress == 100,
+          "预览重绑：只更新预览版本/索引/时间戳/修订号，其它字段保持");
+    const auto optOldAfter = pMeta->getPackageVersion(strPreviewId, 1);
+    check(optOldAfter.has_value() &&
+              sp::parseJsonStrict(*optOldAfter, "old preview").value("state", "") ==
+                  "PUBLISHED",
+          "预览重绑：原预览版本仍保留");
+    const auto optEpisodeAfterRaw = pMeta->getGeneric(
+        MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    check(optEpisodeAfterRaw.has_value() && *optEpisodeAfterRaw == strEpisodeJson,
+          "预览重绑：标注/审核/质量记录未被改写");
+
+    sp::Json jsReplay = sp::parseJsonStrict(
+        applyCommandForTest(engine, strCommand), "预览重绑 replay");
+    check(!jsReplay.value("ok", true) &&
+              jsReplay.value("code", std::string()) == "preview_rebind_conflict",
+          "预览重绑：旧 CAS 元组重放被拒绝且不回退工作区");
+    const auto optAfterReplayRaw = pMeta->getGeneric(
+        MetaState::cfMeta(), keyAnnotationWorkspace(strProject, strPackageId));
+    check(optAfterReplayRaw.has_value() &&
+              decodeAnnotationWorkspace(*optAfterReplayRaw)->m_u64PreviewVersion == 2,
+          "预览重绑：拒绝后工作区仍是新版本");
+    engine.stop();
+}
+
 int runEngineAnnotationUnitTests(const fs::path &pathRoot) {
     // B5-6.1-07（D1）：入口校验 + 历史兼容（读取/旧日志重放/快照恢复不追溯拒绝）。
     testManifestPathEntryValidation(pathRoot);
@@ -2674,6 +3767,7 @@ int runEngineAnnotationUnitTests(const fs::path &pathRoot) {
     testAnnotationWorkspaceCasGuard(pathRoot);
     testAnnotationPublishedEventsUnreadable(pathRoot);
     testAnnotationSubmitMigratesV1Entry(pathRoot);
+    testAnnotationSubmitLineageOutbox(pathRoot);
     testAnnotationReviewAtomicAndQcStale(pathRoot);
     testAnnotationDigestPathFromCommand(pathRoot);
     testAnnotationClaimKeepsReviewSeq(pathRoot);
@@ -2685,9 +3779,12 @@ int runEngineAnnotationUnitTests(const fs::path &pathRoot) {
     testAnnotationClaimWritesOnlyEpisodeAndRotatesLease(pathRoot);
     testAnnotationReleaseParsesApplyResult(pathRoot);
     testAnnotationWorkspaceRawFreeze(pathRoot);
+    // 本地诊断：READY 工作区预览重绑只切 preview_version/index_blob_id 与 prep_revision。
+    testAnnotationRebindPreview(pathRoot);
     testAnnotationLeaseExpiryUpperBound(pathRoot);
     testAnnotationWorkflowGates(pathRoot);
     testAnnotationQualitySubmissionFreeze(pathRoot);
+    testAnnotationAiImportProvenance(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

@@ -31,6 +31,7 @@
 #include "common/log.h"
 #include "common/metrics.h"
 #include "common/stream.h"
+#include "engine/request_authorization.h"
 #include "engine/storage_engine.h"
 #include "http/context.h"
 #include "http/request.h"
@@ -116,6 +117,22 @@ public:
     int m_nListVersionsLimit = 0;
     std::string m_strListVersionsCursor;
     bool m_bListVersionsCanWrite = false;
+    std::string m_strAiQueueAfter;
+    bool m_bAiQueueAllowSync = false;
+    // 观测网关是否给当前命令注入了通用 request_authorization。选定项目 + 工作流/
+    // 项目权限开启时，commit 会用这个通用授权覆盖 AI 管理命令自带的全局 admin 作用域。
+    bool m_bAiAuthScopePresent = false;
+    std::string m_strAiAuthScopeProject;
+    std::string m_strAiAuthScopePermission;
+    // AI 管理命令与 AI 只读入口捕获的翻译入参。
+    std::string m_strAiAdminUser;
+    std::string m_strAiAdminSession;
+    std::string m_strAiAdminProject;
+    std::string m_strAiAdminWorker;
+    std::string m_strAiAdminIdemKey;
+    Json m_jsAiAdminBody;
+    uint64_t m_u64AiExpectedRevision = 0;
+    bool m_bAiQcActivation = false;
     PackageQuery m_capturedQuery;
     std::string m_strConvState;
     std::string m_strConvPackage;
@@ -136,6 +153,9 @@ public:
     std::string m_strWebSessionDigest;
     std::string m_strWebSessionProject;
     std::string m_strLoginUser;
+    // 标注预览重绑捕获的翻译入参（项目必须来自路径，不能取自会话当前项目）。
+    std::string m_strRebindProject;
+    Json m_jsRebindBody;
     std::string m_strLoginClient;
     std::string m_strLoginIp;
     int m_nAdminLimit = 0;
@@ -165,6 +185,12 @@ public:
     std::vector<std::string> m_vCalls;
 
 private:
+    void captureAiAuthorizationScope() {
+        m_bAiAuthScopePresent = sp::engine::s_optRequestAuthorization.has_value();
+        if (!m_bAiAuthScopePresent) return;
+        m_strAiAuthScopeProject = sp::engine::s_optRequestAuthorization->m_strProject;
+        m_strAiAuthScopePermission = sp::engine::s_optRequestAuthorization->m_strPermission;
+    }
     void record(const std::string &strName) { m_vCalls.push_back(strName); }
     EngineResult resultFor(const std::string &strName) {
         record(strName);
@@ -194,6 +220,132 @@ private:
         return resultFor("authenticate");
     }
     EngineResult collectMetrics() override { return resultFor("collectMetrics"); }
+
+    EngineResult aiNextQcTask(const std::string &, const std::string &, const std::string &,
+                              const std::string &strAfterTaskId,
+                              bool bAllowSyncClaims) override {
+        m_strAiQueueAfter = strAfterTaskId;
+        m_bAiQueueAllowSync = bAllowSyncClaims;
+        return resultFor("aiNextQcTask");
+    }
+    // AI 只读入口：用于验证当前项目与 data.read 初判。
+    EngineResult aiCapability(const std::string &strProject) override {
+        m_strAiAdminProject = strProject;
+        return resultFor("aiCapability");
+    }
+    EngineResult aiGetTask(const std::string &strProject,
+                           const std::string &strTaskId) override {
+        m_strAiAdminProject = strProject;
+        m_strAiAdminWorker = strTaskId;
+        return resultFor("aiGetTask");
+    }
+    EngineResult aiGetTaskResult(const std::string &strProject,
+                                 const std::string &strTaskId) override {
+        m_strAiAdminProject = strProject;
+        m_strAiAdminWorker = strTaskId;
+        return resultFor("aiGetTaskResult");
+    }
+    // AI 管理命令：命令体自带 request_authorization，网关不得再注入通用授权。
+    EngineResult aiOpenAiConfigPut(const std::string &strUser,
+                                   const std::string &strSession,
+                                   const Json &jsBody,
+                                   const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiOpenAiConfigPut");
+    }
+    EngineResult aiSetFeatures(const std::string &strUser, const std::string &strSession,
+                               const Json &jsBody,
+                               const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiSetFeatures");
+    }
+    EngineResult aiRegisterWorker(const std::string &strUser,
+                                  const std::string &strSession,
+                                  const Json &jsBody,
+                                  const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiRegisterWorker");
+    }
+    EngineResult aiUpdateWorker(const std::string &strUser,
+                                const std::string &strSession,
+                                const std::string &strWorkerId, const Json &jsBody,
+                                const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_strAiAdminWorker = strWorkerId;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiUpdateWorker");
+    }
+    EngineResult aiProjectActivationPut(const std::string &strUser,
+                                        const std::string &strSession,
+                                        const std::string &strProjectId,
+                                        const Json &jsBody,
+                                        const std::string &strIdemKey,
+                                        bool bQc) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_strAiAdminProject = strProjectId;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        m_bAiQcActivation = bQc;
+        return resultFor("aiProjectActivationPut");
+    }
+    EngineResult aiProjectActivationDisable(const std::string &strUser,
+                                            const std::string &strSession,
+                                            const std::string &strProjectId,
+                                            std::uint64_t u64ExpectedRevision,
+                                            const std::string &strIdemKey,
+                                            bool bQc) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_strAiAdminProject = strProjectId;
+        m_u64AiExpectedRevision = u64ExpectedRevision;
+        m_strAiAdminIdemKey = strIdemKey;
+        m_bAiQcActivation = bQc;
+        return resultFor("aiProjectActivationDisable");
+    }
+    EngineResult aiWorkerCredentialIssue(const std::string &strUser,
+                                         const std::string &strSession,
+                                         const std::string &strWorkerId,
+                                         const Json &jsBody,
+                                         const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_strAiAdminWorker = strWorkerId;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiWorkerCredentialIssue");
+    }
+    EngineResult aiWorkerCredentialRevoke(const std::string &strUser,
+                                          const std::string &strSession,
+                                          const std::string &strWorkerId,
+                                          const Json &jsBody,
+                                          const std::string &strIdemKey) override {
+        captureAiAuthorizationScope();
+        m_strAiAdminUser = strUser;
+        m_strAiAdminSession = strSession;
+        m_strAiAdminWorker = strWorkerId;
+        m_jsAiAdminBody = jsBody;
+        m_strAiAdminIdemKey = strIdemKey;
+        return resultFor("aiWorkerCredentialRevoke");
+    }
     int recoverExpiredLeases(int) override { return 0; }
     int purgeDeletedVersions(int) override { return 0; }
     int reclaimOrphans(int) override { return 0; }
@@ -448,6 +600,13 @@ private:
         m_strBlobIfRange = strIfRange;
         m_bBlobHead = bHead;
         return resultFor("annotationReadPreview");
+    }
+    EngineResult annotationRebindPreview(const std::string &strProject,
+                                         const Json &jsBody) override {
+        captureAiAuthorizationScope();
+        m_strRebindProject = strProject;
+        m_jsRebindBody = jsBody;
+        return resultFor("annotationRebindPreview");
     }
 
     // ---- IAdminStore ----
@@ -1564,6 +1723,302 @@ void testAdminEndpoints() {
         setBody(ctxRequest, R"({"name":"proj"})");
         harness.m_upGateway->handle(ctxRequest);
         check(ctxRequest.m_resResponse.m_nStatus == 503, "管理写端点 node_not_member -> 503");
+    }
+}
+
+// ---- AI 任务创建仍 fail-closed ----
+void testAiTaskCreateFailClosed() {
+    Harness harness;
+    auto ctxRequest = makeCtx("POST", "POST /v1/ai-tasks");
+    ctxRequest.m_bWebSession = true;
+    ctxRequest.m_strProjectId = "project-ai";
+    ctxRequest.m_infoSession.m_bAdmin = true;
+    ctxRequest.m_infoSession.m_strUserId = "user-ai";
+    setBody(ctxRequest,
+            R"({"package_id":"pkg-source","source_version":3,"source_manifest_digest":")" +
+                kSha64 +
+                R"(","episode_index":7,"task_kind":"ANNOTATION_CANDIDATE","start_us":0,"end_us":9000000,"modalities":["image","state"],"config_revision":1,"outbound_consent":true})");
+    setHeader(ctxRequest, "idempotency-key", "idem-ai-http");
+    bool bThrew = false;
+    try {
+        harness.m_upGateway->handle(ctxRequest);
+    } catch (const sp::Error &) {
+        bThrew = true;
+    }
+    check(!bThrew && ctxRequest.m_resResponse.m_nStatus == 501,
+          "AI 任务 POST 在准入未完成前 fail-closed 501");
+    check(ctxRequest.m_resResponse.m_strBody.find("ai_create_unavailable") !=
+              std::string::npos,
+          "AI 任务 POST 错误码为 ai_create_unavailable");
+}
+
+void testAiQcQueueGateway() {
+    Harness harness;
+    const auto fnRequest = [] { return makeCtx("GET", "GET /v1/ai-tasks/next-qc"); };
+    auto browser = fnRequest();
+    browser.m_infoSession.m_strKind = "browser";
+    browser.m_infoSession.m_bAdmin = true;
+    harness.m_upGateway->handle(browser);
+    check(browser.m_resResponse.m_nStatus == 403 && !harness.m_pFake->called("aiNextQcTask"),
+          "管理员浏览器会话不得读取 AI Worker 队列");
+
+    auto worker = fnRequest();
+    worker.m_infoSession.m_strKind = "ai_worker";
+    setHeader(worker, "x-ai-queue-after", kId32);
+    harness.m_pFake->setResult("aiNextQcTask", {200, {{"task_id", kId32}}});
+    harness.m_upGateway->handle(worker);
+    check(worker.m_resResponse.m_nStatus == 200 && harness.m_pFake->m_strAiQueueAfter == kId32,
+          "专用 Worker 队列透传规范化游标");
+
+    harness.m_pFake->resetCalls();
+    auto duplicate = fnRequest();
+    duplicate.m_infoSession.m_strKind = "ai_worker";
+    setHeader(duplicate, "x-ai-queue-after", kId32);
+    setHeader(duplicate, "x-ai-queue-after", kId32);
+    harness.m_upGateway->handle(duplicate);
+    check(duplicate.m_resResponse.m_nStatus == 400 && !harness.m_pFake->called("aiNextQcTask"),
+          "拒绝重复的队列游标头");
+}
+
+// AI 能力/任务 GET：与主动学习一致，显式要求当前项目 + data.read；管理员放行。
+// 专用 Worker 的 next-qc 不在闸门内（其路由与身份约束独立）。
+void testAiReadProjectPermission() {
+    struct ReadCase {
+        const char *m_szRoute;
+        const char *m_szCall;
+    };
+    const std::vector<ReadCase> vCases = {
+        {"GET /v1/ai/capability", "aiCapability"},
+        {"GET /v1/ai-tasks/{id}", "aiGetTask"},
+        {"GET /v1/ai-tasks/{id}/result", "aiGetTaskResult"}};
+    for (const auto &item : vCases) {
+        const std::string strRoute(item.m_szRoute);
+        const std::string strCall(item.m_szCall);
+
+        // 未选项目：403 project_required，且不触达引擎。
+        {
+            Harness harness;
+            auto ctxRequest = makeCtx("GET", strRoute);
+            ctxRequest.m_strProjectId.clear();
+            ctxRequest.m_bWebSession = true;
+            setParam(ctxRequest, "id", kId32);
+            harness.m_upGateway->handle(ctxRequest);
+            checkResponseError(ctxRequest, 403, "project_required",
+                               strRoute + " 未选项目 -> 403");
+            check(!harness.m_pFake->called(strCall),
+                  strRoute + " 未选项目不触达引擎");
+        }
+
+        // 非管理员且没有 data.read：403，且不触达引擎。
+        {
+            Harness harness;
+            auto ctxRequest = makeCtx("GET", strRoute);
+            ctxRequest.m_strProjectId = "proj-selected";
+            ctxRequest.m_bWebSession = true;
+            ctxRequest.m_infoSession.m_jsPermissions = Json::array({"data.manage"});
+            setParam(ctxRequest, "id", kId32);
+            harness.m_upGateway->handle(ctxRequest);
+            checkResponseError(ctxRequest, 403, "forbidden",
+                               strRoute + " 缺 data.read -> 403");
+            check(!harness.m_pFake->called(strCall),
+                  strRoute + " 缺 data.read 不触达引擎");
+        }
+
+        // 非管理员持有 data.read：按当前项目放行。
+        {
+            Harness harness;
+            auto ctxRequest = makeCtx("GET", strRoute);
+            ctxRequest.m_strProjectId = "proj-selected";
+            ctxRequest.m_bWebSession = true;
+            ctxRequest.m_infoSession.m_jsPermissions = Json::array({"data.read"});
+            setParam(ctxRequest, "id", kId32);
+            harness.m_upGateway->handle(ctxRequest);
+            check(ctxRequest.m_resResponse.m_nStatus == 200 &&
+                      harness.m_pFake->called(strCall),
+                  strRoute + " 有 data.read 放行");
+            check(harness.m_pFake->m_strAiAdminProject == "proj-selected",
+                  strRoute + " 读取使用当前项目");
+        }
+
+        // 管理员按管理员身份放行，不要求 data.read。
+        {
+            Harness harness;
+            auto ctxRequest = makeCtx("GET", strRoute);
+            ctxRequest.m_strProjectId = "proj-selected";
+            ctxRequest.m_bWebSession = true;
+            ctxRequest.m_infoSession.m_bAdmin = true;
+            ctxRequest.m_infoSession.m_jsPermissions = Json::array();
+            setParam(ctxRequest, "id", kId32);
+            harness.m_upGateway->handle(ctxRequest);
+            check(ctxRequest.m_resResponse.m_nStatus == 200 &&
+                      harness.m_pFake->called(strCall),
+                  strRoute + " 管理员无 data.read 仍放行");
+        }
+    }
+
+    // next-qc 保持 Worker 专用：普通 data.read 闸门不介入。
+    {
+        Harness harness;
+        auto ctxRequest = makeCtx("GET", "GET /v1/ai-tasks/next-qc");
+        ctxRequest.m_strProjectId = "proj-worker";
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_infoSession.m_strKind = "ai_worker";
+        ctxRequest.m_infoSession.m_jsPermissions = Json::array();
+        harness.m_upGateway->handle(ctxRequest);
+        check(ctxRequest.m_resResponse.m_nStatus == 200 &&
+                  harness.m_pFake->called("aiNextQcTask"),
+              "next-qc 不受 AI 只读 data.read 闸门影响");
+    }
+}
+
+// 选定项目 + 项目权限/工作流开启的回归：AI 管理命令在命令体内自带全局 admin
+// request_authorization。网关若再注入通用授权，commit 会用所选会话项目覆盖它，
+// apply 因 project_id 必须为空而拒绝。这里断言这些精确路由不再收到通用注入，
+// 同时未列入豁免的预览重绑仍保持原行为。
+void testAiManagementCommandOwnAuthorization() {
+    // 豁免通用注入不等于放宽管理员要求：网关在触达命令前仍拒绝非管理员/无会话。
+    {
+        Harness harness;
+        sp::Route route;
+        route.m_eAuthMode = sp::AuthMode::kAdminSession;
+        route.m_strRequiredPermission = "admin";
+        auto ctxRequest = makeCtx("PUT", "PUT /v1/admin/ai/openai-config");
+        ctxRequest.m_pRoute = &route;
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_strProjectId = "proj-selected";
+        ctxRequest.m_infoSession.m_bAdmin = false;
+        ctxRequest.m_infoSession.m_jsPermissions = Json::array({"data.manage"});
+        setBody(ctxRequest, R"({"expected_revision":0})");
+        setHeader(ctxRequest, "idempotency-key", "idem-non-admin");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 403, "forbidden",
+                           "AI 管理命令：非管理员 403");
+        check(!harness.m_pFake->called("aiOpenAiConfigPut"),
+              "AI 管理命令：非管理员不触达引擎");
+    }
+    {
+        Harness harness;
+        sp::Route route;
+        route.m_eAuthMode = sp::AuthMode::kAdminSession;
+        route.m_strRequiredPermission = "admin";
+        auto ctxRequest = makeCtx("PUT", "PUT /v1/admin/ai/openai-config");
+        ctxRequest.m_pRoute = &route;
+        ctxRequest.m_bWebSession = false;
+        ctxRequest.m_strProjectId = "proj-selected";
+        setBody(ctxRequest, R"({"expected_revision":0})");
+        setHeader(ctxRequest, "idempotency-key", "idem-no-session");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 401, "unauthorized",
+                           "AI 管理命令：无会话 401");
+        check(!harness.m_pFake->called("aiOpenAiConfigPut"),
+              "AI 管理命令：无会话不触达引擎");
+    }
+
+    struct ManageCase {
+        const char *m_szRoute;
+        const char *m_szCall;
+        const char *m_szBody;
+        bool m_bHasPathId;
+        bool m_bQc;
+    };
+    const std::vector<ManageCase> vCases = {
+        {"PUT /v1/admin/ai/openai-config", "aiOpenAiConfigPut",
+         R"({"expected_revision":0})", false, false},
+        {"POST /v1/admin/features/ai", "aiSetFeatures",
+         R"({"expected_revision":0})", false, false},
+        {"POST /v1/admin/ai-workers", "aiRegisterWorker",
+         R"({"user_id":"worker-user","project_id":"proj-path","enabled":true})", false,
+         false},
+        {"PUT /v1/admin/ai-workers/{id}", "aiUpdateWorker",
+         R"({"expected_revision":0})", true, false},
+        {"PUT /v1/admin/projects/{id}/ai-activation", "aiProjectActivationPut",
+         R"({"expected_revision":0})", true, false},
+        {"PUT /v1/admin/projects/{id}/ai-qc-activation", "aiProjectActivationPut",
+         R"({"expected_revision":0})", true, true},
+        {"POST /v1/admin/projects/{id}/ai-activation/disable",
+         "aiProjectActivationDisable", R"({"expected_revision":7})", true, false},
+        {"POST /v1/admin/projects/{id}/ai-qc-activation/disable",
+         "aiProjectActivationDisable", R"({"expected_revision":7})", true, true},
+        {"POST /v1/admin/ai-workers/{id}/credential", "aiWorkerCredentialIssue",
+         R"({})", true, false},
+        {"POST /v1/admin/ai-workers/{id}/credential/revoke",
+         "aiWorkerCredentialRevoke", R"({})", true, false}};
+
+    for (const auto &item : vCases) {
+        const std::string strRoute(item.m_szRoute);
+        const std::string strCall(item.m_szCall);
+        const std::string strMethod = strRoute.substr(0, strRoute.find(' '));
+
+        Harness harness;
+        sp::Route route;
+        route.m_eAuthMode = sp::AuthMode::kAdminSession;
+        route.m_strRequiredPermission = "admin";
+        auto ctxRequest = makeCtx(strMethod, strRoute);
+        ctxRequest.m_pRoute = &route;
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_strProjectId = "proj-selected";
+        ctxRequest.m_infoSession.m_bAdmin = true;
+        ctxRequest.m_infoSession.m_strUserId = "admin-ai";
+        ctxRequest.m_infoSession.m_strDigest = kSha64;
+        ctxRequest.m_infoSession.m_jsPermissions = Json::array({"data.read"});
+        if (item.m_bHasPathId) setParam(ctxRequest, "id", kId32);
+        setBody(ctxRequest, item.m_szBody);
+        setHeader(ctxRequest, "idempotency-key", "idem-" + strCall);
+        harness.m_upGateway->handle(ctxRequest);
+
+        check(ctxRequest.m_resResponse.m_nStatus == 200,
+              strRoute + " 分派成功");
+        check(harness.m_pFake->called(strCall), strRoute + " 触达命令引擎入口");
+        check(!harness.m_pFake->m_bAiAuthScopePresent,
+              strRoute + " 不注入通用 request_authorization");
+        check(harness.m_pFake->m_strAiAuthScopeProject.empty(),
+              strRoute + " 不把所选项目写入命令授权");
+        if (strCall == "aiProjectActivationPut") {
+            check(harness.m_pFake->m_strAiAdminProject == kId32 &&
+                      harness.m_pFake->m_bAiQcActivation == item.m_bQc,
+                  strRoute + " 项目/QC 用途按路径与前缀透传");
+        }
+        if (strCall == "aiProjectActivationDisable") {
+            check(harness.m_pFake->m_strAiAdminProject == kId32 &&
+                      harness.m_pFake->m_u64AiExpectedRevision == 7 &&
+                      harness.m_pFake->m_bAiQcActivation == item.m_bQc,
+                  strRoute + " 项目/版本/QC 用途按路径与前缀透传");
+        }
+        if (strCall == "aiWorkerCredentialIssue" ||
+            strCall == "aiWorkerCredentialRevoke") {
+            check(harness.m_pFake->m_strAiAdminWorker == kId32,
+                  strRoute + " Worker 取自路径");
+        }
+        if (strCall == "aiOpenAiConfigPut") {
+            check(harness.m_pFake->m_strAiAdminUser == "admin-ai" &&
+                      harness.m_pFake->m_strAiAdminSession == kSha64,
+                  "模型配置保留受信操作者与会话摘要");
+        }
+    }
+
+    // 未核实命令内授权的预览重绑不在豁免名单内：仍走通用注入，保持原行为。
+    {
+        Harness harness;
+        sp::Route route;
+        route.m_eAuthMode = sp::AuthMode::kAdminSession;
+        route.m_strRequiredPermission = "admin";
+        auto ctxRequest = makeCtx(
+            "POST", "POST /v1/admin/projects/{id}/annotation-preview-rebind");
+        ctxRequest.m_pRoute = &route;
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_strProjectId = "proj-selected";
+        ctxRequest.m_infoSession.m_bAdmin = true;
+        ctxRequest.m_infoSession.m_strUserId = "admin-ai";
+        setParam(ctxRequest, "id", "proj-path");
+        setBody(ctxRequest,
+                R"({"package_id":"pkg-source","preview_package_id":"pkg-preview","expected_preview_version":3,"expected_index_blob_id":"idx-old","preview_version":4})");
+        harness.m_upGateway->handle(ctxRequest);
+        check(harness.m_pFake->called("annotationRebindPreview"),
+              "预览重绑仍分派到引擎");
+        check(harness.m_pFake->m_bAiAuthScopePresent &&
+                  harness.m_pFake->m_strAiAuthScopeProject == "proj-selected" &&
+                  harness.m_pFake->m_strAiAuthScopePermission == "admin",
+              "未列入豁免的预览重绑仍走通用 request_authorization 注入");
     }
 }
 
@@ -2751,6 +3206,113 @@ void testActiveLearningRouteTable() {
           "计划确认不接受 GET（方法不匹配 -> 405）");
 }
 
+// 标注工作区换绑不可变预览 v2：管理路由 + 封闭五字段正文，旧绑定版本与索引 blob
+// 作为 CAS 条件。网关只做鉴权边界与字段形状校验，目标预览的解析/校验在引擎。
+void testAnnotationPreviewRebind() {
+    const std::string strRouteName =
+        "POST /v1/admin/projects/{id}/annotation-preview-rebind";
+    const std::string strBody =
+        R"({"package_id":"pkg-source","preview_package_id":"pkg-preview","expected_preview_version":3,"expected_index_blob_id":"idx-old","preview_version":4})";
+
+    // 非管理员：即使持有 data.manage，也不能命中管理员路由的 "admin" 初判权限。
+    {
+        Harness harness;
+        sp::Route route;
+        route.m_eAuthMode = sp::AuthMode::kAdminSession;
+        route.m_strRequiredPermission = "admin";
+        auto ctxRequest = makeCtx("POST", strRouteName);
+        ctxRequest.m_pRoute = &route;
+        setParam(ctxRequest, "id", "proj-path");
+        setBody(ctxRequest, strBody);
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_infoSession.m_bAdmin = false;
+        ctxRequest.m_infoSession.m_strUserId = "user1";
+        ctxRequest.m_infoSession.m_jsPermissions = Json::array({"data.manage"});
+        harness.m_upGateway->handle(ctxRequest);
+        check(ctxRequest.m_resResponse.m_nStatus == 403 &&
+                  !harness.m_pFake->called("annotationRebindPreview"),
+              "标注预览重绑：非管理员 403 且不触达引擎");
+    }
+
+    // 管理员：项目取路径参数而不是会话当前项目；五个字段原样透传。
+    {
+        Harness harness;
+        harness.m_pFake->setResult("annotationRebindPreview", {200, {{"ok", true}}});
+        auto ctxRequest = makeCtx("POST", strRouteName);
+        setParam(ctxRequest, "id", "proj-path");
+        setBody(ctxRequest, strBody);
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_infoSession.m_bAdmin = true;
+        ctxRequest.m_infoSession.m_strUserId = "admin1";
+        harness.m_upGateway->handle(ctxRequest);
+        check(harness.m_pFake->lastCall() == "annotationRebindPreview",
+              "标注预览重绑分派到引擎");
+        check(harness.m_pFake->m_strRebindProject == "proj-path",
+              "重绑项目取路径参数，不取会话当前项目");
+        check(harness.m_pFake->m_jsRebindBody.value("package_id", "") == "pkg-source" &&
+                  harness.m_pFake->m_jsRebindBody.value("preview_package_id", "") ==
+                      "pkg-preview" &&
+                  harness.m_pFake->m_jsRebindBody.value("expected_preview_version", 0) == 3 &&
+                  harness.m_pFake->m_jsRebindBody.value("expected_index_blob_id", "") ==
+                      "idx-old" &&
+                  harness.m_pFake->m_jsRebindBody.value("preview_version", 0) == 4,
+              "重绑正文五个字段逐项透传");
+        check(ctxRequest.m_resResponse.m_nStatus == 200, "重绑成功透传 200");
+    }
+
+    // 封闭字段集：未知字段、缺失字段与 0/非整数版本都在网关拒绝，不触达引擎。
+    const std::vector<std::pair<std::string, std::string>> vBadBodies = {
+        {R"({"package_id":"p","preview_package_id":"q","expected_preview_version":1,"expected_index_blob_id":"i","preview_version":2,"url":"http://evil"})",
+         "未知字段"},
+        {R"({"package_id":"p","preview_package_id":"q","expected_preview_version":1,"preview_version":2})",
+         "缺失 expected_index_blob_id"},
+        {R"({"package_id":"p","preview_package_id":"q","expected_preview_version":0,"expected_index_blob_id":"i","preview_version":2})",
+         "expected_preview_version 为 0"},
+        {R"({"package_id":"p","preview_package_id":"q","expected_preview_version":1,"expected_index_blob_id":"i","preview_version":"2"})",
+         "preview_version 非整数"}};
+    for (const auto &[strBadBody, strWhat] : vBadBodies) {
+        Harness harness;
+        auto ctxRequest = makeCtx("POST", strRouteName);
+        setParam(ctxRequest, "id", "proj-path");
+        setBody(ctxRequest, strBadBody);
+        ctxRequest.m_bWebSession = true;
+        ctxRequest.m_infoSession.m_bAdmin = true;
+        ctxRequest.m_infoSession.m_strUserId = "admin1";
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 400, "invalid_request",
+                           "标注预览重绑拒绝" + strWhat);
+        check(!harness.m_pFake->called("annotationRebindPreview"),
+              "标注预览重绑拒绝" + strWhat + " 未调用引擎");
+    }
+}
+
+// 路由表：重绑是封闭的 POST 管理路由，只声明 kAdminSession，不需要当前项目。
+void testAnnotationPreviewRebindRouteTable() {
+    sp::ApiService service{sp::Config{}};
+    sp::Router router = service.buildRouter();
+    bool bMethodMismatch = false;
+    std::map<std::string, std::string> mapParams;
+    const sp::Route *pRoute = router.match(
+        "POST", "/v1/admin/projects/proj-7/annotation-preview-rebind", mapParams,
+        bMethodMismatch);
+    check(pRoute != nullptr &&
+              pRoute->m_strName ==
+                  "POST /v1/admin/projects/{id}/annotation-preview-rebind" &&
+              pRoute->m_eAuthMode == sp::AuthMode::kAdminSession && pRoute->m_bRequireAuth &&
+              !pRoute->m_bRequireWrite &&
+              pRoute->m_eBodyMode == sp::BodyMode::kBuffered &&
+              pRoute->m_strRequiredPermission == "admin",
+          "预览重绑路由：kAdminSession + admin + buffered 正文");
+    check(pRoute != nullptr && mapParams.count("id") == 1 &&
+              mapParams.at("id") == "proj-7",
+          "预览重绑路由从路径取项目 id");
+    mapParams.clear();
+    const sp::Route *pWrongMethod = router.match(
+        "PUT", "/v1/admin/projects/proj-7/annotation-preview-rebind", mapParams,
+        bMethodMismatch);
+    check(pWrongMethod == nullptr && bMethodMismatch, "预览重绑只接受 POST（PUT -> 405）");
+}
+
 }  // namespace
 
 int main() {
@@ -2782,11 +3344,17 @@ int main() {
     testAnnotationLeaseRemaining();
     testAdminEndpoints();
     testUploadListingAndFilename();
+    testAiTaskCreateFailClosed();
+    testAiQcQueueGateway();
+    testAiReadProjectPermission();
+    testAiManagementCommandOwnAuthorization();
     testRouteDispatch();
     testWorkflowRouteTranslation();
     testActiveLearningRoutes();
     testActiveLearningWorkflowRoutes();
     testActiveLearningRouteTable();
+    testAnnotationPreviewRebind();
+    testAnnotationPreviewRebindRouteTable();
 
     std::cout << (g_nFailures == 0 ? "API 协议翻译层单测全部通过" : "API 协议翻译层单测存在失败")
               << ": " << g_nChecks << " 项检查，失败 " << g_nFailures << " 项\n";

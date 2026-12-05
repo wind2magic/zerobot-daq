@@ -172,6 +172,33 @@ for (const vReq of vBound) {
         `${vReq.method} 带 X-User-ID（登录用户，逐次绑定）`);
 }
 
+console.log("AI 草稿 API：导入只发送候选身份，保存只追加编辑理由");
+{
+  const captures = [];
+  const event = { event_id: "e".repeat(32), kind: "point", label_id: "a".repeat(32), start_us: 3, end_us: 3 };
+  const source = { event_id: event.event_id, task_id: "a".repeat(32), window_id: "b".repeat(32), suggestion_id: "c".repeat(32) };
+  globalThis.fetch = async (url, init) => {
+    captures.push({ url: String(url), method: init.method, body: JSON.parse(init.body), headers: init.headers });
+    return { ok: true, status: 200, json: async () => ({ draft_revision: 8, events: [event], ai_sources: [source] }) };
+  };
+  const imported = await clientBound.importAnnotationAiSuggestions("p/a", 0, "lease", 7, source.task_id,
+    [source.suggestion_id], "import-1");
+  check(captures[0].url.endsWith("/v1/packages/p%2Fa/annotation/episodes/0/ai-import") && captures[0].method === "POST",
+        "导入调用固定端点并编码包 ID");
+  assert.deepEqual(captures[0].body, {
+    lease_token: "lease", expected_draft_revision: 7, task_id: source.task_id, suggestion_ids: [source.suggestion_id],
+  });
+  check(captures[0].headers["Idempotency-Key"] === "import-1" && captures[0].headers["X-Project-ID"] === strProject,
+        "导入绑定项目与显式幂等键");
+  check(imported.ai_sources[0].suggestion_id === source.suggestion_id, "导入响应保留服务端来源");
+  await clientBound.saveAnnotationDraft("p/a", 0, "lease", 8, [event]);
+  await clientBound.saveAnnotationDraft("p/a", 0, "lease", 8, [event], null, { [event.event_id]: "核对了边界" });
+  check(!("ai_edit_reasons" in captures[1].body), "普通草稿请求体不变");
+  assert.deepEqual(captures[2].body, {
+    lease_token: "lease", expected_revision: 8, events: [event], ai_edit_reasons: { [event.event_id]: "核对了边界" },
+  });
+}
+
 console.log("请求头绑定：项目/用户为空时不得发送该头（空串不得当归属发出）");
 const vEmpty = [];
 globalThis.fetch = async (strUrl, mapInit) => {

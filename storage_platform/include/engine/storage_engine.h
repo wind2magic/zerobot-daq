@@ -107,6 +107,13 @@ public:
     // - admin_audit/ 审计：按显式 ADMIN_AUDIT_RETENTION_DAYS 回收，<= 0 表示不回收。
     virtual int reclaimAdminOpRecords(int nLimit) = 0;
     virtual int pruneAdminAuditRecords(int nLimit) = 0;
+    /**
+     * @brief 有界提交已到期的 AI 任务过期命令（cv27 `ai_task_expire_v1`）。
+     *
+     * Leader 门控、有限激活项目页 + 单项目任务页；只复用既有到期 CAS，不重试、不发网络、
+     * 不创建新 op。默认无操作，便于非分布式后端与旧实现保持接口兼容。
+     */
+    virtual int expireAiTasks(int) { return 0; }
     // 修复巡检（§6.3）：本节点应持有但本地缺失的块，从健康副本拉回；
     // 返回修复的块数。单节点后端为无操作。
     virtual int repairMissingReplicas(int nLimit) = 0;
@@ -453,6 +460,23 @@ public:
     virtual EngineResult annotationPrepare(const std::string &strProjectId,
                                            const std::string &strPackageId, int nVersion,
                                            const std::string &strIdempotencyKey) = 0;
+    // 本地诊断/维护：把 READY 工作区从旧预览版本重绑到同包的下一个已发布版本。
+    //
+    // - 默认实现关闭该能力：调用方必须显式使用支持 cv38 的分布式引擎。
+    // - 请求字段固定为 package_id / preview_package_id / expected_preview_version /
+    //   expected_index_blob_id / preview_version；不改变标注、审核或质量记录。
+    virtual EngineResult annotationRebindPreview(const std::string &strProjectId,
+                                                 const Json &jsRequest) {
+        (void)strProjectId;
+        (void)jsRequest;
+        EngineResult result{
+            503,
+            {{"error", {{"code", "service_unavailable"},
+                        {"message", "预览重绑未启用"},
+                        {"details", {{"reason", "annotation_rebind_unavailable"}}}}}}};
+        result.m_vHeaders.emplace_back("Cache-Control", "private, no-store");
+        return result;
+    }
     // GET /annotation-labels
     virtual EngineResult annotationGetLabels(const std::string &strProjectId) = 0;
     // PUT /annotation-labels（CAS：expected_revision）
@@ -486,6 +510,53 @@ public:
                                              uint64_t u64ExpectedRevision,
                                              const Json &jsEvents,
                                              const Json &jsEpisode = Json::object()) = 0;
+    // PUT /packages/{p}/annotation/episodes/{e}/draft（来源感知，仅对有 ai_sources 的草稿）
+    //
+    // - 非来源草稿的默认实现直接回落到原 annotationSaveDraft。
+    // - 来源草稿由实现走 cv31；客户端不能提交 ai_sources，只能给 closed ai_edit_reasons。
+    virtual EngineResult annotationSaveDraftAi(const std::string &strProjectId,
+                                               const std::string &strPackageId,
+                                               uint64_t u64EpisodeIndex,
+                                               const std::string &strLeaseToken,
+                                               uint64_t u64ExpectedRevision,
+                                               const Json &jsEvents, const Json &jsEpisode,
+                                               const Json &jsEditReasons,
+                                               const std::string &strUserId,
+                                               const Json &jsActor) {
+        (void)jsEditReasons;
+        (void)strUserId;
+        (void)jsActor;
+        return annotationSaveDraft(strProjectId, strPackageId, u64EpisodeIndex, strLeaseToken,
+                                   u64ExpectedRevision, jsEvents, jsEpisode);
+    }
+    // POST /packages/{p}/annotation/episodes/{e}/ai-import（幂等，cv30）
+    //
+    // - 只接受已持久化成功结果中的候选 ID 与任务 ID；事件正文/来源由服务端解析。
+    // - 只追加到草稿；来源与草稿同一记录、同一 WriteBatch。含 AI 来源的草稿在来源可
+    //   回写提交前拒绝普通 draft PUT / submit（fail-closed）。
+    virtual EngineResult annotationAiImport(const std::string &strProjectId,
+                                            const std::string &strPackageId,
+                                            uint64_t u64EpisodeIndex,
+                                            const std::string &strLeaseToken,
+                                            uint64_t u64ExpectedDraftRevision,
+                                            const std::string &strTaskId,
+                                            const std::vector<std::string> &vSuggestionIds,
+                                            const std::string &strIdempotencyKey,
+                                            const std::string &strUserId,
+                                            const Json &jsActor = Json::object()) {
+        (void)strProjectId;
+        (void)strPackageId;
+        (void)u64EpisodeIndex;
+        (void)strLeaseToken;
+        (void)u64ExpectedDraftRevision;
+        (void)strTaskId;
+        (void)vSuggestionIds;
+        (void)strIdempotencyKey;
+        (void)strUserId;
+        (void)jsActor;
+        return {501, {{"error", {{"code", "not_implemented"},
+                                 {"message", "AI 导入未实现"}}}}};
+    }
     // POST /packages/{p}/annotation/episodes/{e}/submit（幂等）
     //
     // - jsReview 可选（§5）：只接受 ADJUST/RELABEL 与 rule_ids/adjust_basis/reason/qc_ref。
@@ -597,6 +668,161 @@ public:
     virtual EngineResult lineageCapability(const std::string &) {
         return {501, {{"error", {{"code", "not_supported"},
                                  {"message", "血缘能力未实现"}}}}};
+    }
+    // ---- AI 官方端点配置与能力（Pass 2）----
+    /** @brief 读取 OpenAI 官方端点配置；未实现的后端返回 501。永不含密钥。 */
+    virtual EngineResult aiOpenAiConfigGet() {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 配置未实现"}}}}};
+    }
+    /** @brief 写入 OpenAI 官方端点配置；apply 内复核管理员会话与 revision。 */
+    virtual EngineResult aiOpenAiConfigPut(const std::string &, const std::string &,
+                                           const Json &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 配置未实现"}}}}};
+    }
+    /** @brief 项目 AI 能力；任务执行未启用前恒为 disabled，不表示 readiness/probe。 */
+    virtual EngineResult aiCapability(const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 能力未实现"}}}}};
+    }
+    /** @brief 管理员 AI 能力开关；未实现后端 501，默认保持关闭。 */
+    virtual EngineResult aiSetFeatures(const std::string &, const std::string &,
+                                       const Json &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 能力开关未实现"}}}}};
+    }
+    virtual EngineResult aiGetFeatures() {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 能力开关未实现"}}}}};
+    }
+    /** @brief 管理员登记项目 AI Worker；未实现后端 501，默认不可执行。 */
+    virtual EngineResult aiRegisterWorker(const std::string &, const std::string &,
+                                          const Json &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 登记未实现"}}}}};
+    }
+    virtual EngineResult aiUpdateWorker(const std::string &, const std::string &,
+                                        const std::string &, const Json &,
+                                        const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 登记未实现"}}}}};
+    }
+    virtual EngineResult aiGetWorker(const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 登记未实现"}}}}};
+    }
+    virtual EngineResult aiListWorkers(const std::string &, int) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 登记未实现"}}}}};
+    }
+    /**
+     * @brief 读取单项目 AI 激活（管理员）；不存在 404，损坏 503。
+     *
+     * @param bQc false=标注激活（cv33），true=独立 QC 激活（cv35）；两族键与
+     *            Profile kind 分离，未绑定的凭据不能跨 purpose 读取。
+     */
+    virtual EngineResult aiProjectActivationGet(const std::string &, bool bQc = false) {
+        (void)bQc;
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 项目激活未实现"}}}}};
+    }
+    /** @brief 写入/更新单项目 AI 激活（管理员 + revision CAS）。 */
+    virtual EngineResult aiProjectActivationPut(const std::string &, const std::string &,
+                                                const std::string &, const Json &,
+                                                const std::string &, bool bQc = false) {
+        (void)bQc;
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 项目激活未实现"}}}}};
+    }
+    /** @brief 撤销单项目 AI 外发（管理员 + revision CAS）。 */
+    virtual EngineResult aiProjectActivationDisable(const std::string &, const std::string &,
+                                                    const std::string &, std::uint64_t,
+                                                    const std::string &, bool bQc = false) {
+        (void)bQc;
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 项目激活撤销未实现"}}}}};
+    }
+    /**
+     * @brief 专用 QC Worker 的有界队列发现：返回下一个可领取的 QC 任务。
+     *
+     * 只返回 `{task_id}`（或分页游标 `{next_cursor}`，无更多时 204），不返回键、原始
+     * 记录或凭据。候选必须同时满足：当前 QC 激活 allowed、任务记录绑定与当前策略/代际
+     * 一致、任务 kind=QC 且 QUEUED、凭据登记与激活 Worker 绑定一致。领取仍以 claim 为
+     * 权威裁决。
+     */
+    virtual EngineResult aiNextQcTask(const std::string &, const std::string &,
+                                      const std::string &, const std::string &,
+                                      bool bAllowSyncClaims = false) {
+        (void)bAllowSyncClaims;
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 质检队列未实现"}}}}};
+    }
+    /** @brief 为已批准 Worker 签发专用凭据；明文令牌只在成功响应出现一次。 */
+    virtual EngineResult aiWorkerCredentialIssue(const std::string &, const std::string &,
+                                                 const std::string &, const Json &,
+                                                 const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 凭据签发未实现"}}}}};
+    }
+    /** @brief 撤销已签发专用凭据（按摘要 CAS generation/revoked）。 */
+    virtual EngineResult aiWorkerCredentialRevoke(const std::string &, const std::string &,
+                                                  const std::string &, const Json &,
+                                                  const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI Worker 凭据撤销未实现"}}}}};
+    }
+    /** @brief 项目内读取 AI 任务摘要；跨项目/不存在统一 404，不返回 digest/secret。 */
+    virtual EngineResult aiGetTask(const std::string &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 任务读取未实现"}}}}};
+    }
+    /** @brief 项目内读取 AI 成功结果；未实现后端返回 501。 */
+    virtual EngineResult aiGetTaskResult(const std::string &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "AI 结果读取未实现"}}}}};
+    }
+    /** @brief 隔离准入；未实现后端返回 501，默认不开放。 */
+    virtual EngineResult aiCreateTaskAdmission(const std::string &, const Json &,
+                                               const std::string &, const std::string &,
+                                               const std::string &) {
+        return {501, {{"error", {{"code", "ai_create_unavailable"},
+                                 {"message", "AI 任务创建尚未开放"}}}}};
+    }
+    /** @brief v2 隔离领取；未实现后端返回 501。 */
+    virtual EngineResult aiClaimTaskV2(const std::string &, const std::string &,
+                                       const Json &, const std::string &,
+                                       const std::string &) {
+        return {501, {{"error", {{"code", "ai_execution_unavailable"}}}}};
+    }
+    /** @brief 任务+租约范围 Blob 读取；未实现后端返回 501。 */
+    virtual EngineResult aiReadTaskScopedBlob(const std::string &, const std::string &,
+                                              const std::string &, const std::string &,
+                                              const std::string &, const std::string &,
+                                              const std::string &, bool,
+                                              const std::string &,
+                                              const std::string &) {
+        return {501, {{"error", {{"code", "ai_execution_unavailable"}}}}};
+    }
+    /** @brief 专用 AI worker 领取；未实现后端返回 501。 */
+    virtual EngineResult aiClaimTask(const std::string &, const std::string &, const Json &,
+                                     const std::string &, const std::string &) {
+        return {501, {{"error", {{"code", "ai_execution_unavailable"},
+                                 {"message", "AI 执行尚未开放"}}}}};
+    }
+    /** @brief 专用 AI worker 单次 begin-call；未实现后端返回 501。 */
+    virtual EngineResult aiBeginWindowCall(const std::string &, const std::string &,
+                                           const std::string &, const Json &,
+                                           const std::string &, const std::string &) {
+        return {501, {{"error", {{"code", "ai_execution_unavailable"},
+                                 {"message", "AI 执行尚未开放"}}}}};
+    }
+    /** @brief 专用 AI worker 失败结果/终结；未实现后端返回 501。 */
+    virtual EngineResult aiRecordWindowResult(const std::string &, const std::string &,
+                                              const std::string &, const Json &,
+                                              const std::string &, const std::string &) {
+        return {501, {{"error", {{"code", "ai_execution_unavailable"},
+                                 {"message", "AI 执行尚未开放"}}}}};
     }
     /** @brief 解析器注册表（全表有界，不分页）。 */
     virtual EngineResult lineageListParsers() {

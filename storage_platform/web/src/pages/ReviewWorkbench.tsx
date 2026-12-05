@@ -9,6 +9,8 @@
  *   无 QC 时运行质检。
  * - 进入即自动领取编辑权，只尝试一次；失败原因由 readOnlyReason 说明。
  * - 结果缺失时顶栏下给一条内联补录，只有缺的时候出现。
+ * - AI 分段质检面板常驻右侧：能力未开放/条件未就绪时如实给出原因与下一步，
+ *   只有真正 ready 才出现启动入口（授权确认 → 创建任务）。
  */
 
 import { WorkflowEpisodePanel } from "../quality/WorkflowEpisodePanel";
@@ -19,7 +21,11 @@ import { useAnnotationWorkspace } from "./annotation/useAnnotationWorkspace";
 import { formatUs, kOutcomeText } from "../annotation/model";
 import { ReviewCurvesPanel } from "../review/curves/ReviewCurvesPanel";
 import { useReviewCurves } from "../review/curves/useReviewCurves";
-import type { AnnotationOutcome } from "../api/models/annotations";
+import { AiSegmentQcPanel, buildAiQcRunConfirm, sameAiQcRunScope } from "../ai/AiSegmentQcPanel";
+import { useAiQcRun } from "../ai/useAiQcRun";
+import { useGatedRunConsent } from "../ai/aiRunConsent";
+import type { AiQcRunProfile } from "../ai/AiSegmentQcPanel";
+import type { AnnotationEvent, AnnotationOutcome } from "../api/models/annotations";
 import type { ApiClient } from "../api/client";
 
 /**
@@ -112,8 +118,140 @@ export function ReviewWorkbenchPage({
     [seekTo, setPlaying],
   );
 
+  // AI QC 固定的是当前 flow 已提交事件；优先用 flow 内嵌事件，旧接口回退到工作台事件。
+  const vQcSegments = useMemo<AnnotationEvent[]>(() => {
+    const vRaw = quality.jsFlow?.submitted_episode?.events;
+    const vSource = Array.isArray(vRaw) && vRaw.length > 0 ? vRaw : events;
+    return vSource.flatMap((ev) => {
+      const strId = typeof ev.event_id === "string" ? ev.event_id : "";
+      const nStart = ev.start_us;
+      const nEnd = ev.end_us;
+      if (strId === "" || !Number.isSafeInteger(nStart) || !Number.isSafeInteger(nEnd)) return [];
+      return [{
+        event_id: strId,
+        kind: ev.kind === "point" ? "point" : "interval",
+        label_id: typeof ev.label_id === "string" ? ev.label_id : "",
+        ...(typeof (ev as { label_name?: unknown }).label_name === "string"
+          ? { label_name: (ev as { label_name: string }).label_name } : {}),
+        start_us: nStart as number,
+        end_us: nEnd as number,
+      }];
+    });
+  }, [quality.jsFlow?.submitted_episode, events]);
+
+  const aiQc = useAiQcRun({
+    api,
+    packageId,
+    version,
+    episode,
+    durationUs,
+    flow: quality.jsFlow,
+    segments: vQcSegments,
+    leaseToken,
+    bHasLease,
+    bCanRun: canEdit && bHasLease,
+  });
+
+  // AI 质检入口只做两件事：就绪时打开既有外发确认；缺租约时复用既有领取动作。
+  // 不绕过 capability / 租约 / 确认，也不新增第二个启动按钮。
+  const bLeaseMissing = leaseToken === null || !bHasLease || !canEdit;
+  const bCanClaimForQc = bLeaseMissing && canEdit && bReady && !busy && !bNavFrozen;
+  const strAiQcStateText = aiQc.readiness.kind === "checking"
+    ? "正在确认条件"
+    : bCanClaimForQc ? "需要本集审核权，点击领取" : "未就绪，见下方说明";
+  const {
+    elConfirm: elAiQcConfirm, bInFlight: bAiQcConfirmInFlight,
+    consentError: strAiQcConsentError, requestConsent: requestAiQcConsent,
+  } = useGatedRunConsent<AiQcRunProfile>({
+    readiness: aiQc.readiness,
+    onAuthorizeRun: aiQc.authorizeRun,
+    bIdle: !aiQc.loading,
+    fnSameScope: sameAiQcRunScope,
+    strChangedMessage:
+      "QC 运行条件在确认期间已变化（submission/round/digest/scope/冻结 revision/" +
+      "端点/模型/范围或运行入口）；请重新确认当前冻结上下文。",
+    fnBuildConfirm: buildAiQcRunConfirm,
+  });
+  const fnStartAiQc = useCallback(() => {
+    if (aiQc.readiness.kind === "ready") {
+      void requestAiQcConsent();
+      return;
+    }
+    if (bCanClaimForQc) void doClaim();
+  }, [aiQc.readiness.kind, bCanClaimForQc, requestAiQcConsent, doClaim]);
+  // 结果区在时间轴下方单独一行：只滚动/聚焦，不打断播放（不暂停、不 seek）。
+  const fnShowAiQcResults = useCallback(() => {
+    if (typeof document === "undefined") return;
+    const el = document.getElementById("rwc-ai-qc");
+    if (el === null) return;
+    el.scrollIntoView({ block: "start" });
+    // preventScroll：聚焦不能把 scroll-margin-top 算好的偏移又冲掉。
+    el.focus({ preventScroll: true });
+  }, []);
   // 画面可收起：审核员有时只想看问题与决策，把高度全留给时间轴。
   const [bVideoCollapsed, setBVideoCollapsed] = useState(false);
+  // AI 结果里的「定位」：先走既有暂停+seek，再把画面（或收起后的时间轴）滚回视野，
+  // 免得审核员停在下方结果区看不到画面。只在点击时触发，不自动滚动。
+  const fnShowAiEvidence = useCallback((us: number) => {
+    fnShowIssue(us);
+    if (typeof document === "undefined") return;
+    const el = document.getElementById(bVideoCollapsed ? "rwc-timeline" : "rwc-playback");
+    if (el === null) return;
+    el.scrollIntoView({ block: "nearest" });
+  }, [fnShowIssue, bVideoCollapsed]);
+  const elAiQcEntry = (
+    <>
+      <button
+        className="primary rwc-ai-qc-entry"
+        id="rwc-ai-qc-entry"
+        type="button"
+        disabled={bAiQcConfirmInFlight}
+        onClick={fnStartAiQc}
+      >
+        {bAiQcConfirmInFlight ? "等待确认…" : "AI 质检"}
+      </button>
+      {/* 就绪时不再重复「可启动」：入口本身就是主动作，省下一行宽度。 */}
+      {aiQc.readiness.kind !== "ready" && (
+        <span className="muted small" role="status">{strAiQcStateText}</span>
+      )}
+      {aiQc.rows.length > 0 && (
+        <button
+          className="rwc-toggle rwc-ai-qc-jump"
+          type="button"
+          onClick={fnShowAiQcResults}
+        >
+          查看 AI 质检结果
+        </button>
+      )}
+    </>
+  );
+  // AI 结果/就绪区：同一个面板实例，单独占一行（横跨两栏），右栏只留规则 QC 与人工审核。
+  const elAiQcBlock = (
+    <div className="rwc-ai-qc">
+      {aiQc.scopeNote !== null && (
+        <p className="muted small" role="status">{aiQc.scopeNote}</p>
+      )}
+      {aiQc.staleNotice !== null && (
+        <p className="banner" role="status">{aiQc.staleNotice}</p>
+      )}
+      <AiSegmentQcPanel
+        rows={aiQc.rows}
+        loading={aiQc.loading}
+        error={aiQc.error}
+        onSeekEvidence={fnShowAiEvidence}
+        runReadiness={aiQc.readiness}
+        onAuthorizeRun={undefined}
+        bShowRunEntry={false}
+        runWindows={aiQc.windows}
+        selectedWindowId={aiQc.selectedWindowId}
+        onSelectWindow={aiQc.selectWindow}
+        coverageNote={aiQc.coverageNote}
+        statusNote={aiQc.statusNote}
+        previousNotice={aiQc.previousNotice}
+      />
+    </div>
+  );
+
 
   // 本集运动曲线（只读）：只在 schema=2 的质检流转里出现。身份＝客户端作用域 + 路由 +
   // QC 固定版本 + `qc_ref.report_sha256` + 代次；报告由 hook 按固定版本读取并核验摘要，
@@ -139,6 +277,7 @@ export function ReviewWorkbenchPage({
   const bOutcomeMissing = (episodeRecord?.outcome ?? null) === null;
 
   return (
+    <>
     <div className="rw-console">
       <h1 className="visually-hidden">
         审核工作台 · Episode #{episode} · {durationUs > 0 ? formatUs(durationUs) : "-"}
@@ -196,6 +335,8 @@ export function ReviewWorkbenchPage({
           </select>
         </label>
         <span className="rwc-spacer" />
+        {/* 画面收起时播放栏不可见：同一个入口改挂工具条，保证始终只有一个可达入口。 */}
+        {bVideoCollapsed && elAiQcEntry}
         <button
           className="rwc-toggle"
           aria-pressed={bVideoCollapsed}
@@ -245,7 +386,7 @@ export function ReviewWorkbenchPage({
           {/* 左：画面在上，全片时间轴在下（与 audit_tools 的质检台同构）。 */}
           <section className="rwc-stage" aria-label="画面与全片时间轴">
             {!bVideoCollapsed && (
-              <div className="rwc-video">
+              <div className="rwc-video" id="rwc-playback">
                 <PlaybackCameras
                   ref={cameraRef}
                   feeds={feeds}
@@ -257,10 +398,12 @@ export function ReviewWorkbenchPage({
                   onSeek={setCurrentUs}
                   onPlayingChange={setPlaying}
                   onAutoplayBlocked={(strMessage) => setNote(strMessage)}
+                  extraControls={elAiQcEntry}
                 />
               </div>
             )}
-            <div className={"rwc-timeline" + (bVideoCollapsed ? " rwc-timeline-grow" : "")}>
+            <div className={"rwc-timeline" + (bVideoCollapsed ? " rwc-timeline-grow" : "")}
+                 id="rwc-timeline">
               {/* 全片时间轴：只读（点标尺定位、点事件条跳到该事件、缩放/全览可用）。 */}
               <PlaybackTimeline
                 events={events}
@@ -293,7 +436,8 @@ export function ReviewWorkbenchPage({
             )}
           </section>
 
-          {/* 右：质检状态 → 问题列表 → 审核决策（QcPanel 的数据与决策能力不变）。 */}
+          {/* 右：质检状态 → 问题列表 → 审核决策（QcPanel 的数据与决策能力不变）。
+              AI 质检结果不在这里：它在下方单独一行，横跨两栏。 */}
           <aside className="rwc-side" aria-label="质检结果与审核决策">
             {quality.bEnabled && quality.jsFlow ? <WorkflowEpisodePanel api={api} flow={quality.jsFlow} leaseToken={leaseToken} onChanged={(jsNext) => { quality.accept(jsNext); void quality.refresh(); }} onRelease={clearLease} onJump={fnShowIssue} currentEvents={events} currentEpisode={episodeRecord} onUnsavedChange={setAuxDirty} /> : quality.bEnabled === false ? (
             <QcPanel
@@ -310,5 +454,24 @@ export function ReviewWorkbenchPage({
         </div>
       )}
     </div>
+    {/* AI 分段质检结果：在工作台（固定高度）之外的兄弟区域，按页面自然流排布，
+        不再挤占 .rw-console 的高度，也不需要自己的滚动容器。 */}
+    {status === null || status.enabled ? (
+      <div
+        className="rwc-results"
+        id="rwc-ai-qc"
+        role="region"
+        tabIndex={-1}
+        aria-label="AI 分段质检结果"
+      >
+        {elAiQcBlock}
+      </div>
+    ) : null}
+    {/* 唯一的 AI 外发确认对话框（portal 到 body，不受任何滚动影响）。 */}
+    {elAiQcConfirm}
+    {strAiQcConsentError !== null && (
+      <p className="error rwc-banner" role="alert">{strAiQcConsentError}</p>
+    )}
+    </>
   );
 }

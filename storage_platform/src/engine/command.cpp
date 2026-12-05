@@ -684,7 +684,9 @@ std::string encodeTransitionConversion(const std::string &strProjectId,
                                        int64_t i64ExpectedLeaseExpiresMs,
                                        const std::string &strExpectedWorkerId, int64_t i64NowMs,
                                        bool bClearStaleFailure,
-                                       bool bIssueSetExceededReviewLimit) {
+                                       bool bIssueSetExceededReviewLimit,
+                                       const Json &jsLineageFacts,
+                                       uint64_t u64CommandVersion) {
     Json js = {{"op", kTransitionConversion},
                {"project_id", strProjectId},
                {"task_id", strTaskId},
@@ -710,6 +712,14 @@ std::string encodeTransitionConversion(const std::string &strProjectId,
     // 自报错误码）决定是否把精确错误码补进流转，旧命令不带该字段即保持原投影。
     if (bIssueSetExceededReviewLimit) {
         js["quality_issue_set_exceeded_review_limit"] = true;
+    }
+    // cv26 成功转换携带至多两条已物化血缘事实，由 apply 在同一写批内复核并写 outbox。
+    // 字段缺省保持历史命令逐字节形状；失败/心跳/回收路径不携带。
+    if (!jsLineageFacts.empty()) {
+        js["lineage_facts"] = jsLineageFacts;
+    }
+    if (u64CommandVersion != 0) {
+        js["cv"] = u64CommandVersion;
     }
     return encodeCommand(js);
 }
@@ -925,6 +935,37 @@ std::string encodePutAnnotationWorkspace(const std::string &strProjectId,
                      {"expected_prep_revision", u64ExpectedPrepRevision}});
 }
 
+std::string encodeRebindAnnotationPreviewV1(
+    const std::string &strProjectId, const std::string &strPackageId,
+    const std::string &strPreviewPackageId, uint64_t u64ExpectedPreviewVersion,
+    uint64_t u64PreviewVersion, const std::string &strExpectedIndexBlobId,
+    const std::string &strNewIndexBlobId, uint64_t u64ExpectedPrepRevision,
+    const std::string &strExpectedRawDigest, const std::string &strSourcePackageId,
+    uint64_t u64SourceVersion, const std::string &strOldManifestDigest,
+    const std::string &strNewManifestDigest, const std::string &strOldIndexSha256,
+    const std::string &strNewIndexSha256, int64_t i64NowMs) {
+    // 显式写 cv=38：该 op 是新的复制边界，不随最高支持版本漂移；apply 只接受精确 38。
+    // 所有判定输入（期望版本/索引、摘要与时间）由 Leader 携带，apply 不读时钟、不读 Blob。
+    return encodeCommand({{"op", kRebindAnnotationPreviewV1},
+                          {"project_id", strProjectId},
+                          {"package_id", strPackageId},
+                          {"preview_package_id", strPreviewPackageId},
+                          {"expected_preview_version", u64ExpectedPreviewVersion},
+                          {"preview_version", u64PreviewVersion},
+                          {"expected_index_blob_id", strExpectedIndexBlobId},
+                          {"new_index_blob_id", strNewIndexBlobId},
+                          {"expected_prep_revision", u64ExpectedPrepRevision},
+                          {"expected_raw_digest", strExpectedRawDigest},
+                          {"source_package_id", strSourcePackageId},
+                          {"source_version", u64SourceVersion},
+                          {"old_manifest_digest", strOldManifestDigest},
+                          {"new_manifest_digest", strNewManifestDigest},
+                          {"old_index_sha256", strOldIndexSha256},
+                          {"new_index_sha256", strNewIndexSha256},
+                          {"now_ms", i64NowMs},
+                          {"cv", kAnnotationRebindPreviewCommandVersion}});
+}
+
 std::string encodePutAnnotationLabels(const std::string &strProjectId, uint64_t u64ExpectedRevision,
                                       const std::string &strLabelsJson) {
     return encodeCommand({{"op", kPutAnnotationLabels},
@@ -990,8 +1031,55 @@ std::string encodePutAnnotationDraft(const std::string &strProjectId,
                      {"now_ms", i64NowMs}});
 }
 
-std::string encodePutAnnotationReview(const std::string &strProjectId,
-                                      const std::string &strPackageId, uint64_t u64EpisodeIndex,
+std::string encodeAiAnnotationImport(
+    const std::string &strProjectId, const std::string &strPackageId,
+    uint64_t u64EpisodeIndex, const std::string &strLeaseDigest, uint64_t u64ExpectedRevision,
+    const std::string &strTaskId, const std::vector<std::string> &vSuggestionIds,
+    uint64_t u64MaxEvents, uint64_t u64MaxNoteBytes, uint64_t u64MaxDraftBytes,
+    uint64_t u64EpisodeDurationUs, const std::string &strIdempotencyKey,
+    const std::string &strFingerprint, int64_t i64IdempotencyCreatedAtMs, int64_t i64NowMs) {
+    return encodeCommand({{"op", kAiAnnotationImportV1},
+                          {"project_id", strProjectId},
+                          {"package_id", strPackageId},
+                          {"episode_index", u64EpisodeIndex},
+                          {"lease_digest", strLeaseDigest},
+                          {"expected_revision", u64ExpectedRevision},
+                          {"task_id", strTaskId},
+                          {"suggestion_ids", vSuggestionIds},
+                          {"max_events", u64MaxEvents},
+                          {"max_note_bytes", u64MaxNoteBytes},
+                          {"max_draft_bytes", u64MaxDraftBytes},
+                          {"episode_duration_us", u64EpisodeDurationUs},
+                          {"idempotency_tenant", strProjectId},
+                          {"idempotency_key", strIdempotencyKey},
+                          {"idempotency_fingerprint", strFingerprint},
+                          {"idempotency_created_at_ms", i64IdempotencyCreatedAtMs},
+                          {"now_ms", i64NowMs}});
+}
+
+std::string encodePutAnnotationDraftAi(
+    const std::string &strProjectId, const std::string &strPackageId,
+    uint64_t u64EpisodeIndex, const std::string &strLeaseDigest, uint64_t u64ExpectedRevision,
+    const std::string &strEventsJson, const std::string &strEpisodeJson,
+    const std::string &strEditReasonsJson, uint64_t u64MaxEvents, uint64_t u64MaxNoteBytes,
+    uint64_t u64MaxDraftBytes, uint64_t u64EpisodeDurationUs, int64_t i64NowMs) {
+    return encodeCommand({{"op", kPutAnnotationDraftAi},
+                          {"project_id", strProjectId},
+                          {"package_id", strPackageId},
+                          {"episode_index", u64EpisodeIndex},
+                          {"lease_digest", strLeaseDigest},
+                          {"expected_revision", u64ExpectedRevision},
+                          {"events_json", strEventsJson},
+                          {"episode_json", strEpisodeJson},
+                          {"ai_edit_reasons_json", strEditReasonsJson},
+                          {"max_events", u64MaxEvents},
+                          {"max_note_bytes", u64MaxNoteBytes},
+                          {"max_draft_bytes", u64MaxDraftBytes},
+                          {"episode_duration_us", u64EpisodeDurationUs},
+                          {"now_ms", i64NowMs}});
+}
+
+std::string encodePutAnnotationReview(const std::string &strProjectId,                                      const std::string &strPackageId, uint64_t u64EpisodeIndex,
                                       const std::string &strLeaseDigest,
                                       const std::string &strAnnotationPath,
                                       const std::string &strLegacyAnnotationPath,
@@ -1385,22 +1473,32 @@ std::string encodeLineageAdmin(bool bEnabled, uint64_t u64ExpectedRevision,
 }
 
 std::string encodeLineageIngest(const std::string &strProjectId, const std::vector<Json> &vFacts,
-                                const std::string &strCreatedAt) {
+                                const std::string &strCreatedAt,
+                                uint64_t u64CommandVersion) {
     Json js = {{"op", kLineageIngest},
                {"project_id", strProjectId},
                {"facts", vFacts},
                {"created_at", strCreatedAt}};
+    // 只有显式一致语义才写 cv26；缺省保持 cv11，历史重放/旧调用点形状不变。
+    if (u64CommandVersion != kLineageCommandVersion) {
+        js["cv"] = u64CommandVersion;
+    }
     return encodeCommand(js);
 }
 
 std::string encodeLineageImportTransition(const std::string &strProjectId,
                                           const std::string &strImportId,
-                                          const std::string &strAction, uint64_t u64ExpectedEpoch,
+                                          const std::string &strAction,
+                                          uint64_t u64ExpectedRevision,
+                                          uint64_t u64ExpectedEpoch,
                                           const std::string &strActorId, const std::string &strNow) {
+    // 新写方显式 cv26：apply 必须同时 CAS 公开 revision 与私有 import_meta.epoch。
     Json js = {{"op", kLineageImportTransition},
+               {"cv", kStateConsistencyCommandVersion},
                {"project_id", strProjectId},
                {"import_id", strImportId},
                {"action", strAction},
+               {"expected_revision", u64ExpectedRevision},
                {"expected_epoch", u64ExpectedEpoch},
                {"actor_id", strActorId},
                {"now", strNow}};
@@ -1411,12 +1509,16 @@ std::string encodeLineageImportState(const std::string &strProjectId,
                                      const std::string &strImportId,
                                      const std::string &strAction, const Json &jsTask,
                                      const Json &jsRecords, const Json &jsItems,
-                                     uint64_t u64ExpectedEpoch) {
+                                     uint64_t u64ExpectedEpoch,
+                                     uint64_t u64CommandVersion) {
     Json js = {{"op", kLineageImportState},
                {"project_id", strProjectId},
                {"import_id", strImportId},
                {"action", strAction},
                {"expected_epoch", u64ExpectedEpoch}};
+    if (u64CommandVersion != kLineageCommandVersion) {
+        js["cv"] = u64CommandVersion;
+    }
     if (!jsTask.is_null()) {
         js["task"] = jsTask;
     }
@@ -1431,7 +1533,9 @@ std::string encodeLineageImportState(const std::string &strProjectId,
 
 std::string encodeLineageReviewDrain(const std::string &strProjectId, size_t nLimit,
                                      const std::string &strNow) {
+    // 新写方显式 cv26：apply 走"只结清实际裁决项 + 同批进度"的 consistent 路径。
     Json js = {{"op", kLineageReviewDrain},
+               {"cv", kStateConsistencyCommandVersion},
                {"project_id", strProjectId},
                {"limit", nLimit},
                {"now", strNow}};
@@ -1596,7 +1700,10 @@ std::string encodeLineageCompleteImportLease(const std::string &strProjectId,
                                              uint64_t u64ExpectedEpoch, uint64_t u64ExpectedAttempt,
                                              uint64_t u64Term, uint64_t u64ExpectedLeaseUntilMs,
                                              uint64_t u64NowMs) {
+    // 新写方显式 cv26：续租后的终结复用同一围栏，但 finish 主体按实际逐项裁决落盘。
+    // 历史 cv24 日志保持旧 finish 语义（见 engine_lineage.cpp 的内层版本分支）。
     Json js = {{"op", kLineageMaintenanceV1},
+               {"cv", kStateConsistencyCommandVersion},
                {"action", "complete_import_lease"},
                {"project_id", strProjectId},
                {"import_id", strImportId},
@@ -1635,5 +1742,4 @@ std::string encodeLineageReclaimGeneration(const std::string &strProjectId,
 
 
 }  // namespace sp::engine::cmd
-
 

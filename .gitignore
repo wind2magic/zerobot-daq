@@ -31,6 +31,7 @@ cmake_install.cmake
 /storage_platform/web/.impeccable/
 /storage_platform/.local/
 /storage_platform/.remote-ssh.json
+/storage_platform/config/model.config
 /storage_platform/**/.env
 /storage_platform/**/*.env
 /storage_platform/**/.env.*.local
@@ -45,3 +46,6 @@ cmake_install.cmake
 # Logs and OS junk
 *.log
 .DS_Store
+
+# Local orchestration state
+.slim/deepwork/

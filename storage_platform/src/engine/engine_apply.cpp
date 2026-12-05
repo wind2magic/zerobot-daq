@@ -172,14 +172,126 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         u64CommandVersion != cmd::kCollectionTaskCompletionCommandVersion) {
         return haltApply(strOp, u64Index);
     }
-    // 线上反馈预留自 cv=25 起才存在：只接受精确的 25，低版本号不得按该 op 施加。
+    // AI 配置、旧任务创建与过期只接受精确 cv=27；旧/中间版本号不得按该 op 施加。
+    if ((strOp == cmd::kAiConfigSetV1 || strOp == cmd::kAiTaskCreateV1 ||
+         strOp == cmd::kAiTaskExpireV1) &&
+        u64CommandVersion != cmd::kAiOpenAiCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 共享 claim/begin/result op 保留精确 cv27，并允许 cv33 生产执行与 cv35 QC 执行；
+    // 对应 purpose 绑定由任务 lane 的 apply 复核，低/中间版本不接受。
+    if ((strOp == cmd::kAiTaskClaimV1 || strOp == cmd::kAiWindowBeginCallV1 ||
+         strOp == cmd::kAiWindowResultV1) &&
+        u64CommandVersion != cmd::kAiOpenAiCommandVersion &&
+        u64CommandVersion != cmd::kAiProductionCommandVersion &&
+        u64CommandVersion != cmd::kAiQcActivationCommandVersion &&
+        u64CommandVersion != cmd::kAiQcEpisodeCommandVersion &&
+        u64CommandVersion != cmd::kAiQcSyncEpisodeCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    if (strOp == cmd::kAiTaskCreateProductionV1 &&
+        u64CommandVersion != cmd::kAiProductionCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 独立 QC 激活/停用与生产 QC 任务只接受精确 cv35；低/中间版本不得按这些 op 施加。
+    if ((strOp == cmd::kAiProjectActivationSetQcV1 ||
+         strOp == cmd::kAiProjectActivationDisableQcV1 ||
+         strOp == cmd::kAiTaskCreateQcV1 ||
+         strOp == cmd::kAiWorkerCredentialIssueQcV1) &&
+        u64CommandVersion != cmd::kAiQcActivationCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 整段 Episode QC（cv36）只接受精确 cv36；低/中间版本不得按这些 op 施加。
+    if ((strOp == cmd::kAiProjectActivationSetQcEpisodeV1 ||
+         strOp == cmd::kAiProjectActivationDisableQcEpisodeV1 ||
+         strOp == cmd::kAiTaskCreateQcEpisodeV1 ||
+         strOp == cmd::kAiWorkerCredentialIssueQcEpisodeV1) &&
+        u64CommandVersion != cmd::kAiQcEpisodeCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 三路同步整段 QC（cv37）只接受精确 cv37；低/中间版本不得按这些 op 施加。
+    if ((strOp == cmd::kAiProjectActivationSetQcSyncEpisodeV1 ||
+         strOp == cmd::kAiProjectActivationDisableQcSyncEpisodeV1 ||
+         strOp == cmd::kAiTaskCreateQcSyncEpisodeV1 ||
+         strOp == cmd::kAiWorkerCredentialIssueQcSyncEpisodeV1) &&
+        u64CommandVersion != cmd::kAiQcSyncEpisodeCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // AI 能力开关、Worker 登记与显式协议配置都只接受精确 cv=28；不得用 27 解释。
+    if ((strOp == cmd::kAiFeatureSetV1 || strOp == cmd::kAiWorkerRegisterV1 ||
+         strOp == cmd::kAiWorkerUpdateV1 || strOp == cmd::kAiConfigSetV2) &&
+        u64CommandVersion != cmd::kAiControlCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 配置元数据扩展只接受精确 cv=34；低/中间版本号不得按该 op 施加。
+    if (strOp == cmd::kAiConfigSetV3 &&
+        u64CommandVersion != cmd::kAiConfigMetadataCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 冻结描述符创建只接受精确 cv=29；不得用 27/28 解释。
+    if (strOp == cmd::kAiTaskCreateV2 &&
+        u64CommandVersion != cmd::kAiFrozenTaskCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 草稿 AI 来源写入只接受精确 cv=30；低版本号不得按该 op 施加，旧 op 也不会被
+    // 解释成来源写入。
+    if (strOp == cmd::kAiAnnotationImportV1 &&
+        u64CommandVersion != cmd::kAiAnnotationProvenanceCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    if (strOp == cmd::kAiAnnotationImportProdV1 &&
+        u64CommandVersion != cmd::kAiProductionCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 带来源的草稿保存只接受精确 cv=31；不得用旧 cv7 草稿 op 解释。
+    if (strOp == cmd::kPutAnnotationDraftAi &&
+        u64CommandVersion != cmd::kAiAnnotationDraftCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 带来源的正式提交只接受精确 cv=32；不得用旧提交 op 解释。
+    if (strOp == cmd::kSubmitAnnotationEpisodeAi &&
+        u64CommandVersion != cmd::kAiAnnotationSubmitCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 预览重绑只接受精确 cv38；低/中间版本不得按该 op 施加。
+    if (strOp == cmd::kRebindAnnotationPreviewV1 &&
+        u64CommandVersion != cmd::kAnnotationRebindPreviewCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 生产单项目激活与专用凭据只接受精确 cv=33；低版本号不得按这些 op 施加。
+    if ((strOp == cmd::kAiProjectActivationSetV1 ||
+         strOp == cmd::kAiProjectActivationDisableV1 ||
+         strOp == cmd::kAiWorkerCredentialIssueV1 ||
+         strOp == cmd::kAiWorkerCredentialRevokeV1) &&
+        u64CommandVersion != cmd::kAiProductionCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 线上反馈预留自 cv=25 起才存在：只接受 25（历史重放）或 26（完整接管校验）。
+    // 更低/中间版本号不得按该 op 施加。
     if (strOp == feedback_reservation::kReserveOp &&
+        u64CommandVersion != feedback_reservation::kLegacyCommandVersion &&
         u64CommandVersion != feedback_reservation::kCommandVersion) {
         return haltApply(strOp, u64Index);
     }
-    // cv24 维护/清理只能按精确 24 施加：低版本重放不得被当成维护命令执行。
-    if ((strOp == cmd::kLineageMaintenanceV1 || strOp == cmd::kLineageQueryPurgeV2) &&
+    // cv24 维护/清理只接受历史 24；维护族的续租终结新增 26 解释（cv26 才按实际逐项
+    // 裁决写完成回执）。清理 v2 仍只按精确 24 施加。
+    if (strOp == cmd::kLineageQueryPurgeV2 &&
         u64CommandVersion != cmd::kLineageMaintenanceCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    if (strOp == cmd::kLineageMaintenanceV1 &&
+        u64CommandVersion != cmd::kLineageMaintenanceCommandVersion &&
+        u64CommandVersion != cmd::kStateConsistencyCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // 血缘四条写入路径接受历史 11 与状态一致性 26：
+    //   - 11 保持旧语义（批内看不到暂存、best-effort 复核、物化预判回执、单 epoch CAS）；
+    //   - 26 启用一致批内视图、实际逐项回执、公开 revision + 私有 epoch 双 CAS 与
+    //     同批复核排空。中间版本号不得借任一语义施加。
+    if ((strOp == cmd::kLineageIngest || strOp == cmd::kLineageImportState ||
+         strOp == cmd::kLineageImportTransition || strOp == cmd::kLineageReviewDrain) &&
+        u64CommandVersion != cmd::kLineageCommandVersion &&
+        u64CommandVersion != cmd::kStateConsistencyCommandVersion) {
         return haltApply(strOp, u64Index);
     }
     // 旧错误日志的窄范围恢复语义（cv=9 恢复节见 docs/distributed-operations.md，
@@ -198,6 +310,11 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
             u64InterpretVersion = std::max<uint64_t>(u64CommandVersion, cmd::kQualityWorkflowSafetyCommandVersion);
         }
     }
+    // 线上反馈预留的窄类恢复（cv=25 -> 26）不在 apply 前预判：预判会重复授权查询，
+    // 且可能在 apply 真实拒绝时只落旧水位。改由 applyReserveCommand 在**已通过授权**并
+    // 实际执行到历史 parser 识别的窄形状时回传内部标志；确认没有业务写后，在
+    // finalize(true) 之前把 pending 解释水位抬到 26（见下方 bFeedbackLegacyNarrow）。
+    // 合法 cv25 载荷维持 25 解释与水位。
     // 已应用命令版本水位（§5.8.5/§5.9.2）：只有通过版本判定、真正要施加的命令才抬高水位
     //
     // - begin 让状态机把水位写进本命令的同一 WriteBatch；finalize
@@ -205,9 +322,10 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
     // - 水位是 max(存量, 本命令 cv)：重放同一命令幂等，且 apply 不读时钟/配置（确定性）。
     // - 成对守卫：命令体抛异常时由析构补 finalize(false)（见 ApplyVersionScope）。
     ApplyVersionScope versionScope(m_meta.get(), u64InterpretVersion);
+    bool bFeedbackLegacyNarrow = false;
     std::string strResult;
     try {
-        strResult = applyCommandBody(u64Index, strOp, js);
+        strResult = applyCommandBody(u64Index, strOp, js, &bFeedbackLegacyNarrow);
     } catch (const std::exception &errApply) {
         // 命令体抛出说明本节点无法施加该命令（命令形状/CF 损坏、内存不足）
         //
@@ -237,6 +355,19 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
             bApplied = true;  // 非 JSON（旧式普通结果）：按业务成功处理
         }
     }
+    // 只有真正的历史窄类拒绝（该路径在解析 adopt 前未写任何业务键）才把 pending 解释
+    // 水位抬到 26：在 finalize 之前设置，确保水位与本条命令的确认一起持久化；提升失败时
+    // 不 finalize，由 ApplyVersionScope 析构补 finalize(false)，不得确认 applied。
+    if (bApplied && bFeedbackLegacyNarrow && m_meta != nullptr) {
+        try {
+            m_meta->beginApplyCommand(std::max<uint64_t>(
+                u64InterpretVersion, cmd::kStateConsistencyCommandVersion));
+        } catch (const std::exception &errPromote) {
+            logError("engine.feedback_legacy_interpret_promote_failed",
+                     {{"index", u64Index}, {"error", errPromote.what()}});
+            return applyStorageFailureResult("反馈恢复解释水位提升失败");
+        }
+    }
     const bool bVersionPersisted = versionScope.finalize(bApplied);
     if (bApplied && !bVersionPersisted) {
         // - 水位落盘失败：不得确认该错误日志已施加（Raft 不推进 lastApplied，下轮重放）。
@@ -249,7 +380,8 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
 }
 
 std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::string &strOp,
-                                                const Json &js) {
+                                                const Json &js,
+                                                bool *pbFeedbackLegacyNarrow) {
     if (js.contains("request_authorization")) {
         const Json &jsActor = js["request_authorization"];
         const std::string strPermission = jsActor.value("permission", "");
@@ -536,7 +668,13 @@ std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::st
                 return workflowActorAllowed(strProjectId, strUserId, strSessionDigest,
                                             strPermission, i64NowMs);
             };
-        return feedback_reservation::applyReserveCommand(*m_meta, js, fnAuthorize);
+        bool bLegacyNarrow = false;
+        const std::string strResult = feedback_reservation::applyReserveCommand(
+            *m_meta, js, fnAuthorize, &bLegacyNarrow);
+        if (bLegacyNarrow && pbFeedbackLegacyNarrow != nullptr) {
+            *pbFeedbackLegacyNarrow = true;
+        }
+        return strResult;
     }
     if (strOp == cmd::kPutPackageVersion) {
         const std::string strRequire = stringOrEmpty(js, "require_state");
@@ -580,7 +718,7 @@ std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::st
                 }
             }
         }
-        // 线上反馈预留目标的 Manifest CAS（cv=25）。
+        // 线上反馈预留目标的 Manifest CAS（cv=25/26）。
         //
         // - 只有存在反向索引的预留目标才进入；历史命令没有该键，逐字节保持旧语义。
         // - 首个清单必须与不可变发布意图一致；已有清单只能按完全相同的摘要/内容幂等重放，
@@ -1040,6 +1178,9 @@ if (strOp == cmd::kDeleteLoginAttempt) {
     if (strOp == cmd::kPrepareAnnotationV2) {
         return applyPrepareAnnotationV2(js);
     }
+    if (strOp == cmd::kRebindAnnotationPreviewV1) {
+        return applyAnnotationRebindPreviewV1(js);
+    }
     if (strOp == cmd::kClaimAnnotationEpisode) {
         return applyClaimAnnotationEpisode(js);
     }
@@ -1052,6 +1193,13 @@ if (strOp == cmd::kDeleteLoginAttempt) {
     if (strOp == cmd::kPutAnnotationDraft) {
         return applyPutAnnotationDraft(js);
     }
+    if (strOp == cmd::kPutAnnotationDraftAi) {
+        return applyPutAnnotationDraftAi(js);
+    }
+    if (strOp == cmd::kAiAnnotationImportV1 ||
+        strOp == cmd::kAiAnnotationImportProdV1) {
+        return applyAiAnnotationImport(js);
+    }
     if (strOp == cmd::kPutAnnotationReview) {
         return applyPutAnnotationReview(js);
     }
@@ -1059,7 +1207,15 @@ if (strOp == cmd::kDeleteLoginAttempt) {
         return applyQualityProjectCommand(js);
     }
     if (strOp == cmd::kLineageMaintenanceV1 || strOp == cmd::kLineageQueryPurgeV2) {
-        // 把实际 apply 索引带入 cv24 命令，供分页/回收在崩溃重放时做精确幂等判定。
+        // 把实际 apply 索引带入 cv24/cv26 维护命令，供分页/回收/复核排空在崩溃重放时
+        // 做精确幂等判定（cv26 续租终结也依赖同一 authoritative 索引）。
+        Json jsWithIndex = js;
+        jsWithIndex["apply_index"] = u64Index;
+        return applyLineageCommand(jsWithIndex);
+    }
+    if (strOp == cmd::kLineageReviewDrain &&
+        commandVersionOf(js) >= cmd::kStateConsistencyCommandVersion) {
+        // cv26 复核排空必须使用 Raft 实际 apply 索引：同一索引重放不翻页。
         Json jsWithIndex = js;
         jsWithIndex["apply_index"] = u64Index;
         return applyLineageCommand(jsWithIndex);
@@ -1101,7 +1257,7 @@ if (strOp == cmd::kDeleteLoginAttempt) {
         return applyCollectionTaskCompletionV1Command(js);
     }
     if (strOp == cmd::kSubmitAnnotationEpisode || strOp == "submit_annotation_episode_v2" ||
-        strOp == cmd::kSubmitAnnotationEpisodeV3) {
+        strOp == cmd::kSubmitAnnotationEpisodeV3 || strOp == cmd::kSubmitAnnotationEpisodeAi) {
         return applySubmitAnnotationEpisode(js);
     }
     if (strOp == cmd::kDeleteTask) {
@@ -1371,6 +1527,66 @@ if (strOp == cmd::kDeleteLoginAttempt) {
     }
     if (strOp == cmd::kPruneAdminAudit) {
         return applyPruneAdminAudit(u64Index, js);
+    }
+    // AI 官方端点配置（cv27）：独立 apply 分支，管理员会话与幂等均在分支内复核；
+    // 不经过共用管理命令层的 adminop/audit 族，配置与幂等记录同批写入。
+    if (strOp == cmd::kAiConfigSetV1) {
+        return applyAiConfigSetV1(js);
+    }
+    if (strOp == cmd::kAiConfigSetV2) {
+        return applyAiConfigSetV2(js);
+    }
+    if (strOp == cmd::kAiConfigSetV3) {
+        return applyAiConfigSetV3(js);
+    }
+    if (strOp == cmd::kAiFeatureSetV1) {
+        return applyAiFeatureSetV1(js);
+    }
+    if (strOp == cmd::kAiWorkerRegisterV1) {
+        return applyAiWorkerRegisterV1(js);
+    }
+    if (strOp == cmd::kAiWorkerUpdateV1) {
+        return applyAiWorkerUpdateV1(js);
+    }
+    if (strOp == cmd::kAiProjectActivationSetV1 ||
+        strOp == cmd::kAiProjectActivationSetQcV1 ||
+        strOp == cmd::kAiProjectActivationSetQcEpisodeV1 ||
+        strOp == cmd::kAiProjectActivationSetQcSyncEpisodeV1) {
+        return applyAiProjectActivationSetV1(js);
+    }
+    if (strOp == cmd::kAiProjectActivationDisableV1 ||
+        strOp == cmd::kAiProjectActivationDisableQcV1 ||
+        strOp == cmd::kAiProjectActivationDisableQcEpisodeV1 ||
+        strOp == cmd::kAiProjectActivationDisableQcSyncEpisodeV1) {
+        return applyAiProjectActivationDisableV1(js);
+    }
+    if (strOp == cmd::kAiWorkerCredentialIssueV1 ||
+        strOp == cmd::kAiWorkerCredentialIssueQcV1 ||
+        strOp == cmd::kAiWorkerCredentialIssueQcEpisodeV1 ||
+        strOp == cmd::kAiWorkerCredentialIssueQcSyncEpisodeV1) {
+        return applyAiWorkerCredentialIssueV1(js);
+    }
+    if (strOp == cmd::kAiWorkerCredentialRevokeV1) {
+        return applyAiWorkerCredentialRevokeV1(js);
+    }
+    if (strOp == cmd::kAiTaskCreateV1 || strOp == cmd::kAiTaskCreateV2 ||
+        strOp == cmd::kAiTaskCreateProductionV1 ||
+        strOp == cmd::kAiTaskCreateQcV1 ||
+        strOp == cmd::kAiTaskCreateQcEpisodeV1 ||
+        strOp == cmd::kAiTaskCreateQcSyncEpisodeV1) {
+        return applyAiTaskCreateV1(js);
+    }
+    if (strOp == cmd::kAiTaskClaimV1) {
+        return applyAiTaskClaimV1(js);
+    }
+    if (strOp == cmd::kAiWindowBeginCallV1) {
+        return applyAiWindowBeginCallV1(js);
+    }
+    if (strOp == cmd::kAiWindowResultV1) {
+        return applyAiWindowResultV1(js);
+    }
+    if (strOp == cmd::kAiTaskExpireV1) {
+        return applyAiTaskExpireV1(js);
     }
     // - 共用管理命令层（cv=2）：新命令与三条复用业务写入的管理
     // 封装统一经 applyAdminCommand 完成权限复核、adminop/ 去重与 admin_audit/ 审计。

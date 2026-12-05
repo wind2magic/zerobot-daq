@@ -17,6 +17,7 @@
 #include "http/router.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <limits>
@@ -24,12 +25,19 @@
 #include <optional>
 #include <stdexcept>
 
+#include <openssl/crypto.h>
+
+#include "common/ai_openai_catalog.h"
 #include "common/crypto.h"
 #include "common/error.h"
+#include "common/jsonutil.h"
 #include "common/log.h"
 #include "common/metrics.h"
+#include "common/netaddr.h"
 #include "common/pathcheck.h"
 #include "common/timeutil.h"
+#include "engine/ai_config.h"
+#include "engine/ai_worker_scope.h"
 #include "engine/command.h"
 #include "engine/engine_factory.h"
 #include "http/request.h"
@@ -216,6 +224,56 @@ std::size_t bufferedBodyBytes(const RequestContext &ctxRequest) {
     return resEc ? std::numeric_limits<std::size_t>::max()
                  : static_cast<std::size_t>(u64Size);
 }
+
+// AI 模型目录的请求体：路由声明为 kStreamed，密钥不会经过可溢写的缓冲路径。
+// 读取前接入层已按 m_u64MaxBody 校验 Content-Length；这里再按实际字节数兜底。
+std::string readBoundedStreamedBody(const RequestContext &ctxRequest, std::size_t nMaxBytes) {
+    if (ctxRequest.m_pBodyReader != nullptr) {
+        const uint64_t u64Remaining = ctxRequest.m_pBodyReader->remaining();
+        if (u64Remaining == 0) throw err::invalidRequest("请求体不能为空");
+        if (u64Remaining > nMaxBytes) throw err::requestTooLarge("请求体超过上限");
+        std::string strBody;
+        strBody.reserve(static_cast<std::size_t>(u64Remaining));
+        std::array<char, 512> arrBuffer{};
+        while (true) {
+            const std::size_t nRead =
+                ctxRequest.m_pBodyReader->read(arrBuffer.data(), arrBuffer.size());
+            if (nRead == 0) break;
+            if (nRead > nMaxBytes || strBody.size() > nMaxBytes - nRead) {
+                throw err::requestTooLarge("请求体超过上限");
+            }
+            strBody.append(arrBuffer.data(), nRead);
+        }
+        if (strBody.empty()) throw err::invalidRequest("请求体不能为空");
+        return strBody;
+    }
+    // 纯翻译单测可能只填 m_strBody；路由本身仍是 kStreamed，生产路径不会走到这里。
+    if (ctxRequest.m_bBodySpilled || ctxRequest.m_strBody.empty()) {
+        throw err::invalidRequest("请求体不能为空");
+    }
+    if (ctxRequest.m_strBody.size() > nMaxBytes) throw err::requestTooLarge("请求体超过上限");
+    return ctxRequest.m_strBody;
+}
+
+// 只用于内存中的短秘密（本次请求的 API Key）；不写日志、不进响应。
+void secureClear(std::string &strValue) {
+    if (!strValue.empty()) OPENSSL_cleanse(strValue.data(), strValue.size());
+    strValue.clear();
+}
+
+/** @brief 作用域结束时擦除内存中的密钥副本，异常路径也不会漏擦。 */
+class SecureString {
+public:
+    SecureString() = default;
+    ~SecureString() { secureClear(m_strValue); }
+    SecureString(const SecureString &) = delete;
+    SecureString &operator=(const SecureString &) = delete;
+
+    std::string &value() { return m_strValue; }
+
+private:
+    std::string m_strValue;
+};
 
 // 身份/状态只由服务端从会话与路径给出：请求体出现这些顶层字段即拒绝，避免覆盖项目、
 // 操作者、评审人、计划身份或返回名单。允许的字段集合另由各操作的 checkFields 收紧。
@@ -1326,7 +1384,8 @@ void EngineGateway::authenticate(RequestContext &ctxRequest, bool bRequireWrite)
 }
 
 void EngineGateway::runMaintenance() {
-    for (const char *szDomain : {"uploads", "gc", "sessions", "repair", "snapshot"}) {
+    for (const char *szDomain :
+         {"uploads", "gc", "sessions", "repair", "snapshot", "ai"}) {
         runMaintenanceDomain(szDomain);
     }
 }
@@ -1358,6 +1417,9 @@ void EngineGateway::runMaintenanceDomain(const std::string &strDomain) {
         m_upEngine->repairMissingReplicas(256);
     } else if (strDomain == "snapshot") {
         m_upEngine->maybeSnapshot();
+    } else if (strDomain == "ai") {
+        // 既有 cv27 过期 CAS：仅 Leader、单激活项目、单任务页、无重试/网络。
+        m_upEngine->expireAiTasks(64);
     }
 }
 
@@ -1534,9 +1596,46 @@ bool EngineGateway::authReady(std::string &strDetail) {
     return ready(strDetail);
 }
 
+namespace {
+
+// 已在命令体内自带全局 admin request_authorization 的 AI 管理写路由。
+// 这些精确路由必须豁免通用注入，否则工作流/项目权限开启时 commit 会用所选会话项目
+// 覆盖命令内的空 project_id，apply 随即以“管理员授权上下文非法”拒绝。
+// annotation-preview-rebind 等没有命令内授权，故意不在此列。
+bool aiManagementCommandOwnsAuthorization(const std::string &strRouteName) {
+    return strRouteName == "PUT /v1/admin/ai/openai-config" ||
+           strRouteName == "POST /v1/admin/features/ai" ||
+           strRouteName == "POST /v1/admin/ai-workers" ||
+           strRouteName == "PUT /v1/admin/ai-workers/{id}" ||
+           strRouteName == "PUT /v1/admin/projects/{id}/ai-activation" ||
+           strRouteName == "PUT /v1/admin/projects/{id}/ai-qc-activation" ||
+           strRouteName == "POST /v1/admin/projects/{id}/ai-activation/disable" ||
+           strRouteName == "POST /v1/admin/projects/{id}/ai-qc-activation/disable" ||
+           strRouteName == "POST /v1/admin/ai-workers/{id}/credential" ||
+           strRouteName == "POST /v1/admin/ai-workers/{id}/credential/revoke";
+}
+
+}  // namespace
+
 void EngineGateway::handle(RequestContext &ctxRequest) {
     std::optional<engine::RequestAuthorization> optAuthorization;
-    if (ctxRequest.m_bWebSession && ctxRequest.m_request.m_strMethod != "GET" && ctxRequest.m_request.m_strMethod != "HEAD") {
+    // AI 准入/执行命令与管理命令自带受信身份对象；不注入通用 request_authorization，
+    // 避免把 ai.execute 误映射为项目权限、覆盖命令内的专用 worker 身份，或把管理命令
+    // 的全局 admin 作用域改写为所选会话项目。后者在工作流/项目权限开启时会让 commit
+    // 覆盖命令内 project_id="" 的授权，apply 随即以“管理员授权上下文非法”拒绝。
+    //
+    // 只豁免已核实“命令体内自带授权”的精确路由；annotation-preview-rebind 等没有
+    // 命令内授权的路由继续走通用注入。
+    const std::string &strRouteName = ctxRequest.m_strRouteName;
+    const bool bCommandOwnsAuthorization =
+        strRouteName == "POST /v1/ai-tasks" ||
+        strRouteName == "POST /v1/ai-tasks/{id}/claim" ||
+        strRouteName == "POST /v1/ai-tasks/{id}/windows/{window}/begin-call" ||
+        strRouteName == "POST /v1/ai-tasks/{id}/windows/{window}/result" ||
+        aiManagementCommandOwnsAuthorization(strRouteName);
+    if (!bCommandOwnsAuthorization && ctxRequest.m_bWebSession &&
+        ctxRequest.m_request.m_strMethod != "GET" &&
+        ctxRequest.m_request.m_strMethod != "HEAD") {
         engine::RequestAuthorization authorization;
         authorization.m_pEngine = m_upEngine.get();
         authorization.m_strProject = ctxRequest.m_strProjectId;
@@ -1590,6 +1689,7 @@ void EngineGateway::dispatch(RequestContext &ctxRequest) {
 
     // 管理端点（§5.9.3）：权限初判（requireAdminSession）已在认证阶段由路由的
     // AuthMode::kAdminSession 完成，此处只做协议翻译与受信构造。
+    if (handleAi(ctxRequest)) return;
     if (handleLineage(ctxRequest)) return;
     if (handleWorkflow(ctxRequest)) return;
     if (handleActiveLearning(ctxRequest)) return;
@@ -2020,6 +2120,25 @@ bool EngineGateway::handleBlobs(RequestContext &ctxRequest) {
 
     if (strName == "GET /v1/blobs/{id}" || strName == "HEAD /v1/blobs/{id}") {
         const bool bHead = ctxRequest.m_request.m_strMethod == "HEAD";
+        const std::string strAiTaskId =
+            ctxRequest.m_request.headerOr("x-ai-task-id", std::string());
+        const std::string strAiLeaseToken =
+            ctxRequest.m_request.headerOr("x-ai-lease-token", std::string());
+        if (!strAiTaskId.empty() || !strAiLeaseToken.empty()) {
+            // 任一 AI 头出现即只走任务+租约范围读取；绝不回落到普通项目读权限。
+            if (strAiTaskId.empty() || strAiLeaseToken.empty()) {
+                throw err::invalidRequest("X-AI-Task-ID 与 X-AI-Lease-Token 必须同时提供");
+            }
+            respond(ctxRequest, m_upEngine->aiReadTaskScopedBlob(
+                                    strProject, strAiTaskId, strAiLeaseToken,
+                                    pathParam(ctxRequest, "id"),
+                                    ctxRequest.m_request.headerOr("range", std::string()),
+                                    ctxRequest.m_request.headerOr("if-none-match", std::string()),
+                                    ctxRequest.m_request.headerOr("if-range", std::string()),
+                                    bHead, ctxRequest.m_infoSession.m_strUserId,
+                                    ctxRequest.m_infoSession.m_strDigest));
+            return true;
+        }
         respond(ctxRequest, m_upEngine->readBlob(
                                 strProject, pathParam(ctxRequest, "id"),
                                 ctxRequest.m_request.headerOr("range", std::string()),
@@ -2455,6 +2574,394 @@ std::string requireLineageIdempotencyKey(const RequestContext &ctxRequest) {
 
 }  // namespace
 
+bool EngineGateway::handleAi(RequestContext &ctxRequest) {
+    const std::string &strName = ctxRequest.m_strRouteName;
+    // 纵深防御：这些路由因命令内自带授权而豁免通用注入，但管理员要求不能随之放宽。
+    // 即使路由表/认证装配被误改，网关也在触达引擎前再核一次管理员会话。
+    if (aiManagementCommandOwnsAuthorization(strName)) {
+        requireAdminSession(ctxRequest);
+    }
+    // AI 能力与任务读取是业务只读：路由表虽声明 data.read，但认证层对 kSession GET
+    // 不做项目权限判定。与主动学习一致，这里显式要求当前项目 + data.read；管理员按
+    // 管理员身份放行。专用 Worker 的 next-qc 不在本闸门内，仍由其专用会话作用域约束。
+    if (strName == "GET /v1/ai/capability" ||
+        strName == "GET /v1/ai-tasks/{id}" ||
+        strName == "GET /v1/ai-tasks/{id}/result") {
+        if (ctxRequest.m_strProjectId.empty()) {
+            throw err::projectRequired("会话尚未选择项目");
+        }
+        if (!ctxRequest.m_infoSession.m_bAdmin &&
+            !hasProjectPermission(ctxRequest.m_infoSession.m_jsPermissions, "data.read")) {
+            throw err::forbidden("当前项目没有执行此操作的权限");
+        }
+    }
+    if (strName == "GET /v1/ai/capability") {
+        // 只报告任务执行未启用；不读配置、不探针、不表示 readiness。
+        respond(ctxRequest, m_upEngine->aiCapability(ctxRequest.m_strProjectId));
+        return true;
+    }
+    if (strName == "GET /v1/ai-tasks/next-qc") {
+        if (ctxRequest.m_infoSession.m_strKind != engine::ai::kAiWorkerDedicatedSessionKind) {
+            throw err::forbidden("AI 质检队列仅供专用 Worker 读取");
+        }
+        const auto optAfter = ctxRequest.m_request.joinedHeader(engine::ai::kAiWorkerQueueAfterHeader);
+        if (optAfter.has_value() && !engine::ai::isAiWorkerScopeId(*optAfter)) {
+            throw err::invalidRequest("AI 质检队列游标非法");
+        }
+        // schema 3 是显式 opt-in：只有新 Worker 才可发现三路同步整集任务；旧发现跳过。
+        bool bAllowSyncClaims = false;
+        const auto optClaimSchema =
+            ctxRequest.m_request.joinedHeader(engine::ai::kAiWorkerClaimSchemaHeader);
+        if (optClaimSchema.has_value()) {
+            if (*optClaimSchema == "3") {
+                bAllowSyncClaims = true;
+            } else if (*optClaimSchema != "2") {
+                throw err::invalidRequest("X-AI-Claim-Schema 只接受 2 或 3");
+            }
+        }
+        engine::EngineResult result = m_upEngine->aiNextQcTask(
+            ctxRequest.m_strProjectId, ctxRequest.m_infoSession.m_strUserId,
+            ctxRequest.m_infoSession.m_strDigest, optAfter.value_or(std::string()),
+            bAllowSyncClaims);
+        if (result.m_nStatus == 204) result.m_jsBody = nullptr;
+        result.m_vHeaders.emplace_back("Cache-Control", "no-store");
+        respond(ctxRequest, result);
+        return true;
+    }
+    if (strName == "POST /v1/ai-tasks/{id}/claim") {
+        if (!ctxRequest.bodyPresent() || bufferedBodyBytes(ctxRequest) > 16384U) {
+            throw err::invalidRequest("AI 领取请求体不能为空或超过 16 KiB");
+        }
+        const Json jsBody = ctxRequest.parseBodyJson("AI 领取请求体");
+        // v2 契约：{schema_version:2} → 服务端生成一次性 lease token 并返回冻结描述符。
+        // 不带 schema_version 的历史请求继续走 cv27 六键响应（夹具/旧 wire）。
+        if (jsBody.contains("schema_version")) {
+            respond(ctxRequest, m_upEngine->aiClaimTaskV2(
+                                    ctxRequest.m_strProjectId, pathParam(ctxRequest, "id"),
+                                    jsBody, ctxRequest.m_infoSession.m_strUserId,
+                                    ctxRequest.m_infoSession.m_strDigest));
+            return true;
+        }
+        respond(ctxRequest, m_upEngine->aiClaimTask(
+                                ctxRequest.m_strProjectId, pathParam(ctxRequest, "id"),
+                                jsBody, ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest));
+        return true;
+    }
+    if (strName == "POST /v1/ai-tasks/{id}/windows/{window}/result") {
+        if (!ctxRequest.bodyPresent() || bufferedBodyBytes(ctxRequest) > 16384U) {
+            throw err::invalidRequest("AI 结果请求体不能为空或超过 16 KiB");
+        }
+        const Json jsBody = ctxRequest.parseBodyJson("AI 结果请求体");
+        respond(ctxRequest, m_upEngine->aiRecordWindowResult(
+                                ctxRequest.m_strProjectId, pathParam(ctxRequest, "id"),
+                                pathParam(ctxRequest, "window"), jsBody,
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest));
+        return true;
+    }
+    if (strName == "POST /v1/ai-tasks/{id}/windows/{window}/begin-call") {
+        // 三路同步整集证据体可至 32 KiB；旧 v1 仍严格 16 KiB。仅当显式 schema 3
+        // opt-in 时才放宽，路由与 apply 双侧独立校验。
+        bool bAllowSyncBody = false;
+        const auto optClaimSchema =
+            ctxRequest.m_request.joinedHeader(engine::ai::kAiWorkerClaimSchemaHeader);
+        if (optClaimSchema.has_value()) {
+            if (*optClaimSchema == "3") {
+                bAllowSyncBody = true;
+            } else if (*optClaimSchema != "2") {
+                throw err::invalidRequest("X-AI-Claim-Schema 只接受 2 或 3");
+            }
+        }
+        const std::size_t nMaxBodyBytes = bAllowSyncBody ? 32768U : 16384U;
+        if (!ctxRequest.bodyPresent() || bufferedBodyBytes(ctxRequest) > nMaxBodyBytes) {
+            throw err::invalidRequest(bAllowSyncBody
+                                          ? "AI begin-call 同步请求体不能为空或超过 32 KiB"
+                                          : "AI begin-call 请求体不能为空或超过 16 KiB");
+        }
+        const Json jsBody = ctxRequest.parseBodyJson("AI begin-call 请求体");
+        respond(ctxRequest, m_upEngine->aiBeginWindowCall(
+                                ctxRequest.m_strProjectId, pathParam(ctxRequest, "id"),
+                                pathParam(ctxRequest, "window"), jsBody,
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest));
+        return true;
+    }
+    if (strName == "GET /v1/ai-tasks/{id}") {
+        respond(ctxRequest,
+                m_upEngine->aiGetTask(ctxRequest.m_strProjectId,
+                                      pathParam(ctxRequest, "id")));
+        return true;
+    }
+    if (strName == "GET /v1/ai-tasks/{id}/result") {
+        respond(ctxRequest,
+                m_upEngine->aiGetTaskResult(ctxRequest.m_strProjectId,
+                                            pathParam(ctxRequest, "id")));
+        return true;
+    }
+    if (strName == "POST /v1/ai-tasks") {
+        if (!ctxRequest.bodyPresent() || bufferedBodyBytes(ctxRequest) > 16384U) {
+            throw err::invalidRequest("AI 任务创建请求体不能为空或超过 16 KiB");
+        }
+        const Json jsBody = ctxRequest.parseBodyJson("AI 任务创建请求体");
+        const std::string strKey =
+            ctxRequest.m_request.headerOr("idempotency-key", std::string());
+        validateIdempotencyKey(strKey);
+        respond(ctxRequest, m_upEngine->aiCreateTaskAdmission(
+                                ctxRequest.m_strProjectId, jsBody,
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest, strKey));
+        return true;
+    }
+    if (strName == "GET /v1/admin/ai/openai-config") {
+        respond(ctxRequest, m_upEngine->aiOpenAiConfigGet());
+        return true;
+    }
+    if (strName == "PUT /v1/admin/ai/openai-config") {
+        const Json jsBody = ctxRequest.parseBodyJson("OpenAI 配置请求体");
+        const AdminRequestContext ctxAdmin = adminContext(ctxRequest, "ai/openai-config");
+        respond(ctxRequest, m_upEngine->aiOpenAiConfigPut(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                jsBody, ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    if (strName == "POST /v1/admin/ai/openai-models") {
+        // 纵深防御：即使路由表/认证装配被误改，也不允许在未认证时发起外部请求。
+        requireAdminSession(ctxRequest);
+
+        // 密钥会随请求上行：服务端配了证书则整条监听都是 TLS；否则只允许原始对端
+        // 为回环地址（本机反向代理访问 HTTPS Web 属此列）。绝不采信 X-Forwarded-*
+        // 或代理提供的客户端 IP，避免直接把明文远端请求伪装成本机。
+        const std::string &strPeerIp = ctxRequest.m_strPeerIp;
+        const bool bLoopback =
+            strPeerIp == "::1" || ipInCidr(strPeerIp, "127.0.0.0/8");
+        if (m_config.m_strTlsCert.empty() && !bLoopback) {
+            throw Error(422, "ai_model_catalog_requires_tls",
+                        "该接口要求平台 HTTPS 或本机回环连接");
+        }
+
+        std::string strBody = readBoundedStreamedBody(ctxRequest, 4096U);
+        Json jsBody;
+        try {
+            jsBody = parseJsonStrict(strBody, "AI 模型目录请求体");
+        } catch (const Error &) {
+            // 解析错误可能带重复键名等原文；本端点固定回安全文案，不重放任何内容。
+            secureClear(strBody);
+            throw err::invalidRequest("AI 模型目录请求体不是合法 JSON 对象");
+        }
+        secureClear(strBody);
+
+        // 密钥字段的端点不能用 checkFields：它的未知字段错误会回显字段名，可能把
+        // 攻击者塞进键名的秘密带回响应。这里只做固定诊断的精确形状校验。
+        if (!jsBody.is_object() || jsBody.size() != 2 ||
+            !jsBody.contains("base_url") || !jsBody.contains("api_key")) {
+            jsBody.clear();
+            throw err::invalidRequest("AI 模型目录请求体必须恰为 base_url/api_key");
+        }
+
+        // 先校验 URL，再复制密钥；后续任何异常都不会留下密钥副本。
+        const std::string strBaseUrl =
+            requireString(jsBody, "base_url", 256, "AI 模型目录请求体");
+        std::string strCanonicalBaseUrl;
+        if (!engine::ai::normalizeOpenAiBaseUrl(strBaseUrl, strCanonicalBaseUrl)) {
+            jsBody.clear();
+            throw err::invalidRequest("base_url 只接受官方或已批准的具名端点");
+        }
+
+        SecureString strApiKey;
+        strApiKey.value() = requireString(jsBody, "api_key", ai_catalog::kMaxApiKeyBytes,
+                                          "AI 模型目录请求体");
+        jsBody.clear();
+
+        const std::string &strApiKeyRef = strApiKey.value();
+        bool bKeyShape = !strApiKeyRef.empty();
+        for (unsigned char byValue : strApiKeyRef) {
+            if (byValue < 0x21 || byValue > 0x7E) {
+                bKeyShape = false;
+                break;
+            }
+        }
+        if (!bKeyShape) {
+            throw err::invalidRequest("api_key 必须是 1..512 个可见 ASCII 字符");
+        }
+
+        const ai_catalog::Result resCatalog =
+            ai_catalog::fetchModels(strCanonicalBaseUrl, strApiKeyRef);
+
+        if (resCatalog.m_eStatus != ai_catalog::Status::kOk) {
+            switch (resCatalog.m_eStatus) {
+                case ai_catalog::Status::kUnsupported:
+                    throw Error(501, "ai_model_catalog_unavailable",
+                                "服务端未启用模型目录查询");
+                case ai_catalog::Status::kInvalidInput:
+                    throw err::invalidRequest("模型目录请求参数无效");
+                case ai_catalog::Status::kBusy: {
+                    Error errorBusy(429, "ai_model_catalog_busy",
+                                    "模型目录查询并发超限，请稍后重试");
+                    errorBusy.m_optHeader = std::make_pair("Retry-After", "1");
+                    throw errorBusy;
+                }
+                case ai_catalog::Status::kCredentialRejected:
+                    // 上游 401/403 不得透传为平台 401/403：Web 客户端会当成会话失效。
+                    throw Error(422, "ai_model_catalog_credential_rejected",
+                                "上游拒绝了该 API Key，请检查后重试");
+                case ai_catalog::Status::kTimeout:
+                    throw Error(504, "ai_model_catalog_timeout",
+                                "上游模型目录请求超时");
+                case ai_catalog::Status::kResponseTooLarge:
+                case ai_catalog::Status::kInvalidResponse:
+                case ai_catalog::Status::kUpstreamFailure:
+                    throw Error(502, "ai_model_catalog_upstream_failed",
+                                "上游模型目录请求失败");
+                case ai_catalog::Status::kOk:
+                    break;
+            }
+        }
+
+        Json jsModels = Json::array();
+        for (const ai_catalog::Model &model : resCatalog.m_vModels) {
+            jsModels.push_back({{"id", model.m_strId}});
+        }
+        engine::EngineResult result{200, {{"models", std::move(jsModels)}}};
+        // 目录响应含账户可见的模型清单，禁止任何中间缓存保存。
+        result.m_vHeaders.emplace_back("Cache-Control", "no-store");
+        respond(ctxRequest, result);
+        return true;
+    }
+    if (strName == "GET /v1/admin/features/ai") {
+        respond(ctxRequest, m_upEngine->aiGetFeatures());
+        return true;
+    }
+    if (strName == "POST /v1/admin/features/ai") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI 能力开关请求体");
+        const AdminRequestContext ctxAdmin = adminContext(ctxRequest, "ai/features");
+        respond(ctxRequest, m_upEngine->aiSetFeatures(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                jsBody, ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    if (strName == "GET /v1/admin/ai-workers") {
+        const std::string strProjectFilter =
+            ctxRequest.m_request.queryValue("project_id").value_or(std::string());
+        const int nLimit = adminLimit(ctxRequest);
+        respond(ctxRequest, m_upEngine->aiListWorkers(strProjectFilter, nLimit));
+        return true;
+    }
+    if (strName == "POST /v1/admin/ai-workers") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI Worker 登记请求体");
+        const AdminRequestContext ctxAdmin = adminContext(ctxRequest, "ai/workers");
+        respond(ctxRequest, m_upEngine->aiRegisterWorker(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                jsBody, ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    if (strName == "GET /v1/admin/ai-workers/{id}") {
+        respond(ctxRequest, m_upEngine->aiGetWorker(pathParam(ctxRequest, "id")));
+        return true;
+    }
+    if (strName == "PUT /v1/admin/ai-workers/{id}") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI Worker 更新请求体");
+        const AdminRequestContext ctxAdmin = adminContext(ctxRequest, "ai/workers");
+        respond(ctxRequest, m_upEngine->aiUpdateWorker(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                pathParam(ctxRequest, "id"), jsBody,
+                                ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    const bool bQcActivation = strName == "GET /v1/admin/projects/{id}/ai-qc-activation" ||
+                               strName == "PUT /v1/admin/projects/{id}/ai-qc-activation" ||
+                               strName == "POST /v1/admin/projects/{id}/ai-qc-activation/disable";
+    if (strName == "GET /v1/admin/projects/{id}/ai-activation" ||
+        strName == "GET /v1/admin/projects/{id}/ai-qc-activation") {
+        respond(ctxRequest,
+                m_upEngine->aiProjectActivationGet(pathParam(ctxRequest, "id"), bQcActivation));
+        return true;
+    }
+    if (strName == "GET /v1/admin/projects/{id}/annotation-labels") {
+        respond(ctxRequest, m_upEngine->annotationGetLabels(pathParam(ctxRequest, "id")));
+        return true;
+    }
+    if (strName == "PUT /v1/admin/projects/{id}/ai-activation" ||
+        strName == "PUT /v1/admin/projects/{id}/ai-qc-activation") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI 项目激活请求体");
+        const AdminRequestContext ctxAdmin = adminContext(
+            ctxRequest, bQcActivation ? "ai/qc-activation" : "ai/activation");
+        respond(ctxRequest, m_upEngine->aiProjectActivationPut(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                pathParam(ctxRequest, "id"), jsBody,
+                                ctxAdmin.m_strIdempotencyKey, bQcActivation));
+        return true;
+    }
+    if (strName == "POST /v1/admin/projects/{id}/ai-activation/disable" ||
+        strName == "POST /v1/admin/projects/{id}/ai-qc-activation/disable") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI 项目停用请求体");
+        const uint64_t u64Expected =
+            jsBody.value("expected_revision", std::uint64_t{0});
+        const AdminRequestContext ctxAdmin = adminContext(
+            ctxRequest, bQcActivation ? "ai/qc-activation" : "ai/activation");
+        respond(ctxRequest, m_upEngine->aiProjectActivationDisable(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                pathParam(ctxRequest, "id"), u64Expected,
+                                ctxAdmin.m_strIdempotencyKey, bQcActivation));
+        return true;
+    }
+    if (strName == "POST /v1/admin/projects/{id}/annotation-preview-rebind") {
+        const Json jsBody = ctxRequest.parseBodyJson("标注预览重绑请求体");
+        // 封闭字段集：只接受旧绑定 CAS 条件与目标绑定，未知/缺失字段一律 400，
+        // 避免把客户端自选路由、URL 或额外身份字段带进引擎。
+        const std::string strWhat = "标注预览重绑请求体";
+        checkFields(jsBody,
+                    {"package_id", "preview_package_id", "expected_preview_version",
+                     "expected_index_blob_id", "preview_version"},
+                    {"package_id", "preview_package_id", "expected_preview_version",
+                     "expected_index_blob_id", "preview_version"},
+                    strWhat);
+        const std::string strPackageId = requireString(jsBody, "package_id", 64, strWhat);
+        const std::string strPreviewPackageId =
+            requireString(jsBody, "preview_package_id", 64, strWhat);
+        const std::string strExpectedIndexBlobId =
+            requireString(jsBody, "expected_index_blob_id", 64, strWhat);
+        const uint64_t u64ExpectedPreviewVersion =
+            requireUint64(jsBody, "expected_preview_version", strWhat);
+        const uint64_t u64PreviewVersion = requireUint64(jsBody, "preview_version", strWhat);
+        if (strPackageId.empty() || strPreviewPackageId.empty() ||
+            strExpectedIndexBlobId.empty()) {
+            throw err::invalidRequest("标注预览重绑请求体的 ID 字段不能为空");
+        }
+        if (u64ExpectedPreviewVersion == 0 || u64PreviewVersion == 0) {
+            throw err::invalidRequest("预览版本必须是正整数");
+        }
+        // 旧绑定（expected_preview_version + expected_index_blob_id）是 CAS 条件：
+        // 重复提交在绑定已变化后得到 409，故本端点不要求 Idempotency-Key。
+        respond(ctxRequest, m_upEngine->annotationRebindPreview(
+                                pathParam(ctxRequest, "id"), jsBody));
+        return true;
+    }
+    if (strName == "POST /v1/admin/ai-workers/{id}/credential") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI Worker 凭据签发请求体");
+        const AdminRequestContext ctxAdmin =
+            adminContext(ctxRequest, "ai/workers/" + pathParam(ctxRequest, "id") +
+                                         "/credential");
+        respond(ctxRequest, m_upEngine->aiWorkerCredentialIssue(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                pathParam(ctxRequest, "id"), jsBody,
+                                ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    if (strName == "POST /v1/admin/ai-workers/{id}/credential/revoke") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI Worker 凭据撤销请求体");
+        const AdminRequestContext ctxAdmin =
+            adminContext(ctxRequest, "ai/workers/" + pathParam(ctxRequest, "id") +
+                                         "/credential");
+        respond(ctxRequest, m_upEngine->aiWorkerCredentialRevoke(
+                                ctxAdmin.m_strOperatorUserId, ctxAdmin.m_strSessionDigest,
+                                pathParam(ctxRequest, "id"), jsBody,
+                                ctxAdmin.m_strIdempotencyKey));
+        return true;
+    }
+    return false;
+}
+
 bool EngineGateway::handleLineage(RequestContext &ctxRequest) {
     const std::string &strRoute = ctxRequest.m_strRouteName;
     // 项目与操作者只取认证结果：导入/查询请求体不接受 project_id，避免用正文覆盖项目边界。
@@ -2822,13 +3329,49 @@ bool EngineGateway::handleAnnotations(RequestContext &ctxRequest) {
     }
     if (strName == "PUT /v1/packages/{id}/annotation/episodes/{episode}/draft") {
         const Json jsBody = ctxRequest.parseBodyJson("草稿请求体");
-        respond(ctxRequest, m_upEngine->annotationSaveDraft(
+        if (jsBody.contains("ai_sources")) {
+            throw err::invalidRequest("客户端不能提交 ai_sources");
+        }
+        respond(ctxRequest, m_upEngine->annotationSaveDraftAi(
                                 strProject, pathParam(ctxRequest, "id"),
                                 requireUint64Path(ctxRequest, "episode", "episode 序号"),
                                 requireString(jsBody, "lease_token", 256, "草稿请求体"),
                                 requireUint64(jsBody, "expected_revision", "草稿请求体"),
                                 jsBody.contains("events") ? jsBody["events"] : Json::array(),
-                                jsBody.contains("episode") ? jsBody["episode"] : Json::object()));
+                                jsBody.contains("episode") ? jsBody["episode"] : Json::object(),
+                                jsBody.contains("ai_edit_reasons") ? jsBody["ai_edit_reasons"]
+                                                                   : Json::object(),
+                                ctxRequest.m_infoSession.m_strUserId,
+                                {{"session_digest", ctxRequest.m_infoSession.m_strDigest}}));
+        return true;
+    }
+    if (strName == "POST /v1/packages/{id}/annotation/episodes/{episode}/ai-import") {
+        const Json jsBody = ctxRequest.parseBodyJson("AI 导入请求体");
+        const std::string strKey =
+            ctxRequest.m_request.headerOr("idempotency-key", std::string());
+        validateIdempotencyKey(strKey);
+        const Json jsIds = jsBody.value("suggestion_ids", Json::array());
+        if (!jsIds.is_array() || jsIds.empty() || jsIds.size() > 100) {
+            throw err::invalidRequest("suggestion_ids 必须为 1..100 项");
+        }
+        std::vector<std::string> vSuggestionIds;
+        vSuggestionIds.reserve(jsIds.size());
+        for (const auto &jsId : jsIds) {
+            if (!jsId.is_string() || jsId.get<std::string>().empty()) {
+                throw err::invalidRequest("suggestion_ids 必须是非空字符串");
+            }
+            vSuggestionIds.push_back(jsId.get<std::string>());
+        }
+        respond(ctxRequest, m_upEngine->annotationAiImport(
+                                strProject, pathParam(ctxRequest, "id"),
+                                requireUint64Path(ctxRequest, "episode", "episode 序号"),
+                                requireString(jsBody, "lease_token", 256, "AI 导入请求体"),
+                                requireUint64(jsBody, "expected_draft_revision",
+                                              "AI 导入请求体"),
+                                requireString(jsBody, "task_id", 256, "AI 导入请求体"),
+                                vSuggestionIds, strKey,
+                                ctxRequest.m_infoSession.m_strUserId,
+                                {{"session_digest", ctxRequest.m_infoSession.m_strDigest}}));
         return true;
     }
     if (strName == "POST /v1/packages/{id}/annotation/episodes/{episode}/submit") {

@@ -121,6 +121,18 @@ export interface AnnotationLeaseView {
   expires_at?: string;
 }
 
+/** 服务端保存的草稿来源，只能通过服务端解析已校验 AI 候选生成。 */
+export interface AnnotationAiSource {
+  readonly event_id: string;
+  readonly task_id: string;
+  readonly window_id: string;
+  readonly suggestion_id: string;
+  readonly result_digest: string;
+  readonly state?: "ATTACHED" | "REMOVED";
+  readonly review_required?: boolean;
+  readonly reason?: string;
+}
+
 /**
  * 单集在某版本下的标注视图。
  *
@@ -135,6 +147,7 @@ export interface AnnotationEpisodeView {
   // v2：episode 记录（§11.1）。由 v1 文件读出时各字段为 null。
   episode?: AnnotationEpisodeRecord | null;
   events: AnnotationEvent[];
+  ai_sources?: readonly AnnotationAiSource[];
 }
 
 /** 领取租约的结果：令牌、到期时间、草稿修订号与当前草稿事件。 */
@@ -149,6 +162,7 @@ export interface AnnotationClaim {
   // v2：episode 记录（§11.1）；有草稿时取草稿里的记录。
   episode?: AnnotationEpisodeRecord | null;
   draft: AnnotationEvent[];
+  ai_sources?: readonly AnnotationAiSource[];
 }
 
 /** 续租结果：新的到期时间与剩余租约。 */
@@ -161,6 +175,16 @@ export interface AnnotationRenewResult {
 export interface AnnotationDraftResult {
   draft_revision: number;
   saved_at: string;
+  events?: AnnotationEvent[];
+  ai_sources?: readonly AnnotationAiSource[];
+  review_required_event_ids?: readonly string[];
+}
+
+export interface AnnotationAiImportResult {
+  draft_revision: number;
+  events: AnnotationEvent[];
+  ai_sources: readonly AnnotationAiSource[];
+  imported_ids: readonly string[];
 }
 
 /** 服务端保存的草稿来源，只能通过服务端解析已校验 AI 候选生成。 */

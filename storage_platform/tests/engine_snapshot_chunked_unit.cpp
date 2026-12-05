@@ -4,6 +4,28 @@
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+
+namespace {
+
+sp::engine::SnapshotCapabilities snapshotV3CapsForTest() {
+    sp::engine::SnapshotCapabilities caps;
+    caps.m_u32MaxFormat = sp::engine::kSnapshotLocalMaxFormat;
+    caps.m_bSupportsChunked = true;
+    caps.m_u32CfSchemaVersion = sp::engine::kSnapshotCfSchemaVersion;
+    return caps;
+}
+
+// 选择性能力查询由 ControlledTransport 的 setDropPeers 覆盖（Append 与能力查询同时
+// 视为不可达），不再需要额外子类。
+
+}  // namespace
+
 
 // 用例 1：分块往返。把一份多块 format:3 文件经接收会话逐块送入，done 块
 // 后按描述符安装，六 CF 与源一致。判别性：撤销 done 块的"总长/total_sha256 校验后进入
@@ -745,6 +767,175 @@ void testSnapshotChunkedDoneFailureKeepsMatchIndex(const fs::path &pathRoot) {
     src.close();
 }
 
+// 已有 format:3 描述符的发送只按目标能力判定：一个无关离线成员（刷新后从能力表消失）
+// 不得阻断健康且落后于压缩边界的 voter 追赶；未上报/旧版本目标不得收到 v3，也不得
+// 回退“发明”内联正文。
+// 判别性：把发送门控改回“全体成员确认支持”后，node-2 离线使门控关闭，node-3 永远收不到
+// 分块快照（或回退读取不存在的内联正文而不入队）。
+void testSnapshotV3SendToConfirmedTargetDespiteOfflineMember(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathNode = pathRoot / "chunked-offline-member";
+    fs::remove_all(pathNode);
+    sp::Config config = makeEngineConfig(pathNode);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1", "node-2", "node-3"};
+    config.m_u64SnapshotThreshold = 1;
+    config.m_u64SnapshotMinIntervalMs = 0;
+    config.m_u32SnapshotSendFormat = 3;
+    config.m_u64SnapshotChunkBytes = 64;
+
+    MetaState src(makeEngineConfig(pathRoot / "chunked-offline-src"), "node-1");
+    src.open();
+    seedSnapshotSourceContentsForTest(src);
+
+    ControlledTransport transport;
+    transport.setReportCapabilities(true, snapshotV3CapsForTest());
+    RaftNode node(config, "node-1", &transport,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  [&]() { return src.snapshotJson(); },
+                  [&](const std::string &strJson) { return src.restoreSnapshotJson(strJson); },
+                  [&](uint64_t u64Index, uint64_t u64Term) {
+                      return src.beginSnapshotExport(u64Index, u64Term);
+                  },
+                  [&](const std::shared_ptr<SnapshotExportHandle> &handle,
+                      SnapshotFileDescriptor *pDesc) {
+                      return src.finishSnapshotExport(handle, pDesc);
+                  },
+                  [&](const SnapshotFileDescriptor &descIn, uint64_t u64Index, uint64_t u64Term) {
+                      return src.restoreSnapshotFile(descIn, u64Index, u64Term);
+                  },
+                  [&](const std::string &strKeep) { return src.cleanupOrphanSnapshotFiles(strKeep); });
+    node.start();
+    for (int nWaited = 0; nWaited < 6000 && !node.isLeader(); nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(node.isLeader(), "v3 离线成员：三节点选出 Leader");
+    for (int nWaited = 0; nWaited < 6000 && node.appliedIndex() == 0; nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // 生成时全体成员支持 → 导出 v3 文件（生成门保持全局判定）。
+    node.setPeerSnapshotCapabilitiesForTest("node-2", snapshotV3CapsForTest());
+    node.setPeerSnapshotCapabilitiesForTest("node-3", snapshotV3CapsForTest());
+    check(node.maybeSnapshot(), "v3 离线成员：生成 format:3 快照");
+    check(node.snapshotIndexForTest() > 0, "v3 离线成员：快照边界已推进");
+
+    // node-2 真正离线：AppendEntries 与能力查询同时不可达；刷新后生成门关闭。
+    transport.setDropPeers({"node-2"});
+    node.refreshPeerSnapshotCapabilities();
+    check(!node.chunkedSnapshotSendEnabledForTest(),
+          "v3 离线成员：无关成员离线后全局生成门关闭");
+    check(node.snapshotV3SendableForTest("node-3"),
+          "v3 离线成员：已确认目标仍可接收已有 v3 描述符");
+    check(!node.snapshotV3SendableForTest("node-2"),
+          "v3 离线成员：未上报目标不可接收 v3");
+
+    node.forcePeerNextIndexForTest("node-2", 1);
+    node.forcePeerNextIndexForTest("node-3", 1);
+    transport.resetChunkedCalls();
+    transport.resetChunkedPeers();
+    transport.resetSnapshotCalls();
+    const uint64_t u64CommitBefore = node.commitIndex();
+    (void)node.propose("{\"op\":\"catchup\"}");
+    const uint64_t u64CatchupIndex = node.lastLogIndexForTest();
+    for (int nWaited = 0; nWaited < 400 && node.commitIndex() < u64CatchupIndex; nWaited += 10) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const std::vector<std::string> vChunkedPeers = transport.chunkedPeers();
+    const bool bSentToConfirmed =
+        std::find(vChunkedPeers.begin(), vChunkedPeers.end(), "node-3") != vChunkedPeers.end();
+    const bool bSentToOffline =
+        std::find(vChunkedPeers.begin(), vChunkedPeers.end(), "node-2") != vChunkedPeers.end();
+    check(bSentToConfirmed, "v3 离线成员：健康落后 voter 收到分块快照");
+    check(!bSentToOffline, "v3 离线成员：未确认/离线目标不接收 v3");
+    check(transport.snapshotCalls() == 0,
+          "v3 离线成员：已有 v3 描述符不回退发明内联快照");
+    // 真正的追赶证据：node-2 不能 ACK AppendEntries，提交仍由健康目标完成。
+    check(u64CatchupIndex > u64CommitBefore && node.commitIndex() >= u64CatchupIndex,
+          "v3 离线成员：健康目标确认后，离线成员不阻断提交（commit=" +
+              std::to_string(node.commitIndex()) + " target=" +
+              std::to_string(u64CatchupIndex) + "）");
+    check(node.nextIndexForTest("node-2") == 1,
+          "v3 离线成员：旧目标追赶位置不被伪造推进");
+    check(node.nextIndexForTest("node-3") > 1,
+          "v3 离线成员：已确认目标追赶位置前进");
+    node.stop();
+    src.close();
+}
+
+// 生成格式门为 2 但已有 format:3 描述符：发送只看目标能力，不读当前生成门。
+// 判别性：把 dispatch 改回读取生成门后，本用例不会发起分块快照。
+void testSnapshotV3SendWhenGenerationFormatTwo(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathNode = pathRoot / "chunked-format2-descriptor";
+    fs::remove_all(pathNode);
+    sp::Config config = makeEngineConfig(pathNode);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1", "node-2"};
+    config.m_u64SnapshotThreshold = 1;
+    config.m_u64SnapshotMinIntervalMs = 0;
+    config.m_u32SnapshotSendFormat = 3;  // 先以 3 生成描述符
+    config.m_u64SnapshotChunkBytes = 64;
+
+    MetaState src(makeEngineConfig(pathRoot / "chunked-format2-src"), "node-1");
+    src.open();
+    seedSnapshotSourceContentsForTest(src);
+
+    ControlledTransport transport;
+    transport.setReportCapabilities(true, snapshotV3CapsForTest());
+    RaftNode node(config, "node-1", &transport,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  [&]() { return src.snapshotJson(); },
+                  [&](const std::string &strJson) { return src.restoreSnapshotJson(strJson); },
+                  [&](uint64_t u64Index, uint64_t u64Term) {
+                      return src.beginSnapshotExport(u64Index, u64Term);
+                  },
+                  [&](const std::shared_ptr<SnapshotExportHandle> &handle,
+                      SnapshotFileDescriptor *pDesc) {
+                      return src.finishSnapshotExport(handle, pDesc);
+                  },
+                  [&](const SnapshotFileDescriptor &descIn, uint64_t u64Index, uint64_t u64Term) {
+                      return src.restoreSnapshotFile(descIn, u64Index, u64Term);
+                  },
+                  [&](const std::string &strKeep) { return src.cleanupOrphanSnapshotFiles(strKeep); });
+    node.start();
+    for (int nWaited = 0; nWaited < 6000 && !node.isLeader(); nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    for (int nWaited = 0; nWaited < 6000 && node.appliedIndex() == 0; nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    node.setPeerSnapshotCapabilitiesForTest("node-2", snapshotV3CapsForTest());
+    check(node.maybeSnapshot(), "format2 描述符：先生成 v3 描述符");
+    check(node.snapshotIndexForTest() > 0, "format2 描述符：快照边界已推进");
+
+    node.setSnapshotSendFormatForTest(2);
+    check(!node.chunkedSnapshotSendEnabledForTest(),
+          "format2 描述符：生成门已关闭");
+    node.refreshPeerSnapshotCapabilities();  // 描述符存在仍刷新目标能力
+    check(node.snapshotV3SendableForTest("node-2"),
+          "format2 描述符：刷新后目标能力可用于已有描述符");
+    node.forcePeerNextIndexForTest("node-2", 1);
+    transport.resetChunkedCalls();
+    transport.resetChunkedPeers();
+    transport.resetSnapshotCalls();
+    (void)node.propose("{\"op\":\"format2\"}");
+    for (int nWaited = 0; nWaited < 400 && transport.chunkedCalls() == 0; nWaited += 10) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(transport.chunkedCalls() > 0,
+          "format2 描述符：已有 v3 描述符仍按目标能力分块发送");
+    check(transport.snapshotCalls() == 0,
+          "format2 描述符：不回退发明内联快照");
+    node.stop();
+    src.close();
+}
+
 int runEngineSnapshotChunkedUnitTests(const fs::path &pathRoot) {
     // 分块 RPC 传输与能力门控（2026-10-14 裁决）。
     testSnapshotChunkedRoundTrip(pathRoot);
@@ -760,6 +951,9 @@ int runEngineSnapshotChunkedUnitTests(const fs::path &pathRoot) {
     // §6.2 pending 优先于过期成功。
     testSnapshotChunkedPendingBeforeStaleAck(pathRoot);
     testSnapshotChunkedDoneFailureKeepsMatchIndex(pathRoot);
+    // 已有 format:3 描述符的按目标发送（含真正离线成员与生成门关闭分支）。
+    testSnapshotV3SendToConfirmedTargetDespiteOfflineMember(pathRoot);
+    testSnapshotV3SendWhenGenerationFormatTwo(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

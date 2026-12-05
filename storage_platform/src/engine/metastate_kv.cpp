@@ -493,15 +493,15 @@ MetaState::RawWrite MetaState::rawPutAdminReclaimSummary(const std::string &strK
     return rawPut(cfMeta(), keyAdminReclaimSummary(strKind, u64ApplyIndex), strValue);
 }
 
-MetaState::BoundedScanResult MetaState::scanPrefixBounded(const std::string &strCf,
-                                                          const std::string &strPrefix,
-                                                          const std::string &strStartKey,
-                                                          size_t nMaxEntries,
-                                                          uint64_t u64MaxBytes) {
+MetaState::BoundedScanResult MetaState::scanPrefixBounded(
+    const std::string &strCf, const std::string &strPrefix,
+    const std::string &strStartKey, size_t nMaxEntries, uint64_t u64MaxBytes,
+    bool bStartKeyExclusive, bool bStrictBytes) {
     // 真分页：一次 Seek 定位后按下标逐条读，同时限定条目数、累计读取字节与迭代器错误。
-    // - 起点为含端：strStartKey 属于本前缀时从它自身开始。
+    // - 默认起点为含端（历史语义）；bStartKeyExclusive 时把 strStartKey 当排他游标。
     // - 审计游标记录的是上一轮停在哪条记录或哪个 owner 偏移，下一轮从此续扫。
-    // - 调用方不需要重建下一条键：按键拼不出后继键，靠 rfind 猜会踩长度前缀里的 '/'。
+    // - 预算判断用 RocksDB Slice 的 key/value 长度，在 ToString() 复制之前完成；严格模式下
+    //   首条超预算直接失败，不把超预算记录物化成 string。
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
     BoundedScanResult result;
     if (m_upImpl->m_bFailNextScan) {
@@ -511,6 +511,12 @@ MetaState::BoundedScanResult MetaState::scanPrefixBounded(const std::string &str
     if (nMaxEntries == 0 || u64MaxBytes == 0) {
         result.m_bHasMore = true;  // 上限为 0：视为立即触顶（与 scanGenericWithKeysFrom 同向）
         result.m_bOk = true;
+        if (bStrictBytes && u64MaxBytes == 0) {
+            // 严格模式下任何条目都超预算：空页、不前进，且不能当成 EOF。
+            result.m_bHasMore = false;
+            result.m_bOk = false;
+            result.m_bOversizedFirst = true;
+        }
         return result;
     }
     const std::string strSeek = strStartKey.empty() ? strPrefix : strStartKey;
@@ -522,20 +528,40 @@ MetaState::BoundedScanResult MetaState::scanPrefixBounded(const std::string &str
             std::memcmp(key.data(), strPrefix.data(), strPrefix.size()) != 0) {
             break;  // 越过前缀：前缀内已无更多键（非触顶）
         }
-        const std::string strKey = key.ToString();
-        const std::string strValue = upIter->value().ToString();
-        const uint64_t u64EntryBytes = static_cast<uint64_t>(strKey.size() + strValue.size());
-        // 至少接受一条：否则"单条记录本身就超过字节预算"会得到空页 + hasMore，调用方
-        // 会把它误读成"前缀已扫尽"（提前宣称阶段完成 → 完成标记可被过早置位）。
-        if (result.m_vEntries.size() >= nMaxEntries ||
-            (!result.m_vEntries.empty() &&
-             result.m_u64BytesRead + u64EntryBytes > u64MaxBytes)) {
-            result.m_bHasMore = true;  // 上限先命中：调用方从最后一条之后再续（见调用方前瞻）
+        if (bStartKeyExclusive && !strStartKey.empty() &&
+            key.compare(rocksdb::Slice(strStartKey)) == 0) {
+            continue;  // 排他：跳过恰好等于游标的键
+        }
+        const rocksdb::Slice value = upIter->value();
+        const uint64_t u64EntryBytes =
+            static_cast<uint64_t>(key.size()) + static_cast<uint64_t>(value.size());
+        if (result.m_vEntries.size() >= nMaxEntries) {
+            result.m_bHasMore = true;  // 行数上限先命中：调用方从最后一条之后续扫
             break;
         }
-        ++m_upImpl->m_u64ScanEntries;  // 测试缝：每访问一个键计一次
+        if (bStrictBytes && u64EntryBytes > u64MaxBytes) {
+            if (result.m_vEntries.empty()) {
+                // 首条记录本身超预算：空页 + 不前进，调用方必须提高预算或报告超限，
+                // 绝不能当成 EOF，也不能接受超预算记录。
+                result.m_bHasMore = false;
+                result.m_bOk = false;
+                result.m_bOversizedFirst = true;
+                return result;
+            }
+            result.m_bHasMore = true;
+            break;
+        }
+        // 默认语义保留"至少接受一条"：否则单条超预算会得到空页 + hasMore，调用方会误读
+        // 成前缀已扫尽。严格模式已在上面把首条超预算显式区分为失败。
+        if (!result.m_vEntries.empty() &&
+            (result.m_u64BytesRead > u64MaxBytes ||
+             u64EntryBytes > u64MaxBytes - result.m_u64BytesRead)) {
+            result.m_bHasMore = true;
+            break;
+        }
+        ++m_upImpl->m_u64ScanEntries;  // 测试缝：每接受一个键计一次
         result.m_u64BytesRead += u64EntryBytes;
-        result.m_vEntries.push_back(RawEntry{strKey, strValue});
+        result.m_vEntries.push_back(RawEntry{key.ToString(), value.ToString()});
     }
     if (!upIter->status().ok()) {
         result.m_vEntries.clear();
