@@ -429,6 +429,56 @@ def test_session_view_preserves_name_can_write_expiry_without_secrets(
     assert "csrf-should-not-appear" not in out
 
 
+def test_session_view_can_write_comes_from_current_project_entry():
+    # /v1/auth/session 不返回顶层 can_write；权限在 projects[] 的对应项目上。
+    js_view = session._safe_session_view({
+        "user": {"user_id": "u" * 32, "username": "alice"},
+        "current_project_id": k_project_a,
+        "projects": [
+            {"project_id": k_project_a, "name": "alpha", "can_write": True,
+             "permissions": ["data.read", "data.write"]},
+            {"project_id": k_project_b, "name": "beta", "can_write": False,
+             "permissions": ["data.read"]},
+        ],
+    }, "http://127.0.0.1:9")
+    assert js_view["can_write"] is True
+
+    # 当前项目没有匹配授权（或没有当前项目）时保持显式 null，而不是伪装成只读。
+    # 即使响应里带有顶层 can_write，也不得在无当前项目/未知授权时回退。
+    js_unknown = session._safe_session_view({
+        "user": {"user_id": "u" * 32, "username": "alice"},
+        "current_project_id": k_project_c,
+        "can_write": True,
+        "projects": [{"project_id": k_project_a, "can_write": True}],
+    }, "http://127.0.0.1:9")
+    assert js_unknown["can_write"] is None
+
+    js_none = session._safe_session_view({
+        "user": {"user_id": "u" * 32, "username": "alice"},
+        "current_project_id": None,
+        "can_write": True,
+        "projects": [{"project_id": k_project_a, "can_write": True}],
+    }, "http://127.0.0.1:9")
+    assert js_none["can_write"] is None
+
+    # 仅当当前项目匹配、但该条目缺少 can_write 时，才允许顶层布尔兼容回退。
+    js_fallback = session._safe_session_view({
+        "user": {"user_id": "u" * 32, "username": "alice"},
+        "current_project_id": k_project_a,
+        "can_write": True,
+        "projects": [{"project_id": k_project_a, "name": "alpha"}],
+    }, "http://127.0.0.1:9")
+    assert js_fallback["can_write"] is True
+
+    # 只读项目返回 False（typed bool），不能与 unknown 混为一谈。
+    js_read_only = session._safe_session_view({
+        "user": {"user_id": "u" * 32, "username": "alice"},
+        "current_project_id": k_project_b,
+        "projects": [{"project_id": k_project_b, "can_write": False}],
+    }, "http://127.0.0.1:9")
+    assert js_read_only["can_write"] is False
+
+
 # ---------------------------------------------------------------------------
 # Project confirmation protocol
 # ---------------------------------------------------------------------------

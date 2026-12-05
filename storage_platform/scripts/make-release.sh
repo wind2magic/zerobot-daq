@@ -19,8 +19,9 @@
 #   SP_LD_LIBRARY_PATH    追加到 LD_LIBRARY_PATH。
 #   SP_RELEASE_ALLOW_DIRTY=1  脏工作区的显式逃生口（会告警；产物非可复现稳定基线）。
 #   SP_RELEASE_OUT_DIR    发布输出根目录（默认 <repo>/dist-release）。
-#   SP_RELEASE_WORK_DIR   独立构建/基线/临时包目录的父目录（默认 mktemp -d，退出清理）。
-#   SP_RELEASE_KEEP_WORK=1 保留工作目录用于排查（默认清理）。
+#   SP_RELEASE_WORK_DIR   独立构建/基线/临时包目录的父目录（默认 TMPDIR）；脚本在其中
+#                         创建本次独占子目录，退出时只清理该子目录。
+#   SP_RELEASE_KEEP_WORK=1 保留本次工作子目录用于排查（默认清理）。
 #
 # 退出码：2 用法/参数错误；3 脏工作区（稳定发布）；4 同名目录已存在（未 --force）；
 #         5 能力断言失败（gRPC RPC / Argon2 登录 / failpoints 关闭 任一不满足）；
@@ -93,33 +94,67 @@ if [[ "$str_dirty" == "yes" ]]; then
   fi
 fi
 
-# —— 输出目录：默认拒绝覆盖同名版本 ——
+# —— 输出目录：默认拒绝覆盖同名版本；--force 也只是标记，旧包保留到新包校验通过 ——
 str_out_root="${SP_RELEASE_OUT_DIR:-$str_repo_root/dist-release}"
 str_out_dir="$str_out_root/$str_version"
-if [[ -e "$str_out_dir" ]]; then
-  if [[ "$b_force" -eq 1 ]]; then
-    echo "提示：--force 覆盖已存在的发布目录 $str_out_dir"
-    rm -rf "$str_out_dir"
-  else
-    echo "错误：发布目录已存在：$str_out_dir" >&2
-    echo "      同名版本默认拒绝覆盖；确认无误后用 --force 覆盖。" >&2
-    exit 4
-  fi
+if [[ ( -e "$str_out_dir" || -L "$str_out_dir" ) && "$b_force" -eq 0 ]]; then
+  echo "错误：发布目录已存在：$str_out_dir" >&2
+  echo "      同名版本默认拒绝覆盖；确认无误后用 --force 覆盖。" >&2
+  exit 4
 fi
+[[ -e "$str_out_dir" || -L "$str_out_dir" ]] \
+  && echo "提示：--force 将在新包校验通过后替换 $str_out_dir"
 
-# —— 工作目录（独立构建/基线/临时包）——
-str_work_dir="${SP_RELEASE_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/sp-release-XXXXXX")}"
-mkdir -p "$str_work_dir"
+# —— 工作目录：SP_RELEASE_WORK_DIR 是**父目录**，本作业在其中创建独占子目录 ——
+str_work_parent="${SP_RELEASE_WORK_DIR:-${TMPDIR:-/tmp}}"
+
+# --force 会把旧发布目录移到恢复副本后删除；若工作父目录等于/位于该发布目录内，
+# 本次构建现场会被当作旧包一起递归删掉。必须在任何 mkdir/mktemp/构建之前拒绝。
+# 用 realpath -m 统一符号链接别名与 ..，它不会创建路径，失败按参数错误处理。
+str_work_parent_real="$(realpath -m -- "$str_work_parent" 2>/dev/null)" || {
+  echo "错误：无法规范化工作父目录：$str_work_parent" >&2; exit 2; }
+str_out_dir_real="$(realpath -m -- "$str_out_dir" 2>/dev/null)" || {
+  echo "错误：无法规范化发布目录：$str_out_dir" >&2; exit 2; }
+if [[ "$str_work_parent_real" == "$str_out_dir_real" ]]; then
+  echo "错误：SP_RELEASE_WORK_DIR 不能等于最终发布目录 $str_out_dir。" >&2
+  echo "      请改用发布目录之外的上级或兄弟目录作为工作父目录。" >&2
+  exit 2
+fi
+case "$str_work_parent_real/" in
+  "$str_out_dir_real"/*)
+    echo "错误：SP_RELEASE_WORK_DIR 不能位于最终发布目录 $str_out_dir 内。" >&2
+    echo "      --force 切换旧包时会连同工作目录一起移走/删除；请改用发布目录之外的上级或兄弟目录。" >&2
+    exit 2
+    ;;
+esac
+
+mkdir -p "$str_work_parent"
+str_work_dir="$(mktemp -d "$str_work_parent/sp-release-XXXXXX")"
 str_base_dir="$str_work_dir/src"          # 发布源码基线（git archive 导出）
 str_cmake_dir="$str_work_dir/build"       # 后端独立构建目录
 str_stage_dir="$str_work_dir/stage/$str_version"  # 临时发布包
+str_publish_tmp=""                        # 输出根下的同文件系统暂存目录
+str_publish_keep=0                        # 最终 rename 失败时保留新包现场
+str_swap_backup=""                        # 旧发布包的恢复副本
 
 cleanup() {
   local nStatus=$?
+  trap - EXIT
   if [[ "${SP_RELEASE_KEEP_WORK:-0}" == "1" ]]; then
     echo "提示：SP_RELEASE_KEEP_WORK=1，保留工作目录 $str_work_dir" >&2
   else
     rm -rf "$str_work_dir"
+  fi
+  if [[ -n "$str_publish_tmp" && -d "$str_publish_tmp" ]]; then
+    if [[ "$str_publish_keep" == "1" ]]; then
+      echo "提示：保留未发布的校验包 $str_publish_tmp（可手工恢复/重试）" >&2
+    else
+      rm -rf "$str_publish_tmp"
+    fi
+  fi
+  if [[ -n "$str_swap_backup" && -d "$str_swap_backup" ]]; then
+    # 只有成功切换后才会清空该变量；走到这里说明旧包仍是唯一恢复副本，绝不能删。
+    echo "提示：旧发布包恢复副本保留在 $str_swap_backup" >&2
   fi
   exit "$nStatus"
 }
@@ -404,16 +439,78 @@ str_openssl_ver="$(sed -nE 's/.*\[v([0-9][0-9.]*).*/\1/p' <<<"$(str_cache_val FI
   find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
 )
 
-# —— 8. 校验临时包，成功后才发布到目标目录 ——
+# —— 8. 先在临时包内校验，再复制到输出根下的同文件系统兄弟目录复验 ——
 echo "-- 校验临时包（sha256sum -c）"
 ( cd "$str_stage_dir" && sha256sum -c SHA256SUMS >/dev/null ) || {
   echo "错误：临时发布包校验失败，拒绝发布。" >&2; exit 6; }
 
 mkdir -p "$str_out_root"
-if [[ -e "$str_out_dir" ]]; then
+# 工作目录可能位于 /tmp 等另一文件系统；最终 rename 必须与输出目录同盘才有原子性。
+str_publish_tmp="$(mktemp -d "$str_out_root/.${str_version}.publish-XXXXXX")"
+cp -a "$str_stage_dir"/. "$str_publish_tmp"/
+echo "-- 校验输出文件系统上的发布包（sha256sum -c）"
+( cd "$str_publish_tmp" && sha256sum -c SHA256SUMS >/dev/null ) || {
+  echo "错误：输出目录中的发布包复验失败，拒绝发布。" >&2; exit 6; }
+
+# 串行化“检查目标 → 移开旧包 → 安装新包 → 失败则回滚”的切换窗口。
+# 锁文件常驻在输出根，不删除（删除会让等待者与新建同名锁的进程同时持锁）。
+str_release_lock="$str_out_root/.${str_version}.release.lock"
+exec {n_release_lock_fd}>"$str_release_lock"
+flock -x "$n_release_lock_fd"
+
+if [[ ( -e "$str_out_dir" || -L "$str_out_dir" ) && "$b_force" -eq 0 ]]; then
   echo "错误：发布目标在组装期间被占用：$str_out_dir" >&2; exit 4
 fi
-mv "$str_stage_dir" "$str_out_dir"
+
+if [[ -e "$str_out_dir" || -L "$str_out_dir" ]]; then
+  # 只替换普通目录。符号链接/普通文件若继续执行，`mv` 的“目标是目录则移入其中”
+  # 语义可能把新包放进竞争进程刚创建的目录里并成功返回；直接在切换前拒绝。
+  if [[ -L "$str_out_dir" || ! -d "$str_out_dir" ]]; then
+    echo "错误：已有发布目标不是普通目录（符号链接或非目录）：$str_out_dir；拒绝切换。" >&2
+    str_publish_keep=1
+    exit 6
+  fi
+  # 旧包先移到同文件系统恢复副本；新包 rename 成功后才删除副本。
+  str_swap_backup="$(mktemp -d "$str_out_root/.${str_version}.previous-XXXXXX")"
+  if ! mv -T "$str_out_dir" "$str_swap_backup/previous"; then
+    echo "错误：无法移开旧发布包 $str_out_dir；新包保留在 $str_publish_tmp。" >&2
+    str_publish_keep=1
+    # 恢复副本仍是空目录，不能误导性地留在 cleanup 的“旧包恢复副本”提示里。
+    rmdir "$str_swap_backup" 2>/dev/null || true
+    str_swap_backup=""
+    exit 6
+  fi
+  # 立即打印恢复副本位置：若进程随后被信号/断电中断，这是唯一可手工恢复的线索。
+  echo "-- 旧发布包已移到恢复副本：$str_swap_backup/previous"
+fi
+
+# -T/--no-target-directory：目标若在竞争窗口里被建成目录，rename 必须失败，
+# 绝不能把候选包“移进”该目录后返回成功（那样目标目录里仍是旧/空内容）。
+if ! mv -T "$str_publish_tmp" "$str_out_dir"; then
+  echo "错误：安装新发布包失败（$str_publish_tmp -> $str_out_dir）。" >&2
+  str_publish_keep=1
+  if [[ -n "$str_swap_backup" && -d "$str_swap_backup/previous" ]]; then
+    if mv -T "$str_swap_backup/previous" "$str_out_dir"; then
+      echo "已回滚旧发布包：$str_out_dir" >&2
+      # 旧包已恢复，不再需要恢复副本；新包仍保留供排查。
+      rm -rf "$str_swap_backup"
+      str_swap_backup=""
+    else
+      echo "错误：旧发布包回滚失败，恢复副本保留在 $str_swap_backup/previous。" >&2
+    fi
+  fi
+  exit 6
+fi
+str_publish_tmp=""
+
+# 切换成功后删除旧包恢复副本；失败只告警，不影响已成功发布的新包。
+if [[ -n "$str_swap_backup" ]]; then
+  if rm -rf "$str_swap_backup"; then
+    str_swap_backup=""
+  else
+    echo "警告：新包已发布，但无法删除旧包恢复副本 $str_swap_backup。" >&2
+  fi
+fi
 
 echo "发布包已生成：$str_out_dir"
 echo "  - storage-server / web-dist / proto / docs / deploy"

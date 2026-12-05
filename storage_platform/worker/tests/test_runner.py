@@ -197,6 +197,76 @@ def test_runner_happy_path(fake_server, client, tmp_path):
     _ = tmp_path
 
 
+def test_process_starts_heartbeat_before_first_preread(fake_server, monkeypatch):
+    """领取后第一次预读（get_version）之前心跳必须已经启动并续租。
+
+    旧实现先读版本、逐集读审核记录、查标注者，最后才启动心跳；多集包或服务变慢时
+    预读可超过租约，任务被重派而原 Worker 仍在准备。
+    """
+    runner = _make_runner(fake_server)
+    ev_heartbeat = threading.Event()
+
+    class _Tasks:
+        def heartbeat(self, *args, **kwargs):
+            ev_heartbeat.set()
+            return {"cancel_requested": False,
+                    "server_now_ms": 0, "lease_expires_ms": 1_000_000}
+
+        def fail(self, *args, **kwargs):
+            raise AssertionError("不应走到失败回报")
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+
+    class _Stop(Exception):
+        pass
+
+    class _ProbeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get_version(self, *args, **kwargs):
+            assert ev_heartbeat.wait(2.0), "心跳未在第一次预读前启动"
+            raise _Stop
+
+    monkeypatch.setattr(runner_module, "StorageClient", _ProbeClient)
+    js_task = {"task_id": "a" * 32, "converter": "stub",
+               "source_package_id": "b" * 32, "source_version": 1,
+               "parameters": {}}
+    with pytest.raises(_Stop):
+        runner._process(js_task)
+    # 早退路径也必须停止心跳，不把续租带到下一个任务。
+    assert not runner.m_thread_heartbeat.is_alive()
+
+
+def test_process_heartbeat_covers_early_converter_failure(fake_server, monkeypatch):
+    """转换器查不到就早退时，心跳同样从领取起已启动并在早退清理中停止。"""
+    runner = _make_runner(fake_server)
+    calls: list = []
+
+    class _Tasks:
+        def fail(self, str_task_id, str_worker, str_error):
+            calls.append(("fail", str_task_id, str_error))
+            return {"state": "FAILED"}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    monkeypatch.setattr(runner, "_start_heartbeat",
+                        lambda *a, **k: calls.append("start"))
+    monkeypatch.setattr(runner, "_stop_heartbeat", lambda: calls.append("stop"))
+    js_task = {"task_id": "a" * 32, "converter": "missing-converter",
+               "source_package_id": "b" * 32, "source_version": 1,
+               "parameters": {}}
+    runner._process(js_task)
+    assert calls[0] == "start"
+    assert calls[-1] == "stop"
+    assert [c for c in calls if isinstance(c, tuple)][0][0] == "fail"
+
+
 def test_runner_binds_actual_version_and_manifest_digest(fake_server, client, monkeypatch):
     str_pkg, n_ver = _publish_input(fake_server, client)
     str_task = fake_server.state.add_task("stub", str_pkg, n_ver)
@@ -690,3 +760,81 @@ def test_converter_timeout_kills_sigterm_ignoring_grandchild(fake_server, client
             except OSError:
                 pass
         shutil.rmtree(path_marker.parent)
+
+
+def test_qc_preread_aborts_between_episodes(fake_server):
+    """QC 预读逐集扫描时，本地中止后不得继续请求后续 episode。"""
+    runner = _make_runner(fake_server)
+    calls: list = []
+
+    class _Client:
+        def list_annotation_reviews(self, str_pkg, n_episode):
+            calls.append(n_episode)
+            if len(calls) == 1:
+                runner.m_b_abort.set()
+            return []
+
+    v_entries = [
+        {"path": f"events/lerobot_events/episode-{n}.jsonl", "role": "annotation"}
+        for n in (0, 1, 2)]
+    with pytest.raises(WorkerAborted):
+        runner._fetch_review_snapshots(_Client(), "p" * 32, v_entries)
+    assert calls == [0], "中止后仍扫描/请求了后续 episode"
+
+
+def test_qc_preread_aborts_before_annotator_scan(fake_server):
+    """进入标注者扫描前已中止：不得发任何请求。"""
+    runner = _make_runner(fake_server)
+    runner.m_b_abort.set()
+    calls: list = []
+
+    class _Client:
+        def list_annotation_episodes(self, str_pkg):
+            calls.append(str_pkg)
+            return []
+
+    with pytest.raises(WorkerAborted):
+        runner._fetch_annotators(_Client(), "p" * 32)
+    assert calls == []
+
+
+def test_claim_records_monotonic_send_anchor_before_request(fake_server):
+    """claim 响应的租约剩余必须以请求发出前的单调时刻初始化，而非收到响应后。"""
+    runner = _make_runner(fake_server)
+    v_request_sent: list = []
+
+    class _Tasks:
+        def claim(self, str_worker, js_caps):
+            v_request_sent.append(time.monotonic())
+            return {"task_id": "a" * 32}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    js_task = runner._claim_next_task()
+    assert js_task is not None
+    assert v_request_sent
+    assert runner.m_tp_claim_sent <= v_request_sent[0]
+
+
+def test_scheduled_heartbeat_not_sent_after_confirmed_deadline_expired(fake_server):
+    """本地确认截止已过期时，周期心跳不得再发请求去复活可能已失效的租约。"""
+    runner = _make_runner(fake_server)
+    calls: list = []
+
+    class _Tasks:
+        def heartbeat(self, *args, **kwargs):
+            calls.append(args)
+            return {"cancel_requested": False,
+                    "server_now_ms": 1, "lease_expires_ms": 600_001}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    js_claim = {"lease_expires_ms": 1_000, "server_now_ms": 0}
+    runner._start_heartbeat("a" * 32, js_claim,
+                            opt_tp_sent=time.monotonic() - 10.0)
+    try:
+        tp_deadline = time.monotonic() + 5.0
+        while time.monotonic() < tp_deadline and not runner.m_b_abort.is_set():
+            time.sleep(0.02)
+        assert runner.m_b_abort.is_set()
+        assert calls == [], "过期后仍发出了周期心跳"
+    finally:
+        runner._stop_heartbeat()

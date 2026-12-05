@@ -33,6 +33,7 @@
 #include "engine/keycodec.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
+#include "engine/webrecord.h"
 
 // 版本墓碑/管理记录/Blob 回收、装配与跨节点 GC 实现。
 
@@ -411,15 +412,15 @@ int DistributedEngine::sweepWebSessions(int nLimit) {
     // - 与会话解析同源判定（cfMeta 的 web-session/），避免解析已失效而状态机仍永久留存
     // 并进入快照。过期只影响存储：回收后旧 Cookie 由 401 session_expired 变为
     // 401 unauthorized（会话无效），对客户端都是重新登录。
-    // - 浏览器会话不按时间回收（docs/ui-username-password-auth-design.md §3.4）：
-    //   它没有闲置/绝对租约，未撤销就长期有效。若仍按 last_seen/absolute 判定，
-    //   长期不打开的标签页会被自动回收，绕过"只有登出/禁用/撤销才失效"的语义。
-    //   浏览器会话因此只按撤销状态回收；程序会话仍是"到期 + 宽限期后回收"。
+    // - 浏览器与程序会话同一天然过期规则：先到者（min(绝对期限, 闲置期限)）生效，
+    //   再等 WEB_SESSION_GC_GRACE_SECONDS 后回收。存量 absolute_expires_ms=0 的浏览器
+    //   会话按 created_at + 配置租期补界；连创建时间都缺的记录 fail closed（按已过期回收）。
+    // - 删除仍走 applyDeleteWebSession 的 last_seen CAS，扫描到提交之间被续用的会话不会
+    //   被误删。
     if (m_meta == nullptr || m_raft == nullptr || nLimit <= 0 || !m_raft->isLeader()) {
         return 0;
     }
     const int64_t i64Now = epochMsNow();
-    const int64_t i64IdleMs = static_cast<int64_t>(m_config.m_nWebSessionIdleSeconds) * 1000;
     const int64_t i64GraceMs = static_cast<int64_t>(m_config.m_nWebSessionGcGraceSeconds) * 1000;
     const size_t nPrefixLen = std::string(kPrefixWebSession).size();
     int nDeleted = 0;
@@ -432,28 +433,24 @@ int DistributedEngine::sweepWebSessions(int nLimit) {
             continue;
         }
         const std::string &strKey = entry.m_strKey;
-        Json jsRecord;
-        try {
-            jsRecord = parseJsonStrict(entry.m_strValue, "WebSessionRecord");
-        } catch (const std::exception &) {
+        const auto optRecord = decodeWebSession(entry.m_strValue);
+        if (!optRecord.has_value()) {
             continue;  // 形态不符：保守保留，不删看不懂的记录。
         }
-        const int64_t i64LastSeen = jsRecord.value("last_seen_at_ms", int64_t{0});
-        const int64_t i64Absolute = jsRecord.value("absolute_expires_ms", int64_t{0});
-        if (i64LastSeen <= 0) {
-            continue;
-        }
-        const bool bRevoked = jsRecord.value("revoked", false);
-        if (!bRevoked) {
-            // - 缺 session_kind 的存量记录按浏览器处理：新版浏览器会话没有租约，
-            //   旧数据的 absolute/last_seen 也不代表可回收。
-            const std::string strKind = jsRecord.value("session_kind", "browser");
-            if (strKind != "program") {
-                continue;
-            }
-            const int64_t i64DeadAt = std::max(i64Absolute, i64LastSeen + i64IdleMs);
-            if (i64Now - i64DeadAt < i64GraceMs) {
-                continue;
+        // - CAS 期望值取记录里的 last_seen（可能为 0：缺失时 apply 不做 CAS，只在确实
+        //   无租约证据时回收）。
+        const int64_t i64LastSeen = optRecord->i64LastSeenAtMs;
+        if (!optRecord->m_bRevoked) {
+            const int64_t i64Absolute = webSessionAbsoluteDeadlineMs(*optRecord);
+            const int64_t i64Idle = webSessionIdleDeadlineMs(*optRecord);
+            if (i64Absolute <= 0 || i64Idle <= 0) {
+                // - 证据不足（缺绝对期限且缺创建时间，或缺闲置基准）：fail closed，
+                //   视为已过期；dead_at 记为 0，宽限期后回收。绝不让 0 变成"永不过期"。
+            } else {
+                const int64_t i64DeadAt = std::min(i64Absolute, i64Idle);
+                if (i64Now - i64DeadAt < i64GraceMs) {
+                    continue;
+                }
             }
         }
         const auto optApplied = commit(cmd::encodeDeleteWebSession(strKey, i64LastSeen));

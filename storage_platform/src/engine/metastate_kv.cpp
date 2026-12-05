@@ -136,6 +136,20 @@ bool MetaState::hasKeyWithPrefixChecked(const std::string &strCf, const std::str
         *pbOk = true;
     }
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    if (m_upImpl->m_bFailPrefixChecks) {
+        if (pbOk != nullptr) {
+            *pbOk = false;  // 测试缝：读不到 ≠ 不存在
+        }
+        return false;
+    }
+    if (m_upImpl->m_u64FailPrefixCheckOnCall > 0) {
+        if (--m_upImpl->m_u64FailPrefixCheckOnCall == 0) {
+            if (pbOk != nullptr) {
+                *pbOk = false;  // 测试缝：读不到 ≠ 不存在
+            }
+            return false;
+        }
+    }
     std::unique_ptr<rocksdb::Iterator> upIter(
         m_upImpl->m_upDb->NewIterator(rocksdb::ReadOptions(), handleFor(strCf)));
     upIter->Seek(strPrefix);
@@ -180,6 +194,16 @@ uint64_t MetaState::batchWriteCountForTest() const {
 void MetaState::failNextScanForTest() {
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
     m_upImpl->m_bFailNextScan = true;
+}
+
+void MetaState::failPrefixCheckOnCallForTest(uint64_t u64Call) {
+    MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    m_upImpl->m_u64FailPrefixCheckOnCall = u64Call;
+}
+
+void MetaState::setFailPrefixChecksForTest(bool bFail) {
+    MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    m_upImpl->m_bFailPrefixChecks = bFail;
 }
 
 std::optional<std::string> MetaState::getGeneric(const std::string &strCf,

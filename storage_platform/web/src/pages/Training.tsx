@@ -44,7 +44,10 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
   const [arrMembers, setArrMembers] = useState<SnapshotMember[]>([]);
   const [strName, setStrName] = useState("训练交付清单");
   const [strReason, setStrReason] = useState("");
+  // 列表筛选（mapFilters）只驱动列表查询；草稿选择条件（mapSelection）属于草稿本身。
+  // 两者独立：打开已有草稿不会覆盖当前可见筛选，改筛选也不改写已保存的来源说明。
   const [mapFilters, setMapFilters] = useState<Record<string, string>>({});
+  const [mapSelection, setMapSelection] = useState<Record<string, unknown>>({});
   const [strCursor, setStrCursor] = useState<string | undefined>();
   const [strError, setStrError] = useState<string | null>(null);
   const [strNote, setStrNote] = useState<string | null>(null);
@@ -66,7 +69,7 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
       ? arrMembers.length > 0
       : strName !== selected.name ||
         JSON.stringify(arrMembers) !== JSON.stringify(selected.members) ||
-        JSON.stringify(mapFilters) !== JSON.stringify(selected.selection ?? {})
+        JSON.stringify(mapSelection) !== JSON.stringify(selected.selection ?? {})
   );
   const dirtyRef = useRef(bDirty);
   dirtyRef.current = bDirty;
@@ -191,10 +194,13 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
     setSelected(jsSnapshot);
     setArrMembers(jsSnapshot.members);
     setStrName(jsSnapshot.name);
+    // 完整恢复草稿的来源条件；不改动当前列表筛选。
+    setMapSelection(jsSnapshot.selection ?? {});
   }
 
   async function saveDraft(): Promise<TrainingSnapshot> {
-    const jsInput = { name: strName, members: arrMembers, selection: mapFilters };
+    // 新草稿以当前草稿选择条件为来源；打开已有草稿时其条件已恢复。
+    const jsInput = { name: strName, members: arrMembers, selection: mapSelection };
     // 没有实质修改时直接返回已保存版本，避免冻结重试时无谓地推进草稿修订号。
     if (selected !== null && !bDirty) return selected;
     const strScope = selected === null
@@ -208,6 +214,7 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
     mapIntentKeysRef.current.delete(strMapKey);
     if (aliveRef.current && apiRef.current === api) {
       setSelected(jsSaved);
+      setMapSelection(jsSaved.selection ?? mapSelection);
       setStrNote("选数草稿已保存");
     }
     return jsSaved;
@@ -331,7 +338,10 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
                   <input
                     value={mapFilters[strKey] ?? ""}
                     onChange={(e) => {
-                      setMapFilters({ ...mapFilters, [strKey]: e.target.value });
+                      const mapNext = { ...mapFilters, [strKey]: e.target.value };
+                      setMapFilters(mapNext);
+                      // 列表筛选变化只影响查询；仅在尚无已打开草稿时，把它作为新草稿的来源条件。
+                      if (selected === null) setMapSelection(mapNext);
                       setStrCursor(undefined);
                     }}
                   />
@@ -452,6 +462,8 @@ export function TrainingPage({ api, onOpen }: { api: ApiClient; onOpen: (strPack
                 setSelected(null);
                 setArrMembers([]);
                 setStrName("训练交付清单");
+                // 新草稿的来源条件从当前可见筛选开始。
+                setMapSelection({ ...mapFilters });
               })();
             }}>新建</button>
           </div>

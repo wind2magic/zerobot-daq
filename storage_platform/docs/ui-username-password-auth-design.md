@@ -191,6 +191,12 @@ Cookie 值由 CSPRNG 生成 64 字节随机数并编码为 128 个小写十六�
 每个认证请求都产生一次 Raft 提交（读路径的写放大由此而来）。空闲和绝对过期任一命中即
 401 `session_expired`；浏览器（Cookie）会话同时收到 `Set-Cookie: ...; Max-Age=0`。
 
+升级前写入的存量浏览器会话 `absolute_expires_ms=0`（旧代码的"无绝对期限"）：读取时按
+`created_at_ms + WEB_SESSION_ABSOLUTE_SECONDS` 补界，闲置仍按 `last_seen_at_ms +
+WEB_SESSION_IDLE_SECONDS`。缺 `created_at_ms` 等无法补界的记录 fail closed（按已过期
+处理），因此这类旧会话可能需要重新登录；Cookie 的 `Max-Age` 只是浏览器侧提示，不能
+替代服务端期限。
+
 其他生命周期事实：
 
 - 登录时若请求携带旧浏览器会话 Cookie，服务端在新会话提交成功后尽力撤销旧会话；旧 Cookie 已失效时不影响新登录。

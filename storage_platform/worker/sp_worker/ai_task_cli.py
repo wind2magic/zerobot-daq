@@ -88,13 +88,17 @@ k_max_serve_qc_max_polls = 10_000
 k_default_serve_qc_poll_interval_ms = 2000
 k_max_serve_qc_poll_interval_ms = 60_000
 
-# 无模型调用的预发送失败中，只有“输入确实缺失/不可读”的稳定 code 才允许
+# 无模型调用的预发送失败中，只有“输入/物料化确实不可用”的稳定 code 才允许
 # 以 MISSING/ai_missing_input 终止该窗口；配置/计划/租约错误不误报为缺失。
+# 隔离解码子进程异常退出与解码超时都发生在本进程任何模型调用之前，沿用同一契约。
 k_terminal_invalid_error_code = "ai_invalid_result"
 k_terminal_missing_error_code = "ai_missing_input"
 k_stage_missing_codes = frozenset({
     task_run.k_err_download,
     task_run.k_err_preview,
+    # 隔离解码子进程异常退出/请求构造失败：与解码超时一样发生在任何模型调用之前，
+    # 复用既有“安全预发送失败 -> MISSING”契约，不新造终止分类。
+    task_run.k_err_media_process,
     media.k_err_input_missing,
     media.k_err_input_size,
     media.k_err_input_hash,

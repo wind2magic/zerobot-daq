@@ -1012,55 +1012,65 @@ class StorageClient:
             raise SpInvalidRequestError(f"版本没有可下载条目: {str_package_id} v{n_version}")
         path_base = Path(dest_dir).expanduser()
         path_base.mkdir(parents=True, exist_ok=True)
-        v_targets = plan_target_paths(path_base, [str(js_entry["path"]) for js_entry in v_entries])
+        # 目录级锁覆盖“撤销旧完成标记 → 文件改写 → 写新标记”的整个窗口。锁在目标
+        # 目录内，跨客户端/跨进程共用；没有它，覆盖下载 A→B 失败时旧 A 的 complete.json
+        # 会留下，把实际属于 B 的字节声明成 A 完整。
+        with state_module.package_lock(path_base):
+            v_targets = plan_target_paths(
+                path_base, [str(js_entry["path"]) for js_entry in v_entries])
+            path_state = manifest_state_dir(path_base)
+            # 第一条目标文件被改写前先撤销旧的整包完成标记；新标记只在全部条目成功
+            # 且本地校验通过后由 _write_package_markers 原子写入。严格删除：只容忍标记
+            # 确实不存在；unlink/父目录 fsync 失败必须中止，绝不在旧标记仍有效时改写文件。
+            state_module.remove_file_strict(path_state / k_local_complete_name)
 
-        n_workers = max(1, int(n_concurrency or self.m_n_max_concurrency))
-        v_errors: list[tuple[str, BaseException]] = []
-        map_futures = {}
-        n_total = sum(int(js_entry.get("size") or 0) for js_entry in v_entries)
-        map_last: dict[str, int] = {str(js_entry["path"]): 0 for js_entry in v_entries}
-        n_lock = threading.Lock()
+            n_workers = max(1, int(n_concurrency or self.m_n_max_concurrency))
+            v_errors: list[tuple[str, BaseException]] = []
+            map_futures = {}
+            n_total = sum(int(js_entry.get("size") or 0) for js_entry in v_entries)
+            map_last: dict[str, int] = {str(js_entry["path"]): 0 for js_entry in v_entries}
+            n_lock = threading.Lock()
 
-        def _entry_progress(str_path: str, n_bytes: int) -> None:
-            if fn_progress is None:
-                return
-            with n_lock:
-                map_last[str_path] = n_bytes
-                n_done = sum(map_last.values())
-            fn_progress(min(n_done, n_total), n_total)
+            def _entry_progress(str_path: str, n_bytes: int) -> None:
+                if fn_progress is None:
+                    return
+                with n_lock:
+                    map_last[str_path] = n_bytes
+                    n_done = sum(map_last.values())
+                fn_progress(min(n_done, n_total), n_total)
 
-        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="sp_download") as ex:
-            for js_entry, path_target in zip(v_entries, v_targets):
-                str_path = str(js_entry["path"])
-                fut = ex.submit(
-                    self._download_entry,
-                    js_entry,
-                    path_target,
-                    path_base,
-                    b_overwrite=b_overwrite,
-                    b_resume=b_resume,
-                    fn_progress=(lambda n_bytes, _p=str_path: _entry_progress(_p, n_bytes))
-                    if fn_progress is not None
-                    else None,
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="sp_download") as ex:
+                for js_entry, path_target in zip(v_entries, v_targets):
+                    str_path = str(js_entry["path"])
+                    fut = ex.submit(
+                        self._download_entry,
+                        js_entry,
+                        path_target,
+                        path_base,
+                        b_overwrite=b_overwrite,
+                        b_resume=b_resume,
+                        fn_progress=(lambda n_bytes, _p=str_path: _entry_progress(_p, n_bytes))
+                        if fn_progress is not None
+                        else None,
+                    )
+                    map_futures[fut] = str_path
+                for fut_done in as_completed(map_futures):
+                    str_rel = map_futures[fut_done]
+                    try:
+                        fut_done.result()
+                    except BaseException as exc:  # 收集全部失败，避免只报第一个
+                        v_errors.append((str_rel, exc))
+            if v_errors:
+                str_detail = "; ".join(f"{str_rel}: {exc}" for str_rel, exc in sorted(v_errors))
+                raise SpPackageDownloadError(
+                    f"整包下载未完成（{len(v_errors)}/{len(v_entries)} 个文件失败），"
+                    f"已保留断点信息且不写完成标记: {str_detail}",
+                    v_errors=v_errors,
                 )
-                map_futures[fut] = str_path
-            for fut_done in as_completed(map_futures):
-                str_rel = map_futures[fut_done]
-                try:
-                    fut_done.result()
-                except BaseException as exc:  # 收集全部失败，避免只报第一个
-                    v_errors.append((str_rel, exc))
-        if v_errors:
-            str_detail = "; ".join(f"{str_rel}: {exc}" for str_rel, exc in sorted(v_errors))
-            raise SpPackageDownloadError(
-                f"整包下载未完成（{len(v_errors)}/{len(v_entries)} 个文件失败），"
-                f"已保留断点信息且不写完成标记: {str_detail}",
-                v_errors=v_errors,
-            )
 
-        path_manifest, path_marker = self._write_package_markers(
-            path_base, str_package_id, n_version, info, v_entries, v_targets
-        )
+            path_manifest, path_marker = self._write_package_markers(
+                path_base, str_package_id, n_version, info, v_entries, v_targets
+            )
         return PackageDownloadResult(
             str_package_id=str_package_id,
             n_version=n_version,

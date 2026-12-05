@@ -679,5 +679,88 @@ console.log("被移除节点：readiness 503 的 detail 也能识别（liveness 
   check(calls.length === 5, "主动学习客户端拒绝非计划工作流写入路径");
 }
 
+console.log("能力探测：只合并在途请求，settle 后重新探测（权限变更可生效）");
+{
+  const mkApi = (strProject, strUser = "u1") => new ApiClient({
+    endpoint: "https://cap.test", project: strProject, user: strUser,
+    csrfToken: "", onUnauthorized() {}, onCsrfFailed() {},
+  });
+  let vPending = [];
+  let nFetch = 0;
+  globalThis.fetch = () => { nFetch += 1; return new Promise((fnResolve) => vPending.push(fnResolve)); };
+  const apiCap = mkApi("p1");
+  const pFirst = apiCap.qualityCapability();
+  const pSecond = apiCap.qualityCapability();
+  check(nFetch === 1, "同身份并发能力探测只在途合并为一次请求");
+  vPending[0](new Response(JSON.stringify({ enabled: false, command_version: 1 }), { status: 200 }));
+  const [jsFirst, jsSecond] = await Promise.all([pFirst, pSecond]);
+  check(jsFirst.enabled === false && jsSecond.enabled === false, "并发调用共享首次结果");
+  const pAfter = apiCap.qualityCapability();
+  check(nFetch === 2, "成功后不缓存：下一次探测重新请求");
+  vPending[1](new Response(JSON.stringify({ enabled: true, command_version: 2 }), { status: 200 }));
+  const jsAfter = await pAfter;
+  check(jsAfter.enabled === true && jsAfter.command_version === 2, "管理员启用后能看到新结果");
+
+  vPending = [];
+  nFetch = 0;
+  globalThis.fetch = () => { nFetch += 1; return new Promise((fnResolve) => vPending.push(fnResolve)); };
+  const apiForbidden = mkApi("p1");
+  const pForbidden1 = apiForbidden.qualityCapability();
+  const pForbidden2 = apiForbidden.qualityCapability();
+  check(nFetch === 1, "403 之前同样只在途合并");
+  vPending[0](new Response(JSON.stringify({ error: { code: "forbidden", message: "无权" } }), { status: 403 }));
+  await assert.rejects(pForbidden1);
+  await assert.rejects(pForbidden2);
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ enabled: true, command_version: 3 }), { status: 200 });
+  const jsRecovered = await apiForbidden.qualityCapability();
+  check(jsRecovered.enabled === true, "403 后补授权重新探测可恢复");
+
+  vPending = [];
+  nFetch = 0;
+  globalThis.fetch = () => { nFetch += 1; return new Promise((fnResolve) => vPending.push(fnResolve)); };
+  const apiA = mkApi("pa");
+  const apiB = mkApi("pb");
+  const pA = apiA.qualityCapability();
+  const pB1 = apiB.qualityCapability();
+  check(nFetch === 2, "不同项目的在途能力探测不得互相复用");
+  vPending[0](new Response(JSON.stringify({ enabled: true, command_version: 1 }), { status: 200 }));
+  await pA;
+  const pB2 = apiB.qualityCapability();
+  check(nFetch === 2, "旧会话迟到 settle 不清除新会话的在途条目");
+  vPending[1](new Response(JSON.stringify({ enabled: false, command_version: 1 }), { status: 200 }));
+  const [jsB1, jsB2] = await Promise.all([pB1, pB2]);
+  check(jsB1.enabled === false && jsB2.enabled === false, "各项目拿到自己的结果，无跨会话污染");
+
+  // 带取消信号的调用不得与其它订阅者共用同一个底层请求：一个订阅者取消
+  // 不能把独立订阅者一起打掉。
+  const vPendingSignal = [];
+  nFetch = 0;
+  globalThis.fetch = (_url, jsInit) => {
+    nFetch += 1;
+    return new Promise((fnResolve, fnReject) => {
+      const hSignal = jsInit?.signal;
+      const fnAbort = () => fnReject(hSignal?.reason ?? new DOMException("aborted", "AbortError"));
+      if (hSignal?.aborted) { fnAbort(); return; }
+      hSignal?.addEventListener?.("abort", fnAbort, { once: true });
+      vPendingSignal.push((jsBody) => {
+        hSignal?.removeEventListener?.("abort", fnAbort);
+        fnResolve(new Response(JSON.stringify(jsBody), { status: 200 }));
+      });
+    });
+  };
+  const apiSignalled = mkApi("p1", "u1");
+  const controllerCaller = new AbortController();
+  const pSignalled = apiSignalled.qualityCapability(controllerCaller.signal);
+  const pIndependent = apiSignalled.qualityCapability();
+  check(nFetch === 2, "带信号调用不并入无信号订阅者的在途请求");
+  controllerCaller.abort(new DOMException("取消", "AbortError"));
+  await assert.rejects(pSignalled);
+  vPendingSignal[1]({ enabled: true, command_version: 9 });
+  const jsIndependent = await pIndependent;
+  check(jsIndependent.enabled === true && jsIndependent.command_version === 9,
+    "一个订阅者取消不应毒化独立订阅者");
+}
+
 console.log(nFailed === 0 ? "\n全部通过" : `\n存在失败：${nFailed} 项`);
 process.exit(nFailed === 0 ? 0 : 1);

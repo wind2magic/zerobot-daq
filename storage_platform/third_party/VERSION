@@ -15,8 +15,9 @@
 #      宏形态变了）；三者不一致时脚本报出「清单写 X、树内是 Y」并非零退出。
 #   3. 删除依赖 → 同一提交里删掉 [[dep]] 块与提取器登记。只删目录不改清单（或反之）会被判为
 #      清单与目录不一致。
-#   4. 本清单只覆盖**受跟踪**的依赖。.gitignore 忽略的本地源码树（rocksdb/grpc/protobuf）
-#      不写进来，见文末说明。
+#   4. 本清单覆盖**受跟踪**的依赖：源码树与 gitlink（子模块）都算。grpc 的 version 是
+#      Git HEAD 记录的 commit（pin），evidence 写 gitlink:<路径>；归档检出没有索引，
+#      脚本会显式 SKIP 该项而不是误报通过。
 #
 # 格式：每项一个块；块内 key = value（值取 = 之后到行尾，首尾空白去掉）；空行与 # 开头的行忽略。
 #   [[dep]]
@@ -61,10 +62,11 @@
 #         WITH_UNIT_TESTS=OFF / LOG4CPLUS_BUILD_TESTING=OFF 构建，故未入库；启用其单测需先补。
 #   停用或删除：同一 PR 里改回自研实现并把本行改回 referenced=no（或移除目录+本块+提取器）。
 #
-# 不在本清单范围内的本地源码树：third_party/rocksdb/、third_party/grpc/、third_party/protobuf/
-#   被 .gitignore 忽略、不入库，仓库内无法锁定其版本（用途与构建配方见 third_party/README.md）。
-#   CMakeLists.txt 的 SP_USE_BUNDLED_ROCKSDB 会直接构建本地 third_party/rocksdb，其版本由构建机
-#   决定——这是本清单覆盖不到的已知缺口，中期迁 vcpkg/Conan manifest 后再收敛。
+# 受跟踪依赖的边界：
+#   - third_party/protobuf/ 与 third_party/rocksdb/ 是受跟踪源码树，按源码里的版本宏核对。
+#     RocksDB 默认用系统安装版；SP_USE_BUNDLED_ROCKSDB=ON 时才会构建树内副本。
+#   - third_party/grpc/ 是 Git gitlink（子模块）。版本锁定为 Git HEAD 中的 commit，
+#     脚本不初始化子模块、不写 vendor checkout；git archive 产物不含该 pin，只能 SKIP。
 
 [[dep]]
 dir        = log4cplus
@@ -85,3 +87,33 @@ purpose    = HTTP 层 JSON 编解码（请求/响应体）、Manifest 校验、�
 referenced = yes
 needle     = nlohmann
 evidence   = third_party/nlohmann/detail/abi_macros.hpp
+
+[[dep]]
+dir        = protobuf
+name       = protobuf
+version    = 7.37.0
+upstream   = https://github.com/protocolbuffers/protobuf 7.37.0 源码快照
+purpose     = 仅作参照的顶层 Protobuf 源码（gRPC 自带 7.35.1）；不参与本仓库构建，禁止与 gRPC 混用
+referenced = no
+needle     = third_party/protobuf
+evidence   = third_party/protobuf/CMakeLists.txt
+
+[[dep]]
+dir        = rocksdb
+name       = rocksdb
+version    = 11.12.0
+upstream   = https://github.com/facebook/rocksdb 11.12.0 源码快照
+purpose    = 可选的内置 RocksDB 源码（SP_USE_BUNDLED_ROCKSDB=ON 时构建）；默认使用系统 RocksDB 8.9.1
+referenced = yes
+needle     = third_party/rocksdb
+evidence   = third_party/rocksdb/include/rocksdb/version.h
+
+[[dep]]
+dir        = grpc
+name       = grpc
+version    = 816d41355f831fdaec27e3d4cb4e5d3fe0d55637
+upstream   = https://github.com/grpc/grpc 子模块（Git gitlink pin；不是逐行审计的上游快照）
+purpose    = 仅作参照的 gRPC 源码子模块；服务构建使用系统/预构建前缀的 gRPC，不自动初始化或编译此副本
+referenced = no
+needle     = third_party/grpc
+evidence   = gitlink:third_party/grpc

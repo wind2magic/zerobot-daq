@@ -492,13 +492,42 @@ def _ffprobe_local_cmd(path_video: Path, str_entries: str,
     ]
 
 
+# ffprobe 的进程组拓扑：独立使用本模块时 ffprobe 自建 session（原有行为，超时可
+# killpg 自己的组）；在被父 Worker 用硬截止监管的解码子进程内，ffprobe 必须留在解码
+# 子进程的进程组里，父进程才能按组把解码器与它派生的 ffprobe 一起清理。
+_b_probe_detached_session = True
+
+
+def enter_supervised_decoder_process() -> None:
+    """由解码子进程入口调用：ffprobe 不再自建 session，改随解码子进程的组清理。
+
+    这是显式的进程拓扑模式，不是安全沙箱声明。只在受父 Worker 硬截止监管的
+    `ai_media_child` 中调用；直接使用 `ai_window_media` 的离线调用方保持默认的
+    独立 ffprobe 进程组与原有超时行为。
+    """
+    global _b_probe_detached_session
+    _b_probe_detached_session = False
+
+
 def _kill_probe(proc: subprocess.Popen) -> None:
-    """终止本次 ffprobe 进程组；仅用于本模块自己启动的子进程。"""
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    except OSError:
+    """终止本次 ffprobe；仅用于本模块自己启动的子进程。
+
+    Note:
+        默认（独立 session）按 ffprobe 自己的进程组 killpg，保留原有超时语义；在
+        受监管的解码子进程里只杀直接 ffprobe，绝不能 killpg——否则会把解码子进程
+        自己所在的组（也就是自己）一起杀掉。该模式下的组级清理由父 Worker 负责。
+    """
+    if _b_probe_detached_session:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
         try:
             proc.kill()
         except OSError:
@@ -518,7 +547,7 @@ def _run_bounded_stdout(v_cmd: Sequence[str], n_max_bytes: int,
         proc = subprocess.Popen(
             list(v_cmd), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            start_new_session=_b_probe_detached_session,
         )
     except FileNotFoundError as exc:
         raise AiWindowMediaError(
@@ -622,7 +651,7 @@ def _probe_frame_pts_us(path_video: Path, f_deadline: float,
         proc = subprocess.Popen(
             v_cmd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            start_new_session=_b_probe_detached_session,
         )
     except FileNotFoundError as exc:
         raise AiWindowMediaError(

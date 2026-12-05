@@ -995,7 +995,11 @@ bool predecessorConfCvIsGuarded(const Json &jsCommand) {
            fnIsNumber(cmd::kAiQcActivationCommandVersion) ||
            fnIsNumber(cmd::kAiQcEpisodeCommandVersion) ||
            fnIsNumber(cmd::kAiQcSyncEpisodeCommandVersion) ||
-           fnIsNumber(cmd::kAnnotationRebindPreviewCommandVersion);
+           fnIsNumber(cmd::kAnnotationRebindPreviewCommandVersion) ||
+           // cv39：切换项目存在性复核，与 cv38 同一把追加锁内的在途配置复核。
+           fnIsNumber(cmd::kSelectWebProjectV2CommandVersion) ||
+           // cv40：训练冻结逐集来源唯一性（quality_workflow/snapshot-freeze）。
+           fnIsNumber(cmd::kTrainingFreezeUniqueSourceCommandVersion);
 }
 }  // namespace
 

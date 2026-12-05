@@ -83,6 +83,24 @@ EngineResult DistributedEngine::createUpload(const std::string &strProjectId, ui
             return resReplay;
         }
     }
+    // 普通上传入口必须在新建会话前执行配置的硬上限：容量足够与否不能替代
+    // MAX_FILE_SIZE / MAX_PARTS。先检查声明长度，再用 (size-1)/part+1 计算分片数，
+    // 避免 size+part-1 在极端值上溢出。
+    if (u64Size > m_config.m_u64MaxFileSize) {
+        return {413, {{"error", {{"code", "request_too_large"},
+                                 {"message", "声明文件大小超过服务端上限"}}}}};
+    }
+    if (m_config.m_u64PartSize == 0) {
+        return {500, {{"error", {{"code", "internal_error"},
+                                 {"message", "服务端分片大小配置无效"}}}}};
+    }
+    if (u64Size > 0) {
+        const uint64_t u64RequiredParts = (u64Size - 1) / m_config.m_u64PartSize + 1;
+        if (u64RequiredParts > m_config.m_u64MaxParts) {
+            return {413, {{"error", {{"code", "request_too_large"},
+                                     {"message", "声明文件所需分片数超过服务端上限"}}}}};
+        }
+    }
     m_store->checkSpace(u64Size);
     UploadState state;
     state.m_strUploadId = randomId();

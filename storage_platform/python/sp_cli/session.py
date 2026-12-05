@@ -659,16 +659,33 @@ def _safe_session_view(js_body: dict, str_endpoint: str) -> dict:
     if str_project is None and "project_id" in js_body:
         str_project = js_body.get("project_id") or None
     str_project_name = None
+    # The server reports can_write on the matching projects[] entry; the top-level
+    # field is absent from the session view (user/projects/current_project_id/csrf/
+    # expiry). Prefer the current project's entry, keep an explicit null when there
+    # is no current project or matching grant, and only fall back to a boolean
+    # top-level field for compatibility. Never coerce None into "read-only".
+    opt_can_write = None
+    b_project_matched = False
     for js_project in v_projects:
         if js_project.get("project_id") == str_project:
+            b_project_matched = True
             str_project_name = js_project.get("name")
+            js_can_write = js_project.get("can_write")
+            if isinstance(js_can_write, bool):
+                opt_can_write = js_can_write
             break
+    # Only fall back to a legacy top-level boolean when a current project exists and
+    # its entry matched (the entry merely omitted can_write). No current project or
+    # unknown grant stays explicitly null.
+    if (opt_can_write is None and isinstance(str_project, str) and str_project
+            and b_project_matched and isinstance(js_body.get("can_write"), bool)):
+        opt_can_write = js_body.get("can_write")
     return {
         "endpoint": str_endpoint,
         "user": _safe_user(js_user_source),
         "project_id": str_project,
         "project_name": str_project_name,
-        "can_write": js_body.get("can_write"),
+        "can_write": opt_can_write,
         "expires_at": js_body.get("expires_at"),
         "projects": v_projects,
     }
@@ -750,7 +767,9 @@ def _cmd_session(args: Any) -> int:
         print(f"project: {js_view['project_id'] or '(none)'}")
         if js_view.get("project_name"):
             print(f"project name: {js_view['project_name']}")
-        print(f"can write: {bool(js_view.get('can_write'))}")
+        opt_can_write = js_view.get("can_write")
+        print("can write: " + ("unknown" if opt_can_write is None
+                               else ("yes" if opt_can_write else "no")))
         if js_view.get("expires_at"):
             print(f"expires at: {js_view['expires_at']}")
         for js_project in js_view["projects"]:

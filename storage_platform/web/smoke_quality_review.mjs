@@ -174,14 +174,17 @@ try {
   const badge = panel.locator('span.badge', { hasText: '质检合格' }).first();
   await badge.waitFor({ state: 'visible' });
   report.approved_visible = true;
-  // Reload must re-fetch the persisted flow; use that GET for training evidence.
-  const flowWait = page.waitForResponse((response) =>
-    response.request().method() === 'GET' && pathOf(response) === kFlow && response.status() === 200);
-  flowWait.catch(() => {});
+  // Reload must show the persisted flow. Read the evidence with a **fresh-page**
+  // independent GET (not a waitForResponse registered before reload): an old page's
+  // in-flight GET can otherwise match and its body becomes unreadable after navigation.
   await page.reload({ waitUntil: 'domcontentloaded' });
-  const flow = await (await flowWait).json();
   await panel.locator('span.badge', { hasText: '质检合格' }).first().waitFor({ state: 'visible' });
   report.approved_visible_after_reload = true;
+  const flow = await page.evaluate(async (strPath) => {
+    const res = await fetch(strPath, { credentials: 'include' });
+    if (!res.ok) throw new Error(`flow GET ${res.status}`);
+    return res.json();
+  }, kFlow);
   const training = flow.training ?? {};
   assert.equal(training.eligible, false, 'training must remain ineligible after approval');
   const blockers = Array.isArray(training.blockers) ? training.blockers : [];

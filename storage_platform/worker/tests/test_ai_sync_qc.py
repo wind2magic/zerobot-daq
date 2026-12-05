@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -38,6 +39,21 @@ from sp_worker import ai_task_run as task_run
 from sp_worker import ai_window_executor as executor
 from sp_worker import ai_window_media as media
 from sp_worker import ai_worker_port as worker_port
+
+def _patch_in_process_media(monkeypatch) -> None:
+    """把物料化切回同进程，便于用 monkeypatch 注入 PTS 漂移。
+
+    这些用例验证的是同步校验失败时零发送；生产路径的子进程硬超时由
+    `test_ai_task_run` 单独覆盖。若不切回同进程，`media._probe_frame_pts_us`
+    的 monkeypatch 不会传播到隔离子进程。
+    """
+    def _run(method, request, _timeout, **_kwargs):
+        if method == "sync":
+            return media.materialize_sync_preview_segments(request)
+        return media.materialize_preview_segment(request)
+
+    monkeypatch.setattr(task_run, "_run_isolated_media", _run)
+
 
 k_project = "project-a"
 k_user = "worker-user"
@@ -920,6 +936,7 @@ def test_sync_per_stream_pts_drift_zero_outbound(monkeypatch) -> None:
             return v_pts
 
         monkeypatch.setattr(media, "_probe_frame_pts_us", _drift)
+        _patch_in_process_media(monkeypatch)
         adapter = _SyncAdapter()
         port = worker_port.AiWorkerPort(_scope(), adapter)
         send = _SyncSend(plan)
@@ -955,6 +972,7 @@ def test_sync_cross_camera_skew_zero_outbound(monkeypatch) -> None:
             return v_pts
 
         monkeypatch.setattr(media, "_probe_frame_pts_us", _skew)
+        _patch_in_process_media(monkeypatch)
         adapter = _SyncAdapter()
         port = worker_port.AiWorkerPort(_scope(), adapter)
         send = _SyncSend(plan)
@@ -989,6 +1007,7 @@ def test_sync_media_pts_serializes_actual_per_camera_pts(monkeypatch) -> None:
             return [n_pts + n_shift for n_pts in v_pts]
 
         monkeypatch.setattr(media, "_probe_frame_pts_us", _shifted)
+        _patch_in_process_media(monkeypatch)
         result = task_run._materialize_sync(
             plan, bundle, fx.workspace,
             max_image_edge=224, jpeg_quality=80)
@@ -1032,5 +1051,46 @@ def test_sync_body_cap_fails_before_begin(monkeypatch) -> None:
         assert result.outcome.possibly_sent is False
         assert adapter.calls == []
         assert send.calls == []
+    finally:
+        shutil.rmtree(fx.root, ignore_errors=True)
+
+
+def test_sync_quality_ladder_shares_single_decode_deadline(monkeypatch) -> None:
+    """质量回退重试共享一个单调截止，不得每次重新获得完整解码预算。"""
+    fx = _fixture()
+    try:
+        plan = fx.write()
+        bundle = task_run.stage_sync_preview_bundle(
+            plan=plan, lease_token=k_lease_token, workspace=fx.workspace,
+            downloader=fx.downloader)
+        real_result = task_run._materialize_sync(
+            plan, bundle, fx.workspace, max_image_edge=224, jpeg_quality=80)
+        budgets: list = []
+
+        def _mat(plan_arg, bundle_arg, workspace_arg, *, max_image_edge,
+                 jpeg_quality, n_budget_seconds=None):
+            budgets.append(n_budget_seconds)
+            time.sleep(0.02)
+            if len(budgets) >= 3:
+                raise media.AiWindowMediaError(
+                    media.k_err_decode_timeout, "test shared budget exhausted")
+            return real_result
+
+        monkeypatch.setattr(task_run, "_materialize_sync_isolated", _mat)
+        # 强制第一次编码就超过请求上限，让质量阶梯进入下一轮。
+        monkeypatch.setattr(task_run, "k_max_request_bytes", 1024)
+        adapter = _SyncAdapter()
+        port = worker_port.AiWorkerPort(_scope(), adapter)
+        send = _SyncSend(plan)
+        result = task_run.run_sync_task_once(
+            plan=plan, claim=_claim(), lease_token=k_lease_token,
+            port=port, workspace=fx.workspace, preview_bundle=bundle,
+            send=send, clock=lambda: k_server_now + 1, call_key=k_call_key)
+        assert result.code == media.k_err_decode_timeout
+        assert adapter.calls == [] and send.calls == []
+        assert len(budgets) == 3, budgets
+        assert all(isinstance(n, float) for n in budgets), budgets
+        assert budgets[0] > budgets[1] > budgets[2], budgets
+        assert budgets[0] <= task_run.k_sync_materialize_budget_seconds + 0.1
     finally:
         shutil.rmtree(fx.root, ignore_errors=True)

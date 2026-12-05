@@ -1669,9 +1669,61 @@ void testEngineStartupRejectsFutureCommandWatermark(const fs::path &pathRoot) {
     restored.stop();
 }
 
+// 普通上传入口必须在新建会话前执行 MAX_FILE_SIZE / MAX_PARTS：剩余磁盘空间足够时
+// 配置上限也必须生效。分片数按 (size-1)/part+1 计算，零字节文件不含分片。
+// 判别性：删掉新增检查后，超限请求会返回 201 并在列表中留下会话，断言失败。
+void testCreateUploadEnforcesConfiguredSizeAndPartLimits(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const std::string strSha(64, 'a');
+    const auto fnRunCase = [&](const std::string &strCase, uint64_t u64PartSize,
+                               uint64_t u64MaxParts, uint64_t u64MaxFileSize,
+                               uint64_t u64Allowed, uint64_t u64Rejected,
+                               const std::string &strWhat) {
+        const fs::path pathDir = pathRoot / ("upload-limits-" + strCase);
+        fs::remove_all(pathDir);
+        sp::Config config = makeEngineConfig(pathDir);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        config.m_u64PartSize = u64PartSize;
+        config.m_u64MaxParts = u64MaxParts;
+        config.m_u64MaxFileSize = u64MaxFileSize;
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), strWhat + "：引擎启动");
+        waitEngineLeader(engine, strWhat);
+        MetaState *pMeta = metaStateForTest(engine);
+        const std::string strProject = "proj-" + strCase;
+        const auto fnUploadCount = [&]() {
+            const EngineResult res = engine.listUploads(strProject, 200, "", "");
+            check(res.m_nStatus == 200, strWhat + "：会话列表 200");
+            return res.m_jsBody.value("items", sp::Json::array()).size();
+        };
+        check(fnUploadCount() == 0, strWhat + "：初始没有会话");
+        const EngineResult resAllowed =
+            engine.createUpload(strProject, u64Allowed, strSha, "allowed-" + strCase);
+        check(resAllowed.m_nStatus == 201, strWhat + "：边界内大小创建成功");
+        check(fnUploadCount() == 1, strWhat + "：边界内大小留下一个会话");
+        const uint64_t u64BatchesBefore = pMeta->batchWriteCountForTest();
+        const EngineResult resRejected =
+            engine.createUpload(strProject, u64Rejected, strSha, "rejected-" + strCase);
+        check(resRejected.m_nStatus == 413 &&
+                  resRejected.m_jsBody["error"].value("code", std::string()) ==
+                      "request_too_large",
+              strWhat + "：超限大小 -> 413 request_too_large");
+        check(pMeta->batchWriteCountForTest() == u64BatchesBefore,
+              strWhat + "：超限请求没有提交任何会话写入");
+        check(fnUploadCount() == 1, strWhat + "：超限请求不留下上传会话");
+        engine.stop();
+    };
+    // 3 个 1 KiB 分片允许；3 KiB + 1 字节需要第 4 个分片。
+    fnRunCase("parts", 1024, 3, 100 * 1024, 3 * 1024, 3 * 1024 + 1, "分片数上限");
+    // 2 KiB 文件允许；再多 1 字节超过 MAX_FILE_SIZE（分片数仍在上限内）。
+    fnRunCase("file", 1024, 10, 2 * 1024, 2 * 1024, 2 * 1024 + 1, "文件大小上限");
+}
+
 int runEngineServiceUnitTests(const fs::path &pathRoot) {
     testEngineStartupRejectsFutureCommandWatermark(pathRoot);
     testReadPathQuarantinesOnlyDigestMismatch(pathRoot);
+    testCreateUploadEnforcesConfiguredSizeAndPartLimits(pathRoot);
     testReadOnlyObservationSkipsLocalPersistence(pathRoot);
     // P0-2：写路径可观测性（per-peer 标签、锁计时、propose→commit）。
     testWritePathObservabilityMetrics(pathRoot);

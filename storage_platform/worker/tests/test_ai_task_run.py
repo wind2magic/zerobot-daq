@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -656,14 +657,17 @@ def test_annotation_one_shot_real_media_and_exact_result(
     ])
     port = worker_port.AiWorkerPort(_scope(), adapter)
     seen: Dict[str, Any] = {}
-    real_materialize = media.materialize_preview_segment
+    real_materialize_request = task_run._materialize_request
 
-    def _capture(request: media.MaterializeRequest):
+    def _capture(plan_arg, bundle_arg, workspace_arg, *, production=False):
+        request = real_materialize_request(
+            plan_arg, bundle_arg, workspace_arg, production=production)
         seen["request"] = request
-        return real_materialize(request)
+        return request
 
-    monkeypatch.setattr(task_run.media, "materialize_preview_segment",
-                        _capture)
+    # 生产入口把物料化放进子进程；这里捕获父进程构造的请求，证明下传的源版本等
+    # 字段仍来自已验证的 preview bundle。
+    monkeypatch.setattr(task_run, "_materialize_request", _capture)
 
     outcome = _run(plan, _claim(), bundle, port, _pinned_send(tmp_path),
                    workspace=path_root)
@@ -1217,3 +1221,112 @@ def test_extended_plan_requires_zero_start_and_20s_cap(extended_env) -> None:
     with pytest.raises(task_run.AiTaskRunError) as exc_long:
         task_run.validate_production_plan(too_long)
     assert exc_long.value.code == task_run.k_err_window
+
+
+def _pid_alive(n_pid: int) -> bool:
+    """进程是否仍在运行（僵尸按已清理处理，与 runner 测试同一口径）。"""
+    try:
+        str_stat = Path(f"/proc/{n_pid}/stat").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    str_state = str_stat.rsplit(")", 1)[-1].split()[0] if ")" in str_stat else ""
+    return str_state not in ("Z", "X")
+
+
+def test_hard_decode_timeout_kills_isolated_child_and_sends_nothing(
+        real_env, monkeypatch, tmp_path) -> None:
+    """卡在 read 里的预览解码必须在父进程硬截止处终止，且不发送/不发布。
+
+    子进程命令替换为真实 sleep，模拟 `cv2.VideoCapture.read()` 永不返回；父进程
+    `_run_isolated_media` 必须按 deadline 杀掉整个进程组并回收。run_task_once 在
+    materialize 阶段失败，因此不得触发任何平台或 provider 调用。
+    """
+    path_root, entries = real_env
+    plan = _plan(task_kind=task_plan.k_task_annotation,
+                 index_sha=entries[0].sha256, camera_sha=entries[1].sha256)
+    bundle = _preview_bundle(path_root, plan, entries)
+    fake = _FakeAdapter([])
+    port = worker_port.AiWorkerPort(_scope(), fake)
+    send = _RecordSend()
+    path_marker = tmp_path / "stuck-child.pid"
+    real_command = task_run._media_child_command
+    real_timeout = task_run._media_child_timeout_seconds
+
+    def _hanging_command(_path_request, _path_result):
+        str_code = (
+            "import os, time\n"
+            f"open({str(path_marker)!r}, 'w', encoding='utf-8')"
+            ".write(str(os.getpid()))\n"
+            "time.sleep(60)\n")
+        return [sys.executable, "-c", str_code]
+
+    monkeypatch.setattr(task_run, "_media_child_command", _hanging_command)
+    monkeypatch.setattr(task_run, "_media_child_timeout_seconds",
+                        lambda _request: 0.5)
+
+    outcome = _run(plan, _claim(), bundle, port, send, workspace=path_root)
+
+    assert outcome.success is False
+    assert outcome.outcome.code == media.k_err_decode_timeout
+    assert outcome.outcome.possibly_sent is False
+    assert outcome.provider_call_issued is False
+    assert fake.calls == [], "解码超时不得发起任何平台调用"
+    assert send.calls == [], "解码超时不得向 provider 发送任何内容"
+
+    tp_deadline = time.monotonic() + 10.0
+    while not path_marker.is_file() and time.monotonic() < tp_deadline:
+        time.sleep(0.02)
+    assert path_marker.is_file(), "挂起子进程未真正启动，用例未覆盖超时路径"
+    n_pid = int(path_marker.read_text(encoding="utf-8").strip())
+    assert not _pid_alive(n_pid), "硬截止后解码子进程仍存活"
+    assert list(path_root.glob(".ai-media-*")) == [], \
+        "超时后请求/结果/子进程临时文件必须清理"
+
+    # 超时清理没有阻塞下一次解码：恢复真实子进程入口后，同一部署可继续处理任务。
+    monkeypatch.setattr(task_run, "_media_child_command", real_command)
+    monkeypatch.setattr(task_run, "_media_child_timeout_seconds", real_timeout)
+    result_next = task_run._materialize_isolated(plan, bundle, path_root)
+    assert result_next.frames, "一次解码超时后下一次解码仍应成功"
+
+
+def test_parent_timeout_kills_supervised_probe_subprocess(tmp_path) -> None:
+    """父进程组级硬截止必须覆盖解码子进程内真实启动的 ffprobe 子进程。
+
+    解码子进程入口显式切到“受监管拓扑”（ffprobe 不自建 session）。这里用真实的
+    `media._run_bounded_stdout` 启动一个会写 pid 并长时间睡眠的子进程，模拟卡住的
+    ffprobe；父进程超时后必须连同解码子进程与它一起清理。
+    """
+    path_marker = tmp_path / "probe.pid"
+    str_helper = (
+        "import os, time\n"
+        f"open({str(path_marker)!r}, 'w', encoding='utf-8')"
+        ".write(str(os.getpid()))\n"
+        "time.sleep(60)\n")
+    str_child = (
+        "import sys, time\n"
+        "from sp_worker import ai_window_media as media\n"
+        "media.enter_supervised_decoder_process()\n"
+        "media._run_bounded_stdout("
+        f"[sys.executable, '-c', {str_helper!r}], 1024 * 1024, "
+        "time.monotonic() + 60)\n")
+    request = media.MaterializeRequest(
+        work_root=tmp_path, manifest_files=(), episode_index=0,
+        camera_key="front", window_start_us=0, window_end_us=1,
+        sample_period_us=1, max_image_edge=1, jpeg_quality=1,
+        task_id="a" * 32, window_id="b" * 32,
+        source_package_id="pkg", source_version=1, raw_digest="d" * 64)
+
+    with pytest.raises(media.AiWindowMediaError) as exc_timeout:
+        task_run._run_isolated_media(
+            "single", request, 8.0,
+            opt_v_cmd=[sys.executable, "-c", str_child],
+            opt_work_dir=tmp_path)
+    assert exc_timeout.value.code == media.k_err_decode_timeout
+
+    tp_deadline = time.monotonic() + 10.0
+    while not path_marker.is_file() and time.monotonic() < tp_deadline:
+        time.sleep(0.02)
+    assert path_marker.is_file(), "真实 probe 子进程未启动，用例未覆盖拓扑"
+    n_pid = int(path_marker.read_text(encoding="utf-8").strip())
+    assert not _pid_alive(n_pid), "父进程组级超时未清理解码子进程内的 ffprobe"

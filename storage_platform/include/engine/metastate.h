@@ -567,6 +567,13 @@ public:
     // 一次，用于断言引用判定与保留期回收把「读不到」当作「不能判定」：保留数据、推迟回收、
     // 指标输出 NaN 而不是 0。生产不调用。
     void failNextScanForTest();
+    // 测试缝：令第 u64Call 次 hasKeyWithPrefixChecked（从 1 起）读取失败一次，用于断言
+    // 点查引用判定在累计了前一条删除计划之后遇到读取失败时，整条命令不落盘、不推进水位。
+    // 0 表示关闭；生产不调用。
+    void failPrefixCheckOnCallForTest(uint64_t u64Call);
+    // 测试缝：保持每次 hasKeyWithPrefixChecked 读取失败，直到再次调用并传 false。
+    // 用于真实 Raft 重放循环里的"已提交但持续施加失败"窗口；生产不调用。
+    void setFailPrefixChecksForTest(bool bFail);
 
     // ---- 通用键读写（账号、会话等新命名空间复用；调用方负责键布局） ----
 

@@ -348,6 +348,73 @@ void testFailStopSurvivesRestart(const fs::path &pathRoot) {
 // 永久缺席的投票成员不再一票否决（否则一个永不参与的成员会阻塞整个集群的引导），但
 // 凑不齐多数时仍然 fail-closed；未上报成员计 0 票（不按基线虚报、不视为支持）。
 // 判别性：把计票改回"未上报按基线支持、且要求全体"后，本用例的多数派放行断言失败。
+// cv39/40：选项目存在性复核与训练冻结唯一来源的编码/登记/混合版本门控。
+// 判别性：把新 op 登记漏掉或把 cv 写回基线 → 编码/门控断言失败；把旧 op 最低版本抬高 →
+// "旧 select 仍为基线"失败。
+void testSelectProjectV2AndTrainingFreezeCommitGate(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    check(cmd::kSelectWebProjectV2CommandVersion == 39 &&
+              cmd::kTrainingFreezeUniqueSourceCommandVersion == 40 &&
+              cmd::kCurrentCommandVersion >= 40,
+          "cv 边界：select_web_project_v2=39，训练冻结=40，当前最高不低于 40");
+    const sp::Json jsOld = sp::parseJsonStrict(
+        cmd::encodeSelectWebProject("digest-old", "proj-1"), "old select");
+    check(jsOld.value("op", std::string()) == cmd::kSelectWebProject &&
+              jsOld.value("cv", uint64_t{0}) == cmd::kCommandVersionBaseline,
+          "cv 边界：旧 select_web_project 编码仍是 op/基线 cv=1（字节语义不变）");
+    const sp::Json jsNew = sp::parseJsonStrict(
+        cmd::encodeSelectWebProjectV2("digest-new", "proj-1"), "new select");
+    check(jsNew.value("op", std::string()) == cmd::kSelectWebProjectV2 &&
+              jsNew.value("cv", uint64_t{0}) == cmd::kSelectWebProjectV2CommandVersion,
+          "cv 边界：select_web_project_v2 编码 op/cv39");
+    check(cmd::minimumCommandVersionForOp(cmd::kSelectWebProjectV2) == 39 &&
+              cmd::minimumCommandVersionForOp(cmd::kSelectWebProject) ==
+                  cmd::kCommandVersionBaseline,
+          "cv 边界：新 op 登记 39、旧 op 仍为基线");
+    const std::string strNewSelect = cmd::encodeSelectWebProjectV2("digest-new", "proj-1");
+    const std::string strFreeze = sp::dumpJson(
+        {{"op", "quality_workflow"},
+         {"operation", "snapshot-freeze"},
+         {"cv", cmd::kTrainingFreezeUniqueSourceCommandVersion},
+         {"project_id", "proj-1"},
+         {"input", sp::Json::object()}});
+
+    auto fnCode = [](const std::optional<std::string> &optResult) -> std::string {
+        if (!optResult.has_value()) return std::string();
+        try {
+            return sp::parseJsonStrict(*optResult, "gate result")
+                .value("code", std::string());
+        } catch (const std::exception &) {
+            return std::string();
+        }
+    };
+
+    fs::remove_all(pathRoot / "cv-select-freeze-gate");
+    sp::Config config = makeEngineConfig(pathRoot / "cv-select-freeze-gate");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1", "node-2"};  // 无 RPC 端点：只测提交前门控。
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+
+    // peer 只支持 cv38：cv39 选项目命令必须在 append 前被版本门控拒绝。
+    setPeerCommandVersionForTest(engine, "node-2", cmd::kAnnotationRebindPreviewCommandVersion);
+    check(fnCode(commitForTest(engine, strNewSelect)) == "cluster_version_too_old",
+          "cv 门控：peer=38 时 cv39 select_web_project_v2 被拒");
+    // peer 升到 39：不再被版本门控拒绝（无 quorum 时允许返回 nullopt）。
+    setPeerCommandVersionForTest(engine, "node-2", cmd::kSelectWebProjectV2CommandVersion);
+    const auto optSelectPassed = commitForTest(engine, strNewSelect);
+    check(!optSelectPassed.has_value() || fnCode(optSelectPassed) != "cluster_version_too_old",
+          "cv 门控：peer=39 时 cv39 选项目命令通过版本门控");
+
+    // peer 仍为 39：cv40 训练冻结命令必须被拒；peer=40 后通过。
+    check(fnCode(commitForTest(engine, strFreeze)) == "cluster_version_too_old",
+          "cv 门控：peer=39 时 cv40 训练冻结被拒");
+    setPeerCommandVersionForTest(engine, "node-2",
+                                cmd::kTrainingFreezeUniqueSourceCommandVersion);
+    const auto optFreezePassed = commitForTest(engine, strFreeze);
+    check(!optFreezePassed.has_value() || fnCode(optFreezePassed) != "cluster_version_too_old",
+          "cv 门控：peer=40 时 cv40 训练冻结命令通过版本门控");
+}
+
 void testCommitGateQuorumAllowsWithAbsentVoter(const fs::path &pathRoot) {
     using namespace sp::engine;
     fs::remove_all(pathRoot / "cv-quorum");
@@ -436,6 +503,17 @@ void testCommandVersionPerOpMinimumNotGlobal(const fs::path &pathRoot) {
     check(cmd::kCurrentCommandVersion >= 4,
           ("按操作标版本：可理解的最高命令版本不低于 4（当前 " +
            std::to_string(cmd::kCurrentCommandVersion) + "）").c_str());
+    // cv39/40 的独立边界：旧 select_web_project 仍为基线 cv=1；新 select_web_project_v2
+    // 固定 cv39；训练冻结唯一来源固定 cv40。当前最高不写死 39，允许后续 CV 继续上抬。
+    check(cmd::kSelectWebProjectV2CommandVersion == 39 &&
+              cmd::kTrainingFreezeUniqueSourceCommandVersion == 40 &&
+              cmd::kCurrentCommandVersion >=
+                  cmd::kTrainingFreezeUniqueSourceCommandVersion &&
+              cmd::minimumCommandVersionForOp(cmd::kSelectWebProjectV2) == 39 &&
+              cmd::minimumCommandVersionForOp(cmd::kSelectWebProject) ==
+                  cmd::kCommandVersionBaseline,
+          "按操作标版本：select_web_project_v2 固定 cv39、训练冻结 cv40，"
+          "旧 select_web_project 仍为基线");
     // 2026-11-10 整改（SR1110-R01/R02/R05）：quality_workflow 的
     // 历史最低版本仍为 7，新生产写请求使用独立字面常量 9（不随最高版本漂移）。
     // cv=10：项目质量配置与激活把最高支持版本再抬一级，旧 op 不受影响。
@@ -990,6 +1068,99 @@ void testAtomicUploadPartActivatedGate(const fs::path &pathRoot) {
     }
 }
 
+// cv39：选项目存在性复核在换主后的可用性豁免。与 cv8 同一安全形状：
+// 首次 cv39 仍要求全部已提交 voter+learner 明确 >=39；只有持久化水位 >=39（证明该
+// 协议已在完整旧成员集上激活）才允许「未上报」成员计票。显式低版本、本节点低版本、
+// 其它 cv 与新协议仍按原门控拒绝。判别性：去掉 bSelectV2Attested 分支 → 激活后
+// 不可达成员断言失败；把豁免扩到任意 cv → cv38/cv40 断言失败。
+void testSelectV2ActivatedGate(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathCase = pathRoot / "select-v2-activated-cv";
+    fs::remove_all(pathCase);
+    sp::Config config = makeEngineConfig(pathCase);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    {
+        RaftLog log(config, "node-1");
+        log.open();
+        check(log.seedConfState({"node-1", "node-2", "node-3"}),
+              "cv39 激活：预置三投票成员");
+        log.close();
+    }
+    {
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv39 激活：启动");
+        stopEngineBackgroundForTest(engine);
+        check(metaStateForTest(engine)->maxCommandVersion() <
+                  cmd::kSelectWebProjectV2CommandVersion,
+              "cv39 激活：首次提交前水位低于 39");
+        setPeerCommandVersionForTest(engine, "node-2",
+                                     cmd::kSelectWebProjectV2CommandVersion);
+        // 首次：未知成员不能跳过。
+        setPeerCommandVersionForTest(engine, "node-3", 0);
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 激活：首次提交不能忽略未知成员");
+        // 首次：显式低版本成员不能跳过。
+        setPeerCommandVersionForTest(engine, "node-3",
+                                     cmd::kAnnotationRebindPreviewCommandVersion);
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 激活：首次提交不能忽略显式旧成员");
+        // 首次：全体明确支持后允许。
+        setPeerCommandVersionForTest(engine, "node-3",
+                                     cmd::kSelectWebProjectV2CommandVersion);
+        check(commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 激活：首次提交在全员明确支持后通过");
+        // 用真实 apply 持久化水位（生产由 select_web_project_v2 写入；这里只需 cv39 边界）。
+        (void)applyCommandForTest(
+            engine,
+            R"({"op":"purge_object","object_id":"select-v2-activation","cv":39})");
+        check(metaStateForTest(engine)->maxCommandVersion() ==
+                  cmd::kSelectWebProjectV2CommandVersion,
+              "cv39 激活：已应用水位持久化为 39");
+        // 激活后：不可达/未上报成员可依赖水位。
+        setPeerCommandVersionForTest(engine, "node-3", 0);
+        check(commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 已激活：允许不可达成员（换主后不再因旧 Leader 失联拒绝）");
+        // 激活后：显式旧版本仍拒绝。
+        setPeerCommandVersionForTest(engine, "node-3",
+                                     cmd::kAnnotationRebindPreviewCommandVersion);
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 已激活：显式低版本成员仍拒绝");
+        // 激活后：不放宽其它版本。
+        setPeerCommandVersionForTest(engine, "node-3", 0);
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kAnnotationRebindPreviewCommandVersion),
+              "cv39 已激活：不放宽 cv38");
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kTrainingFreezeUniqueSourceCommandVersion),
+              "cv39 已激活：不放宽 cv40");
+        // 激活后：本节点自报低版本不能依赖水位。
+        setCommandVersionReportForTest(engine,
+                                       cmd::kAnnotationRebindPreviewCommandVersion);
+        check(!commandVersionAcceptedByPeersForTest(
+                  engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 已激活：本节点低版本不能依赖水位放行");
+        setCommandVersionReportForTest(engine, 0);
+        engine.stop();
+    }
+    {
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv39 激活：重启");
+        stopEngineBackgroundForTest(engine);
+        check(metaStateForTest(engine)->maxCommandVersion() ==
+                      cmd::kSelectWebProjectV2CommandVersion &&
+                  commandVersionAcceptedByPeersForTest(
+                      engine, cmd::kSelectWebProjectV2CommandVersion),
+              "cv39 激活：重启后水位证明保留，未知能力仍可放行");
+        engine.stop();
+    }
+}
+
 // 确定性验证提交等待不能把已激活的所有分片串行化；首次激活/旧协议仍需排他。
 void testActivatedAtomicPartConcurrentSubmission(const fs::path &pathRoot) {
     using namespace sp::engine;
@@ -1395,6 +1566,26 @@ void testPredecessorConfGatePendingAndVersionOrder(const fs::path &pathRoot) {
               p2ErrorCode(std::optional<std::string>{strResult}) ==
                   "predecessor_conf_in_flight",
           "P2 在途：cv27 转发入口同样被锁定追加守卫拒绝");
+    // cv39/40 与 cv38 同样要求在途成员配置门控：提交预检与追加锁内守卫都必须命中。
+    const std::string strSelectV2 = cmd::encodeSelectWebProjectV2("d-inflight", "p-inflight");
+    check(p2ErrorCode(commitForTest(engine, strSelectV2)) == "predecessor_conf_in_flight",
+          "P2 在途：cv39 选项目在版本门控前得到 predecessor_conf_in_flight");
+    check(!engine.onPropose(strSelectV2, u64Index, strResult, strLeader) && u64Index == 0 &&
+              p2ErrorCode(std::optional<std::string>{strResult}) ==
+                  "predecessor_conf_in_flight",
+          "P2 在途：cv39 选项目转发入口被锁定追加守卫拒绝");
+    const std::string strFreeze40 = sp::dumpJson(
+        {{"op", "quality_workflow"},
+         {"operation", "snapshot-freeze"},
+         {"cv", cmd::kTrainingFreezeUniqueSourceCommandVersion},
+         {"project_id", "p-inflight"},
+         {"input", sp::Json::object()}});
+    check(p2ErrorCode(commitForTest(engine, strFreeze40)) == "predecessor_conf_in_flight",
+          "P2 在途：cv40 训练冻结在版本门控前得到 predecessor_conf_in_flight");
+    check(!engine.onPropose(strFreeze40, u64Index, strResult, strLeader) && u64Index == 0 &&
+              p2ErrorCode(std::optional<std::string>{strResult}) ==
+                  "predecessor_conf_in_flight",
+          "P2 在途：cv40 训练冻结转发入口被锁定追加守卫拒绝");
     check(p2CounterValue("sp_raft_propose_append_batches_total") == i64BeforeInFlight,
           "P2 在途：cv21/cv22/cv27 前置拒绝同样不追加（append 批次数不变）");
     check(lineageAppendContextForTest(engine).m_u64ConfPendingIndex == *optConfIndex,
@@ -10798,8 +10989,14 @@ void testFeedbackAdoptParserContracts() {
               sp::engine::cmd::kAiQcEpisodeCommandVersion == 36 &&
               sp::engine::cmd::kAiQcSyncEpisodeCommandVersion == 37 &&
               sp::engine::cmd::kAnnotationRebindPreviewCommandVersion == 38 &&
-              sp::engine::cmd::kCurrentCommandVersion ==
-                  sp::engine::cmd::kAnnotationRebindPreviewCommandVersion &&
+              sp::engine::cmd::kSelectWebProjectV2CommandVersion == 39 &&
+              sp::engine::cmd::kTrainingFreezeUniqueSourceCommandVersion == 40 &&
+              sp::engine::cmd::kCurrentCommandVersion >=
+                  sp::engine::cmd::kTrainingFreezeUniqueSourceCommandVersion &&
+              sp::engine::cmd::minimumCommandVersionForOp(
+                  "select_web_project_v2") == 39 &&
+              sp::engine::cmd::minimumCommandVersionForOp("select_web_project") ==
+                  sp::engine::cmd::kCommandVersionBaseline &&
               sp::engine::cmd::minimumCommandVersionForOp(
                   "ai_project_activation_set_qc_v1") == 35 &&
               sp::engine::cmd::minimumCommandVersionForOp(
@@ -10829,7 +11026,8 @@ void testFeedbackAdoptParserContracts() {
               sp::engine::cmd::minimumCommandVersionForOp(
                   "ai_project_activation_set_v1") == 33 &&
               sp::engine::cmd::minimumCommandVersionForOp("ai_config_set_v3") == 34,
-          "解析契约：最高命令版本抬到 cv38 标注预览重绑；cv26..37 边界不变");
+          "解析契约：最高命令版本至少 cv40（39 选项目/40 训练冻结）；"
+          "cv38 及更早边界不变");
     check(sp::engine::cmd::kFeedbackReservationCommandVersion == 25 &&
               sp::engine::cmd::minimumCommandVersionForOp("reserve_feedback_raw_v1") == 25,
           "解析契约：反馈接管的历史登记最低版本仍为 25");
@@ -11311,6 +11509,7 @@ int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testAuthorizationPreservesAtomicPartCommandVersion(pathRoot);
     testAtomicUploadPartVersionGate(pathRoot);
     testAtomicUploadPartActivatedGate(pathRoot);
+    testSelectV2ActivatedGate(pathRoot);
     testActivatedAtomicPartConcurrentSubmission(pathRoot);
     // 命令版本与滚动升级（fail-stop）。
     testFeedbackReservationManifestCas(pathRoot);
@@ -11322,6 +11521,7 @@ int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testHighCommandVersionFailStop(pathRoot);
     testNoopExemptFromFailStop(pathRoot);
     testCommitGateRejectsWhenPeerVersionOld(pathRoot);
+    testSelectProjectV2AndTrainingFreezeCommitGate(pathRoot);
     testCommitGateQuorumAllowsWithAbsentVoter(pathRoot);
     testCommitGateQuorumBaselineAndMajority(pathRoot);
     testCommandVersionAdmissionRefresh(pathRoot);

@@ -1148,8 +1148,9 @@ private:
     /**
      * @brief 缓存判定：该命令版本能否被对端接受。
      *
-     * cv 为 2 至 4 要求 voter 多数派；cv 不小于 5 首次要求全部 voter 与 learner。cv=8 激活后
-     * 可用持久化水位证明未知成员的能力；本节点及明确低版本仍拒绝。
+     * cv 为 2 至 4 要求 voter 多数派；cv 不小于 5 首次要求全部 voter 与 learner。
+     * cv=8 与 cv39 在各自持久化水位证明"已在完整旧成员集上激活"后，允许未知能力成员
+     * 计票（换主/旧 Leader 不可达不再否决）；本节点与显式低版本仍拒绝，其它 cv 不放宽。
      */
     bool commandVersionAcceptedByPeers(uint64_t u64CommandVersion) const;
     friend bool commandVersionAcceptedByPeersForTest(const DistributedEngine &engine,
@@ -1493,6 +1494,7 @@ private:
     // 单元测试专用钩子：读 Raft 的已应用索引与本地领导身份，用于验证
     // "apply 幂等则 lastApplied 前进、卡死则不前进"，以及维护门控的非 Leader 早退。
     friend uint64_t raftAppliedIndexForTest(DistributedEngine &engine);
+    friend uint64_t raftCommitIndexForTest(DistributedEngine &engine);
     friend bool raftIsLeaderForTest(DistributedEngine &engine);
     // 单元测试专用钩子：只读取一次 Raft 的成员配置快照（pending 判据的唯一公开来源），
     // 用于验证提交侧预检"在途先于版本"的判定；不 append、不改任何字段。
@@ -1815,6 +1817,14 @@ private:
     std::string applyCreateWebSession(const Json &jsCmd, uint64_t u64Index);
     std::string applyTouchWebSession(const Json &jsCmd);
     std::string applySelectWebProject(const Json &jsCmd);
+    /**
+     * @brief cv39 切换项目：在 apply 内基于复制状态确定性复核项目存在。
+     *
+     * - 只读 `project/<seg>`，不读本机时钟/配置；不存在返回 `not_found`（契约 404）。
+     * - 旧 `select_web_project` 的 apply 语义保持不变，历史日志与混合版本重放
+     *   （旧节点接受、新节点也按旧语义施加）仍逐字节一致。
+     */
+    std::string applySelectWebProjectV2(const Json &jsCmd);
     std::string applyRenewWebCsrf(const Json &jsCmd);
     std::string applyRevokeWebSession(const Json &jsCmd);
     std::string applyRecordLoginAttempt(const Json &jsCmd);
@@ -2354,6 +2364,37 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
      */
     bool tokenCredentialRevoked(const Json &jsToken);
     bool sessionCredentialRevoked(const WebSessionRecord &record);
+    /**
+     * @brief 会话的绝对期限（毫秒）；无法由记录推定返回 0。
+     *
+     * - 记录自带的 `absolute_expires_ms` 优先。
+     * - 存量浏览器会话（升级前的 `absolute_expires_ms=0`）按
+     *   `created_at + WEB_SESSION_ABSOLUTE_SECONDS` 界定；程序会话按
+     *   `created_at + WEB_PROGRAM_SESSION_SECONDS`。缺 `created_at` 时无法推定，
+     *   返回 0 让调用方 fail closed（当作已过期），绝不回落到客户端 Cookie 期限。
+     */
+    int64_t webSessionAbsoluteDeadlineMs(const WebSessionRecord &record) const;
+    /**
+     * @brief 会话的闲置期限（`last_seen_at + WEB_SESSION_IDLE_SECONDS`）；无法推定返回 0。
+     *
+     * 缺 `last_seen_at` 时回退 `created_at`；两者都缺视为证据不足（0 → fail closed）。
+     */
+    int64_t webSessionIdleDeadlineMs(const WebSessionRecord &record) const;
+    /**
+     * @brief 按给定时间判定会话是否已过期（绝对或闲置），供请求边界与 Leader 回收使用。
+     *
+     * 仅可用于**非复制裁决**：HTTP 请求入口（webSession/webSelectProject）与 Leader
+     * 本地维护扫描（sweepWebSessions）。绝不能从 apply/verifyAdminOperator 等各节点都会
+     * 重放的路径调用——它会读取本机 `m_config` 与当前状态，同一日志在不同配置/版本的
+     * 节点上会得到不同结果。
+     *
+     * `i64NowMs` 必须来自请求时间；任一期限无法由记录推定（返回 0）都按已过期处理；
+     * `i64NowMs<=0` 表示调用方没有时间证据，不做时间判定。
+     *
+     * @param strExpiryReason 命中时回填 `absolute` 或 `idle`（只进审计）。
+     */
+    bool webSessionExpired(const WebSessionRecord &record, int64_t i64NowMs,
+                           std::string &strExpiryReason) const;
     /**
      * @brief 启用前脱敏影响报告（§7.2）。
      *

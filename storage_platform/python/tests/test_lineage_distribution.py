@@ -60,6 +60,23 @@ kExampleTransfer = kRepoRoot / "docs" / "examples" / "lineage-v1" / "basic-trans
 kExampleRecords = kRepoRoot / "docs" / "examples" / "lineage-v1" / "pack-records.json"
 
 
+def _clean_env(**overrides: str) -> dict:
+    """子进程环境：清除会把源码树带进 sys.path 的变量（PYTHONPATH/PYTHONHOME）。
+
+    Note:
+        全量测试套件可能继承仓库的 ``PYTHONPATH``。pip 会据此认为同版本
+        ``storage-platform`` 已经安装，从而跳过写入隔离 venv，导致随后的探针
+        ``ModuleNotFoundError``——这不是“环境缺依赖”，而是测试自己被宿主污染。
+        所有 wheel/sdist 子进程（构建、安装、探针）统一走这里，显式接种空 PYTHONPATH。
+    """
+
+    js_env = {k: v for k, v in os.environ.items()
+              if k not in ("PYTHONPATH", "PYTHONHOME", kEnvContractDir)}
+    js_env["PYTHONPATH"] = ""
+    js_env.update(overrides)
+    return js_env
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -75,10 +92,8 @@ def _py(code: str, cwd: Path, env_overrides: dict) -> subprocess.CompletedProces
 
     str_prelude = f"import sys; sys.path.insert(0, {str(kPythonRoot)!r})\n"
     code = str_prelude + code
-    js_env = dict(os.environ)
     # 清空可能把源码树带进 sys.path 的变量，避免"看似装好其实读源码"。
-    js_env.pop("PYTHONPATH", None)
-    js_env.update(env_overrides)
+    js_env = _clean_env(**env_overrides)
     return subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(cwd),
@@ -587,7 +602,7 @@ def wheel_path(tmp_path_factory) -> Path:
          "--no-build-isolation", "--no-deps", "--no-index", "--disable-pip-version-check",
          "--wheel-dir", str(path_out), str(path_snap)],
         cwd=str(path_snap),
-        env={**os.environ, "PYTHONPATH": "", "PIP_NO_INPUT": "1"},
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True,
         text=True,
         timeout=900,
@@ -628,6 +643,7 @@ def isolated_env(wheel_path: Path, tmp_path_factory):
     proc = subprocess.run(
         [sys.executable, "-m", "pip", "--python", str(path_py), "install",
          "--no-deps", "--no-index", "--disable-pip-version-check", str(wheel_path)],
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True, text=True, timeout=600, check=False)
     assert proc.returncode == 0, (
         f"离线安装 wheel 失败（不是环境缺失）\n--- stdout ---\n{proc.stdout}\n"
@@ -652,10 +668,9 @@ def _fresh_venv_copy(isolated_env, tmp_path: Path) -> Path:
 def _isolated_probe(isolated_env, path_cwd: Path, code: str):
     """在隔离 venv + 仓库外 cwd + 空 PYTHONPATH 下跑代码，返回 (proc, 解析出的 python 前缀)。"""
 
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
     return subprocess.run([str(isolated_env["python"]), "-c", code], cwd=str(path_cwd),
-                          env=js_env, capture_output=True, text=True, timeout=300, check=False)
+                          env=_clean_env(), capture_output=True, text=True, timeout=300,
+                          check=False)
 
 
 def test_wheel_contains_contract_resources(wheel_path: Path):
@@ -705,6 +720,48 @@ def test_venv_resolves_venv_interpreter_and_no_repo_on_path(isolated_env, tmp_pa
         assert not str_path.startswith(str_repo), f"仓库路径仍在 sys.path: {str_path}"
 
 
+def test_wheel_install_inoculated_against_ambient_pythonpath(
+        wheel_path: Path, tmp_path, monkeypatch):
+    """继承仓库 PYTHONPATH 时，wheel 安装仍必须落到隔离 venv 并由 venv 解析。
+
+    缺陷形态：宿主 ``PYTHONPATH`` 指向源码树时，pip 认为同版本
+    ``storage-platform`` 已安装而跳过写入 venv；随后清空 PYTHONPATH 的探针报
+    ``No module named 'sp_admin'``。这里显式设置“污染”环境，并只通过测试使用的
+    ``_clean_env`` 启动安装与探针。
+    """
+
+    monkeypatch.setenv("PYTHONPATH", str(kPythonRoot))
+    path_venv = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=False,
+                    system_site_packages=True).create(path_venv)
+    path_py = path_venv / ("Scripts" if os.name == "nt" else "bin") / (
+        "python.exe" if os.name == "nt" else "python")
+    proc_install = subprocess.run(
+        [sys.executable, "-m", "pip", "--python", str(path_py), "install",
+         "--no-deps", "--no-index", "--disable-pip-version-check", str(wheel_path)],
+        env=_clean_env(PIP_NO_INPUT="1"),
+        capture_output=True, text=True, timeout=600, check=False)
+    assert proc_install.returncode == 0, (
+        f"继承 PYTHONPATH 时 wheel 安装失败:\n{proc_install.stdout}\n{proc_install.stderr}")
+
+    path_cwd = tmp_path / "outside-repo"
+    path_cwd.mkdir()
+    code = (
+        "import json,os,sp_admin\n"
+        "print(json.dumps({'module': os.path.realpath(sp_admin.__file__),"
+        "'prefix': os.path.realpath(os.sys.prefix)}))\n"
+    )
+    proc_probe = subprocess.run([str(path_py), "-c", code], cwd=str(path_cwd),
+                                env=_clean_env(), capture_output=True, text=True,
+                                timeout=300, check=False)
+    assert proc_probe.returncode == 0, proc_probe.stderr
+    js_out = json.loads(proc_probe.stdout.strip().splitlines()[-1])
+    str_venv = os.path.realpath(path_venv)
+    assert js_out["prefix"] == str_venv
+    assert js_out["module"].startswith(str_venv), (
+        f"sp_admin 从源码树而不是 wheel 解析: {js_out['module']}")
+
+
 def test_wheel_runs_cli_from_isolated_cwd(isolated_env, tmp_path):
     """在隔离 venv、仓库外 cwd、无 PYTHONPATH 下真实跑 check 与 pack。"""
 
@@ -724,8 +781,7 @@ def test_wheel_runs_cli_from_isolated_cwd(isolated_env, tmp_path):
         f"wheel 内应读随包资源，实际 {js_out['source']}（源码 fallback 不应命中）")
     assert js_out["schema_len"] == len(kDocSchema.read_bytes())
 
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     path_transfer = tmp_path / "basic-transfer"
     shutil.copytree(kExampleTransfer, path_transfer)
     proc_check = subprocess.run(
@@ -766,8 +822,7 @@ def test_wheel_override_works_from_isolated_env(isolated_env, tmp_path):
     path_cwd = tmp_path / "outside-repo"
     path_cwd.mkdir()
 
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     js_env[kEnvContractDir] = str(path_dir)
     code = "from sp_admin import lineage; print(lineage._read_contract_bytes()[2])"
     proc = subprocess.run([str(isolated_env["python"]), "-c", code], cwd=str(path_cwd),
@@ -804,8 +859,7 @@ def test_wheel_fails_closed_when_both_packaged_resources_removed(isolated_env, t
     )
     path_py = _fresh_venv_copy(isolated_env, tmp_path)
     path_copy_root = path_py.parent.parent
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     # 破坏前先定位：被加载的 sp_admin 必须位于这份副本里；否则会污染共享 venv，直接 fail。
     proc_where = subprocess.run(
         [str(path_py), "-c", "import os,sp_admin;print(os.path.realpath(sp_admin.__file__))"],
@@ -842,8 +896,7 @@ def test_wheel_fails_closed_when_single_packaged_resource_removed(isolated_env, 
     )
     path_py = _fresh_venv_copy(isolated_env, tmp_path)
     path_copy_root = path_py.parent.parent
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     proc_where = subprocess.run(
         [str(path_py), "-c", "import os,sp_admin;print(os.path.realpath(sp_admin.__file__))"],
         cwd=str(path_cwd), env=js_env, capture_output=True, text=True, timeout=300, check=False)
@@ -864,8 +917,7 @@ def test_wheel_invalid_override_fails_closed(isolated_env, tmp_path):
 
     path_cwd = tmp_path / "outside-repo"
     path_cwd.mkdir()
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     js_env[kEnvContractDir] = str(tmp_path / "does-not-exist")
     code = (
         "import sys\n"
@@ -967,7 +1019,7 @@ def sdist_path(tmp_path_factory) -> Path:
     proc = subprocess.run(
         [sys.executable, "-c", js_code, str(path_snap), str(path_out)],
         cwd=str(path_snap),
-        env={**os.environ, "PYTHONPATH": ""},
+        env=_clean_env(),
         capture_output=True, text=True, timeout=900, check=False,
     )
     v_sdists = sorted(path_out.glob("*.tar.gz"))
@@ -1048,7 +1100,7 @@ def test_sdist_unpacked_wheel_runs_cli_outside_repo(sdist_path: Path, tmp_path_f
          "--no-index", "--no-deps", "--no-build-isolation",
          "--disable-pip-version-check", "--wheel-dir", str(path_out), str(path_src)],
         cwd=str(path_root),
-        env={**os.environ, "PYTHONPATH": "", "PIP_NO_INPUT": "1"},
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True, text=True, timeout=900, check=False,
     )
     v_wheels = sorted(path_out.glob("*.whl"))
@@ -1080,6 +1132,7 @@ def test_sdist_unpacked_wheel_runs_cli_outside_repo(sdist_path: Path, tmp_path_f
     proc_install = subprocess.run(
         [sys.executable, "-m", "pip", "--python", str(path_py), "install",
          "--no-deps", "--no-index", "--disable-pip-version-check", str(path_wheel)],
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True, text=True, timeout=600, check=False)
     assert proc_install.returncode == 0, (
         f"离线安装 sdist 产物失败（不是环境缺失）\n--- stdout ---\n{proc_install.stdout}\n"
@@ -1088,8 +1141,7 @@ def test_sdist_unpacked_wheel_runs_cli_outside_repo(sdist_path: Path, tmp_path_f
     # 仓库外 cwd + 空 PYTHONPATH：只能来自 wheel 内的随包资源。
     path_cwd = path_root / "outside-repo"
     path_cwd.mkdir()
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
 
     code = (
         "import json,os,sys,sp_admin\n"
@@ -1160,7 +1212,7 @@ def test_sdist_copy_missing_resource_fails_closed(sdist_path: Path, tmp_path):
          "--no-index", "--no-deps", "--no-build-isolation",
          "--disable-pip-version-check", "--wheel-dir", str(path_out), str(path_src)],
         cwd=str(tmp_path),
-        env={**os.environ, "PYTHONPATH": "", "PIP_NO_INPUT": "1"},
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True, text=True, timeout=900, check=False,
     )
     v_wheels = sorted(path_out.glob("*.whl"))
@@ -1186,13 +1238,13 @@ def test_sdist_copy_missing_resource_fails_closed(sdist_path: Path, tmp_path):
     proc_install = subprocess.run(
         [sys.executable, "-m", "pip", "--python", str(path_py), "install",
          "--no-deps", "--no-index", "--disable-pip-version-check", str(path_wheel)],
+        env=_clean_env(PIP_NO_INPUT="1"),
         capture_output=True, text=True, timeout=600, check=False)
     assert proc_install.returncode == 0, f"离线安装失败:\n{proc_install.stderr}"
 
     path_cwd = tmp_path / "outside-repo"
     path_cwd.mkdir()
-    js_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", kEnvContractDir)}
-    js_env["PYTHONPATH"] = ""
+    js_env = _clean_env()
     code = (
         "import sys\n"
         "from sp_admin import lineage\n"

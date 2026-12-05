@@ -385,6 +385,119 @@ try {
   const blobResult = await ops.downloadBuffered(clientDownload, entry, createHasher(), new AbortController().signal, () => {});
   assert.equal(await hashBlob(blobResult), strDigest);
   console.log('ok 兼容下载内存上限与完整校验');
+  // 取消必须覆盖响应头之后的正文读取：网络停在 reader.read() 时也要立即释放。
+  {
+    const arrStalled = new Uint8Array([1, 2, 3, 4]);
+    const strStalledDigest = digest(arrStalled);
+    let fnPendingRead = null;
+    let nReaderCancels = 0;
+    const hSlowReader = {
+      read: () => new Promise((fnResolve) => { fnPendingRead = fnResolve; }),
+      cancel: async () => { nReaderCancels += 1; fnPendingRead?.({ done: true, value: undefined }); },
+      releaseLock: () => {},
+    };
+    const entryStalled = { ...entry, path: 'stalled/data.bin', size: arrStalled.length,
+      sha256: strStalledDigest };
+    const clientStalled = { request: async (_strPath, jsInit = {}) => {
+      const mapHeaders = { 'Content-Length': String(arrStalled.length),
+        'ETag': `"${strStalledDigest}"`, 'X-Content-SHA256': strStalledDigest };
+      if (jsInit.method === 'HEAD') return new Response(null, { headers: mapHeaders });
+      mapHeaders['Content-Range'] = `bytes 0-${arrStalled.length - 1}/${arrStalled.length}`;
+      return { status: 206, headers: new Headers(mapHeaders),
+        body: { getReader: () => hSlowReader } };
+    } };
+    const controllerStalled = new AbortController();
+    const pStalled = ops.downloadBuffered(clientStalled, entryStalled, createHasher(),
+      controllerStalled.signal, () => {});
+    // 让下载进入正文 read()（此时响应头已到、request 已返回），再取消。
+    for (let n = 0; n < 20; n += 1) await Promise.resolve();
+    controllerStalled.abort(new DOMException('已取消', 'AbortError'));
+    const strOutcome = await Promise.race([
+      pStalled.then(() => 'resolved', (err) => err?.name ?? String(err)),
+      new Promise((fnResolve) => setTimeout(() => fnResolve('timeout'), 1000)),
+    ]);
+    assert.equal(strOutcome, 'AbortError', '响应头之后取消必须中止正文读取');
+    assert.ok(nReaderCancels >= 1, '取消时须 cancel 正文 reader 以释放连接');
+    console.log('ok 响应头之后取消仍中止正文读取并释放 reader');
+  }
+  // 底层 cancel promise 永不 settle：取消后的清理不得等待它，执行必须及时结束。
+  {
+    const arrStalled = new Uint8Array([9]);
+    const strStalledDigest = digest(arrStalled);
+    let fnPendingRead = null;
+    let bReleased = false;
+    const hStuckCancelReader = {
+      // 与真实 ReadableStream 一致：cancel 先让挂起的 read 结束，但返回的 promise 永不 settle。
+      read: () => new Promise((fnResolve) => { fnPendingRead = fnResolve; }),
+      cancel: () => { fnPendingRead?.({ done: true, value: undefined }); return new Promise(() => {}); },
+      releaseLock: () => { bReleased = true; },
+    };
+    const entryStuck = { ...entry, path: 'stuck-cancel/data.bin', size: arrStalled.length,
+      sha256: strStalledDigest };
+    const clientStuck = { request: async (_strPath, jsInit = {}) => {
+      const mapHeaders = { 'Content-Length': String(arrStalled.length),
+        'ETag': `"${strStalledDigest}"`, 'X-Content-SHA256': strStalledDigest };
+      if (jsInit.method === 'HEAD') return new Response(null, { headers: mapHeaders });
+      mapHeaders['Content-Range'] = `bytes 0-${arrStalled.length - 1}/${arrStalled.length}`;
+      return { status: 206, headers: new Headers(mapHeaders),
+        body: { getReader: () => hStuckCancelReader } };
+    } };
+    const controllerStuck = new AbortController();
+    const pStuck = ops.downloadBuffered(clientStuck, entryStuck, createHasher(),
+      controllerStuck.signal, () => {});
+    for (let n = 0; n < 20; n += 1) await Promise.resolve();
+    controllerStuck.abort(new DOMException('已取消', 'AbortError'));
+    const strOutcome = await Promise.race([
+      pStuck.then(() => 'resolved', (err) => err?.name ?? String(err)),
+      new Promise((fnResolve) => setTimeout(() => fnResolve('timeout'), 1000)),
+    ]);
+    assert.equal(strOutcome, 'AbortError', 'cancel promise 不 settle 时取消仍要及时结束');
+    assert.ok(bReleased, '取消后应释放 reader 锁（不能等待底层 cancel）');
+    console.log('ok 底层 cancel 不 settle 时清理不挂起且释放 reader');
+  }
+  // 取消在响应头之后发生也必须让执行 promise settle，从而归还并发位。
+  {
+    const { TransferManager } = await bundle('manager');
+    const makeStalledClient = () => {
+      let fnPending = null;
+      const hReader = {
+        read: () => new Promise((fnResolve) => { fnPending = fnResolve; }),
+        cancel: async () => { fnPending?.({ done: true, value: undefined }); },
+        releaseLock: () => {},
+      };
+      return { request: async (_strPath, jsInit = {}) => {
+        const arrBody = new Uint8Array([7]);
+        const strBodyDigest = digest(arrBody);
+        const mapHeaders = { 'Content-Length': '1', 'ETag': `"${strBodyDigest}"`,
+          'X-Content-SHA256': strBodyDigest };
+        if (jsInit.method === 'HEAD') return new Response(null, { headers: mapHeaders });
+        mapHeaders['Content-Range'] = 'bytes 0-0/1';
+        return { status: 206, headers: new Headers(mapHeaders),
+          body: { getReader: () => hReader } };
+      } };
+    };
+    const queue = new TransferManager();
+    let nStarts = 0;
+    const fnSubmit = (strName) => queue.submit('download', 'p', strName, 'dest', async (signal) => {
+      nStarts += 1;
+      const arrBody = new Uint8Array([7]);
+      return ops.downloadBuffered(makeStalledClient(),
+        { ...entry, path: strName, size: 1, sha256: digest(arrBody) },
+        createHasher(), signal, () => {});
+    });
+    fnSubmit('a.bin'); fnSubmit('b.bin');
+    for (let n = 0; n < 30; n += 1) await Promise.resolve();
+    assert.equal(nStarts, 2, '两个并发位均被占用');
+    fnSubmit('c.bin');
+    for (let n = 0; n < 30; n += 1) await Promise.resolve();
+    assert.equal(nStarts, 2, '无空闲并发位时第三个作业保持等待');
+    const strFirstId = queue.getSnapshot()[0].strId;
+    queue.cancel(strFirstId);
+    for (let n = 0; n < 100; n += 1) await Promise.resolve();
+    assert.equal(nStarts, 3, '响应头之后取消也必须释放并发位并启动下一个作业');
+    queue.cancelAll();
+    console.log('ok 响应头之后取消释放并发位');
+  }
   for (const strPath of ['../escape', '/absolute', 'a\\b', 'C:/data', 'CON.txt', 'a./b']) assert.throws(() => validateEntries([{ ...entry, path: strPath }]));
   assert.throws(() => validateEntries([{ ...entry, path: 'Data' }, { ...entry, path: 'data/file' }]));
   assert.throws(() => validateEntries([{ ...entry, path: 'data.bin' }, { ...entry, path: 'DATA.BIN' }]));

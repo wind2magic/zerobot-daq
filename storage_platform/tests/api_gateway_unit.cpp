@@ -1520,6 +1520,50 @@ void testConversionAndUploadValidation() {
         harness.m_upGateway->handle(ctxRequest);
         check(harness.m_pFake->m_nHeartbeatProgress == 50, "progress 翻译入参");
     }
+    // 超范围整数：必须先按 uint64 原类型拒绝，不能 static_cast<int> 折成另一个有效值。
+    {
+        Harness harness;
+        auto ctxRequest = makeCtx("POST", "POST /v1/conversions/{id}/heartbeat");
+        setParam(ctxRequest, "id", "conv1");
+        // 2^32 + 101 缩窄成 int 后为 101（看似合法），所以必须在缩窄前拒绝。
+        setBody(ctxRequest, R"({"progress":4294967397,"worker_id":"w"})");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 400, "invalid_request",
+                           "progress 超 int 范围 -> 400（不缩窄）");
+    }
+    {
+        Harness harness;
+        auto ctxRequest = makeCtx("POST", "POST /v1/conversions");
+        setHeader(ctxRequest, "idempotency-key", "k-big-source");
+        // 2^32 + 1 缩窄成 int 后为 1。
+        setBody(ctxRequest,
+                R"({"source_package_id":")" + kId32 +
+                    R"(","source_version":4294967297,"converter":"c"})");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 400, "invalid_request",
+                           "source_version 超 int 范围 -> 400（不缩窄）");
+    }
+    {
+        Harness harness;
+        auto ctxRequest = makeCtx("POST", "POST /v1/conversions/{id}/complete");
+        setParam(ctxRequest, "id", "conv1");
+        setBody(ctxRequest,
+                R"({"worker_id":"w","result_package_id":")" + kId32 +
+                    R"(","result_version":4294967297})");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 400, "invalid_request",
+                           "result_version 超 int 范围 -> 400（不缩窄）");
+    }
+    {
+        Harness harness;
+        auto ctxRequest = makeCtx("POST", "POST /v1/packages/{id}/versions");
+        setParam(ctxRequest, "id", "p");
+        setHeader(ctxRequest, "idempotency-key", "k-big-parent");
+        setBody(ctxRequest, R"({"expected_parent_version":4294967296})");
+        harness.m_upGateway->handle(ctxRequest);
+        checkResponseError(ctxRequest, 400, "invalid_request",
+                           "expected_parent_version 超 int 范围 -> 400（不缩窄）");
+    }
     // createConversion：parameters 非对象 -> 400。
     {
         Harness harness;

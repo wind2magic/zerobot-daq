@@ -123,9 +123,13 @@ void testPureHelpers() {
                cmd::kAiQcEpisodeCommandVersion == 36 &&
                cmd::kAiQcSyncEpisodeCommandVersion == 37 &&
                cmd::kAnnotationRebindPreviewCommandVersion == 38 &&
-               cmd::kCurrentCommandVersion == cmd::kAnnotationRebindPreviewCommandVersion &&
+               cmd::kSelectWebProjectV2CommandVersion == 39 &&
+               cmd::kTrainingFreezeUniqueSourceCommandVersion == 40 &&
+               cmd::kCurrentCommandVersion >=
+                   cmd::kTrainingFreezeUniqueSourceCommandVersion &&
                cmd::kStateConsistencyCommandVersion == 26,
-           "命令版本：AI 配置 op=27，cv38 预览重绑为当前最高，历史 26..37 不变");
+           "命令版本：AI 配置 op=27，cv38 预览重绑/39 选项目/40 训练冻结边界，"
+           "当前最高不低于 40，历史 26..37 不变");
     check(strCommand.find("apikey") == std::string::npos &&
               strCommand.find("api_key") == std::string::npos,
           "命令：不含密钥字段");

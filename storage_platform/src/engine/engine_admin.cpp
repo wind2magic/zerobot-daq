@@ -137,7 +137,10 @@ Json DistributedEngine::webSessionJson(const WebSessionRecord &record,
             {"permissions", user.m_bAdmin ? allProjectPermissions() : jsCurrentPermissions},
             {"session_kind", record.m_strKind}, {"scope", record.m_strScope},
             {"csrf_digest", record.m_strCsrfDigest},
-            {"expires_at", formatRfc3339(TimePoint(std::chrono::milliseconds(record.i64AbsoluteExpiresMs)))},
+            {"expires_at", formatRfc3339(TimePoint(std::chrono::milliseconds(
+                 record.i64AbsoluteExpiresMs > 0
+                     ? record.i64AbsoluteExpiresMs
+                     : webSessionAbsoluteDeadlineMs(record))))},
             {"projects", jsProjects}};
 }
 
@@ -218,6 +221,15 @@ std::string DistributedEngine::applyTouchWebSession(const Json &jsCmd) {
     }
     WebSessionRecord record = *optRecord;
     const int64_t i64Now = jsCmd.value("now_ms", int64_t{0});
+    // - 续期历史语义保持不变（混合版本与历史日志重放必须逐字节得到同一状态）：apply
+    //   只按命令携带的 now_ms 推进 last_seen，不读本机时钟/配置。
+    // - 并发 touch 不会按 apply 时刻续命：touch 从不修改 absolute_expires_ms，且
+    //   last_seen 只被推进到该命令自己的 now_ms，而不是 apply 时刻。
+    // - HTTP 边界拒绝的会话不会再签发新 touch；唯一可能在途的 touch 是更早一次**在闲置
+    //   窗口内已被接受**的请求留下的。它晚到 apply 时也只会把 last_seen 记为那次请求的
+    //   时刻——只是把真实发生过的窗口内活动补记进来，不会凭空产生新的活动，也不会延长
+    //   绝对期限。绝对过期后任何 touch 都无法让它重新可用。
+    // - 闲置/绝对期限的权威判定在请求边界（webSession），见该函数的实现。
     // - 至少间隔 60 秒才写，避免每个请求写放大（§3.4）。
     if (i64Now - record.i64LastSeenAtMs >= kWebSessionTouchIntervalMs) {
         record.i64LastSeenAtMs = i64Now;
@@ -241,6 +253,10 @@ std::string DistributedEngine::applySelectWebProject(const Json &jsCmd) {
     if (!optRecord.has_value()) {
         return applyResult(false, "unauthorized", "会话记录损坏", Json::object());
     }
+    // - 旧 `select_web_project`（cv=1）保持历史语义：不按当前状态拒绝，历史日志与
+    //   混合版本重放逐字节一致。新增的确定性存在性复核由 cv39 的
+    //   `select_web_project_v2`（applySelectWebProjectV2）承担；旧节点会因版本门控
+    //   fail-stop，不会把新命令当旧命令静默接受。
     WebSessionRecord record = *optRecord;
     record.m_strProjectId = strProjectId;
     if (!m_meta->applyBatch({MetaState::rawPut(MetaState::cfMeta(), keyWebSession(strDigest),
@@ -248,6 +264,45 @@ std::string DistributedEngine::applySelectWebProject(const Json &jsCmd) {
         return applyStorageFailureResult("切换项目落盘失败");
     }
     return applyResult(true, "ok", "", Json::object());
+}
+
+std::string DistributedEngine::applySelectWebProjectV2(const Json &jsCmd) {
+    const std::string strDigest = stringOrEmpty(jsCmd, "digest");
+    const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
+    // - 所有读取都必须区分「确定性不存在」与「本节点读不到」：
+    //   MetaState 的点查在 I/O 失败时抛出而不是返回 nullopt，因此整个读取段包在 try 里。
+    //   读失败返回 storage_failure（applyCommandChecked 据此不推进 lastApplied），
+    //   只有确定不存在才返回 not_found / unauthorized。
+    // - 项目存在性走 getProjectRecord：优先规范键 project/<seg>，并保留运行中安装旧快照
+    //   后可能只有的历史 package/<id>/meta 回退；两者都在同一 try 内，I/O 失败不会被
+    //   误判成「项目不存在」。
+    // - 会话同样走 checked 读取；额外复核撤销态（只读复制状态，不读本机配置/时钟）。
+    try {
+        const auto optRaw =
+            m_meta->getGeneric(MetaState::cfMeta(), keyWebSession(strDigest));
+        if (!optRaw.has_value()) {
+            return applyResult(false, "unauthorized", "会话不存在", Json::object());
+        }
+        const auto optRecord = decodeWebSession(*optRaw);
+        if (!optRecord.has_value()) {
+            return applyResult(false, "unauthorized", "会话记录损坏", Json::object());
+        }
+        if (sessionCredentialRevoked(*optRecord)) {
+            return applyResult(false, "unauthorized", "会话已被撤销", Json::object());
+        }
+        if (!m_meta->getProjectRecord(strProjectId).has_value()) {
+            return applyResult(false, "not_found", "对象不存在", Json::object());
+        }
+        WebSessionRecord record = *optRecord;
+        record.m_strProjectId = strProjectId;
+        if (!m_meta->applyBatch({MetaState::rawPut(
+                MetaState::cfMeta(), keyWebSession(strDigest), encodeWebSession(record))})) {
+            return applyStorageFailureResult("切换项目落盘失败");
+        }
+        return applyResult(true, "ok", "", Json::object());
+    } catch (const std::exception &) {
+        return applyStorageFailureResult("切换项目读取失败");
+    }
 }
 
 std::string DistributedEngine::applyRenewWebCsrf(const Json &jsCmd) {
@@ -792,6 +847,51 @@ bool DistributedEngine::sessionCredentialRevoked(const WebSessionRecord &record)
            record.m_u64CreatedIndex <= water.m_u64RevokedThroughIndex;
 }
 
+int64_t DistributedEngine::webSessionAbsoluteDeadlineMs(const WebSessionRecord &record) const {
+    if (record.i64AbsoluteExpiresMs > 0) {
+        return record.i64AbsoluteExpiresMs;
+    }
+    // - 存量记录（升级前浏览器会话写 0）没有绝对期限：按创建的配置租期补界，而不是
+    //   把 0 当成"永不过期"或"1970 已过期"。缺创建时间则无法补界，返回 0 由调用方
+    //   fail closed。
+    if (record.i64CreatedAtMs <= 0) {
+        return 0;
+    }
+    const int64_t i64Seconds =
+        record.m_strKind == "program"
+            ? static_cast<int64_t>(m_config.m_nWebProgramSessionSeconds)
+            : static_cast<int64_t>(m_config.m_nWebSessionAbsoluteSeconds);
+    return record.i64CreatedAtMs + i64Seconds * 1000;
+}
+
+int64_t DistributedEngine::webSessionIdleDeadlineMs(const WebSessionRecord &record) const {
+    const int64_t i64Base =
+        record.i64LastSeenAtMs > 0 ? record.i64LastSeenAtMs : record.i64CreatedAtMs;
+    if (i64Base <= 0) {
+        return 0;
+    }
+    return i64Base + static_cast<int64_t>(m_config.m_nWebSessionIdleSeconds) * 1000;
+}
+
+bool DistributedEngine::webSessionExpired(const WebSessionRecord &record, int64_t i64NowMs,
+                                          std::string &strExpiryReason) const {
+    if (i64NowMs <= 0) {
+        // 没有时间证据（离线重放/旧命令）：不做时间判定，避免用本机时钟制造分歧。
+        return false;
+    }
+    const int64_t i64Absolute = webSessionAbsoluteDeadlineMs(record);
+    if (i64Absolute <= 0 || i64NowMs >= i64Absolute) {
+        strExpiryReason = "absolute";
+        return true;
+    }
+    const int64_t i64Idle = webSessionIdleDeadlineMs(record);
+    if (i64Idle <= 0 || i64NowMs > i64Idle) {
+        strExpiryReason = "idle";
+        return true;
+    }
+    return false;
+}
+
 bool DistributedEngine::verifyAdminOperator(const Json &jsCmd, std::string &strErrCode,
                                             std::string &strErrMsg) {
     const std::string strSource = jsCmd.value("source", std::string(cmd::kAdminSourceOnline));
@@ -855,6 +955,10 @@ bool DistributedEngine::verifyAdminOperator(const Json &jsCmd, std::string &strE
         strErrMsg = "操作者会话已被撤销";
         return false;
     }
+    // - apply 只复核记录自带的绝对期限（命令携带 now_ms），保持历史日志/混合版本重放
+    //   的确定性；闲置期限由请求入口的 webSession 判定，不在此处读取本机配置。
+    // - 存量 absolute_expires_ms=0 的记录在这里仍按历史语义放行：它的补界判定发生在
+    //   HTTP 边界，旧命令重放不被改变。
     if (i64NowMs > 0 && optSession->i64AbsoluteExpiresMs > 0 &&
         optSession->i64AbsoluteExpiresMs <= i64NowMs) {
         strErrCode = "session_expired";

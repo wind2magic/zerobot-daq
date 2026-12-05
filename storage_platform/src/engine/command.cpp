@@ -782,6 +782,15 @@ std::string encodeSelectWebProject(const std::string &strDigest, const std::stri
                      {"project_id", strProjectId}});
 }
 
+std::string encodeSelectWebProjectV2(const std::string &strDigest,
+                                     const std::string &strProjectId) {
+    // - 新 op 名 + 登记 cv39：旧二进制先被版本门控/fail-stop 挡住，不会把缺少存在性复核的
+    //   旧命令当成同一条记录静默施加。
+    return encodeCommand({{"op", kSelectWebProjectV2},
+                     {"digest", strDigest},
+                     {"project_id", strProjectId}});
+}
+
 std::string encodeRenewWebCsrf(const std::string &strDigest, const std::string &strCsrfDigest) {
     return encodeCommand({{"op", kRenewWebCsrf},
                      {"digest", strDigest},

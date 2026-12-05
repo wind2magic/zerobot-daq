@@ -175,11 +175,14 @@ std::string DistributedEngine::applyDeleteChunksV2(const Json &jsCmd) {
                                                           keyChunkRefPrefix(plan.m_strChunkId),
                                                           &bCheckOk);
             if (!bCheckOk) {
-                bReferenced = true;  // 读不到：保守当作仍有引用
+                // 本地迭代器读失败不是"没有引用"：健康副本可能已删掉该块并写墓碑，出错的
+                // 副本若把它当成功跳过并推进 lastApplied，两边状态就永久分叉。整条命令按
+                // 未施加处理，丢弃已累计的写集，留日志给本副本恢复后重放。
+                return applyStorageFailureResult("块引用索引读取失败");
             }
         } else {
+            std::string strWhy;
             if (!bRefCacheLoaded) {
-                std::string strWhy;
                 bRefsOk = collectAuthoritativeChunkRefs(setReferenced, strWhy);
                 if (!bRefsOk) {
                     logWarn("engine.chunkref_reference_scan_failed",
@@ -189,6 +192,14 @@ std::string DistributedEngine::applyDeleteChunksV2(const Json &jsCmd) {
                 bRefCacheLoaded = true;
             }
             if (!bRefsOk) {
+                // 迭代器/离盘读取失败必须整条命令视为未施加：把它当"仍有引用"的成功跳过
+                // 会让本副本不删块却推进 lastApplied，与健康副本分叉。解码失败是同一份
+                // 复制状态上的确定性判定，仍按逐项跳过处理（不猜删除范围）。
+                const bool bReadFailure = strWhy == "object_family_scan_failed" ||
+                                          strWhy == "session_scan_failed";
+                if (bReadFailure) {
+                    return applyStorageFailureResult("块引用全量复核读取失败");
+                }
                 jsSkipped.push_back(
                     {{"chunk_id", plan.m_strChunkId}, {"reason", "reference_scan_failed"}});
                 continue;

@@ -4,6 +4,9 @@
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
 
+#include <algorithm>
+#include <memory>
+
 
 // D4 delete_chunks_v2 的坏输入与整批原子性：坏输入整命令 invalid_request（不部分执行）、
 // 同代矛盾任务在落盘前检查（整批不写）、RocksDB 写失败用既有 storage_failure（不推进
@@ -1586,12 +1589,234 @@ void testChunkGcV2FlagProtocol(const fs::path &pathRoot) {
     state.close();
 }
 
+// D4 引用点查读故障：同一条 delete_chunks_v2 在等价的两个库上应用，健康库整批生效；
+// 故障库在**累计了第一条块的删除计划之后**第二条点查失败，必须整条命令返回
+// storage_failure、丢弃已累计的写集（不写墓碑/任务/删记录/max_gc），恢复后重放同一条
+// 编码命令与健康库得到逐键相同的块/墓碑/索引状态。
+// 判别性：把读失败改回"当作仍有引用并跳过"，故障库会返回成功且不删块，
+// 与健康库分叉；把失败当 storage_failure 但在失败前已写半批，则失败后的原始键比较失败。
+// 直接 apply 入口不经过 Raft，因此本用例断言"不执行落盘批次"；lastApplied/commitIndex
+// 的提交路径证据由 testChunkGcV2ReferenceReadFailureBlocksRaftApply 单独覆盖。
+void testChunkGcV2ReferenceReadFailureDiscardsWholeCommand(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const int64_t i64NowMs = 1780007000000;
+    const std::string strA = sp::sha256Hex("gc-v2-replay-a");
+    const std::string strB = sp::sha256Hex("gc-v2-replay-b");
+
+    const auto fnPrepare = [&](const fs::path &pathDir,
+                               std::unique_ptr<DistributedEngine> &upEngine) {
+        fs::remove_all(pathDir);
+        sp::Config config = makeEngineConfig(pathDir);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        upEngine = std::make_unique<DistributedEngine>(config, manualMetricsComponentsForTest());
+        if (!upEngine->start()) {
+            return false;
+        }
+        MetaState *pMeta = metaStateForTest(*upEngine);
+        (void)applyCommandForTest(*upEngine, cmd::encodeEnableChunkGcV2());
+        (void)applyCommandForTest(*upEngine, cmd::encodeEnableChunkRefIndexV2(1));
+        (void)applyCommandForTest(*upEngine, cmd::encodeCompleteChunkRefBackfillV2(1));
+        return pMeta->chunkRefIndexV2Ready();
+    };
+    // 收集完整原始键值：块记录、墓碑、pending 任务、代际水位与反向索引。
+    const auto fnRawState = [](MetaState &meta, const std::string &strWhat) {
+        std::vector<std::pair<std::string, std::string>> vOut;
+        const std::vector<std::pair<const std::string *, const char *>> vSpecs = {
+            {&MetaState::cfChunks(), "chunk/"},
+            {&MetaState::cfChunks(), "chunkgc/"},
+            {&MetaState::cfChunks(), "chunkgc_pending/"},
+            {&MetaState::cfChunks(), "chunkgen/"},
+            {&MetaState::cfChunkRefs(), "chunkref/"}};
+        for (const auto &[pCf, szPrefix] : vSpecs) {
+            std::vector<MetaState::RawEntry> vEntries;
+            if (!meta.scanGenericWithKeysChecked(*pCf, szPrefix, vEntries)) {
+                check(false, strWhat + "：原始键扫描失败 " + szPrefix);
+                return vOut;
+            }
+            for (const MetaState::RawEntry &entry : vEntries) {
+                vOut.emplace_back(entry.m_strKey, entry.m_strValue);
+            }
+        }
+        std::sort(vOut.begin(), vOut.end());
+        return vOut;
+    };
+
+    std::unique_ptr<DistributedEngine> upHealthy;
+    check(fnPrepare(pathRoot / "gc-v2-replay-healthy", upHealthy),
+          "D4 读故障：健康库就绪（v2 索引点查已启用）");
+    MetaState *pMetaHealthy = metaStateForTest(*upHealthy);
+    const std::string strDigestA = seedChunkRecordForGcTest(*pMetaHealthy, strA, {"node-1"});
+    const std::string strDigestB = seedChunkRecordForGcTest(*pMetaHealthy, strB, {"node-1"});
+    check(!strDigestA.empty() && !strDigestB.empty(), "D4 读故障：健康库预置两个块");
+    const std::string strCommand =
+        cmd::encodeDeleteChunksV2({{strA, 1, strDigestA}, {strB, 1, strDigestB}}, i64NowMs);
+    const sp::Json jsHealthy =
+        sp::parseJsonStrict(applyCommandForTest(*upHealthy, strCommand), "healthy-delete");
+    check(jsHealthy.value("ok", false) && jsHealthy["response"]["applied"].size() == 2,
+          "D4 读故障：健康库整批删除成功");
+    const auto vHealthy = fnRawState(*pMetaHealthy, "健康库");
+    upHealthy->stop();
+
+    std::unique_ptr<DistributedEngine> upFaulty;
+    check(fnPrepare(pathRoot / "gc-v2-replay-faulty", upFaulty),
+          "D4 读故障：故障库就绪（与健康库同一初始状态）");
+    MetaState *pMetaFaulty = metaStateForTest(*upFaulty);
+    check(seedChunkRecordForGcTest(*pMetaFaulty, strA, {"node-1"}) == strDigestA &&
+              seedChunkRecordForGcTest(*pMetaFaulty, strB, {"node-1"}) == strDigestB,
+          "D4 读故障：故障库预置相同块记录（同一条编码命令可直接应用）");
+    const auto vBefore = fnRawState(*pMetaFaulty, "故障前");
+    const uint64_t u64BatchesBefore = pMetaFaulty->batchWriteCountForTest();
+    // 第一次点查（块 A）成功并已累计删除计划；第二次（块 B）读取失败。
+    pMetaFaulty->failPrefixCheckOnCallForTest(2);
+    const sp::Json jsFault =
+        sp::parseJsonStrict(applyCommandForTest(*upFaulty, strCommand), "faulty-delete");
+    check(!jsFault.value("ok", true) && jsFault.value("storage_failure", false),
+          "D4 读故障：第二次引用点查失败 -> storage_failure（不执行落盘批次）");
+    check(pMetaFaulty->batchWriteCountForTest() == u64BatchesBefore,
+          "D4 读故障：失败命令没有执行任何落盘批次");
+    check(fnRawState(*pMetaFaulty, "故障后") == vBefore,
+          "D4 读故障：失败后块/墓碑/任务/水位/索引原始键与故障前逐项相同");
+    check(pMetaFaulty->getChunk(strA).has_value() && pMetaFaulty->getChunk(strB).has_value() &&
+              !pMetaFaulty->getChunkGc(strA).has_value() &&
+              !pMetaFaulty->getChunkGcPending(strA, 1).has_value() &&
+              pMetaFaulty->chunkMaxGcGeneration(strA) == 0,
+          "D4 读故障：失败批不写墓碑/任务，也不推进 max_gc（不安排物理删除）");
+
+    const sp::Json jsReplay =
+        sp::parseJsonStrict(applyCommandForTest(*upFaulty, strCommand), "faulty-replay");
+    check(jsReplay.value("ok", false) && jsReplay["response"]["applied"].size() == 2,
+          "D4 读故障：恢复后重放同一条编码命令整批成功");
+    check(fnRawState(*pMetaFaulty, "重放后") == vHealthy,
+          "D4 读故障：重放后的块/墓碑/任务/水位/索引原始键与健康库逐项相同");
+    upFaulty->stop();
+}
+
+// 索引未就绪时的权威全量复核走 scanGenericWithKeysChecked：迭代器读失败同样必须把整条
+// 命令按 storage_failure 丢弃，而不是"仍有引用"跳过并推进 lastApplied。
+void testChunkGcV2FallbackScanReadFailureDiscardsWholeCommand(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    fs::remove_all(pathRoot / "gc-v2-fallback-scan");
+    sp::Config config = makeEngineConfig(pathRoot / "gc-v2-fallback-scan");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "D4 兜底读故障：引擎启动");
+    MetaState *pMeta = metaStateForTest(engine);
+    (void)applyCommandForTest(engine, cmd::encodeEnableChunkGcV2());
+    // 不启用/不完成 v2 索引，强制走 collectAuthoritativeChunkRefs 全量复核。
+    check(!pMeta->chunkRefIndexV2Ready(), "D4 兜底读故障：索引点查未就绪");
+    const std::string strA = sp::sha256Hex("gc-v2-fallback-a");
+    const std::string strDigest = seedChunkRecordForGcTest(*pMeta, strA, {"node-1"});
+    const std::string strCommand =
+        cmd::encodeDeleteChunksV2({{strA, 1, strDigest}}, 1780007200000);
+    const uint64_t u64BatchesBefore = pMeta->batchWriteCountForTest();
+    pMeta->failNextScanForTest();
+    const sp::Json jsFault =
+        sp::parseJsonStrict(applyCommandForTest(engine, strCommand), "fallback-scan-fault");
+    check(!jsFault.value("ok", true) && jsFault.value("storage_failure", false),
+          "D4 兜底读故障：全量复核读取失败 -> storage_failure");
+    check(pMeta->batchWriteCountForTest() == u64BatchesBefore &&
+              pMeta->getChunk(strA).has_value() && !pMeta->getChunkGc(strA).has_value() &&
+              !pMeta->getChunkGcPending(strA, 1).has_value() &&
+              pMeta->chunkMaxGcGeneration(strA) == 0,
+          "D4 兜底读故障：整条命令不落盘（无墓碑/任务/水位）");
+    const sp::Json jsReplay =
+        sp::parseJsonStrict(applyCommandForTest(engine, strCommand), "fallback-scan-replay");
+    check(jsReplay.value("ok", false) && jsReplay["response"]["applied"].size() == 1,
+          "D4 兜底读故障：恢复后重放整批成功");
+    engine.stop();
+}
+
+// 同一条 GC 命令走真实 Raft 提交路径：引用点查持续失败（故障注入保持到显式释放）时，
+// 命令可被提交（commitIndex 前进）但不得推进 lastApplied；释放后同一日志被重放并追平。
+// 判别性：把失败当业务成功跳过会让 applied 越过该条；一次性故障配合自动重试则无法区分
+// "失败后未推进"与"重试后已成功"，因此这里使用保持型注入，不依赖单次重试时序。
+void testChunkGcV2ReferenceReadFailureBlocksRaftApply(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    fs::remove_all(pathRoot / "gc-v2-replay-raft");
+    sp::Config config = makeEngineConfig(pathRoot / "gc-v2-replay-raft");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "D4 Raft 读故障：引擎启动");
+    waitEngineLeader(engine, "D4 Raft 读故障");
+    MetaState *pMeta = metaStateForTest(engine);
+    (void)applyCommandForTest(engine, cmd::encodeEnableChunkGcV2());
+    (void)applyCommandForTest(engine, cmd::encodeEnableChunkRefIndexV2(1));
+    (void)applyCommandForTest(engine, cmd::encodeCompleteChunkRefBackfillV2(1));
+    check(pMeta->chunkRefIndexV2Ready(), "D4 Raft 读故障：索引点查已启用");
+    const std::string strA = sp::sha256Hex("gc-v2-raft-a");
+    const std::string strB = sp::sha256Hex("gc-v2-raft-b");
+    const std::string strDigestA = seedChunkRecordForGcTest(*pMeta, strA, {"node-1"});
+    const std::string strDigestB = seedChunkRecordForGcTest(*pMeta, strB, {"node-1"});
+    check(!strDigestA.empty() && !strDigestB.empty(), "D4 Raft 读故障：预置两个块");
+    const std::string strCommand =
+        cmd::encodeDeleteChunksV2({{strA, 1, strDigestA}, {strB, 1, strDigestB}},
+                                  1780007100000);
+    // 先让本任期 no-op 提交并施加，建立 commit>0 且 applied==commit 的稳定基线。
+    // 停掉引擎后台维护，避免测试期间有其它提交把 applied 推过基线、掩盖目标命令的失败。
+    for (int nWaited = 0; nWaited < 500 && raftCommitIndexForTest(engine) == 0; ++nWaited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (int nWaited = 0;
+         nWaited < 500 && raftAppliedIndexForTest(engine) < raftCommitIndexForTest(engine);
+         ++nWaited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(raftCommitIndexForTest(engine) > 0 &&
+              raftAppliedIndexForTest(engine) == raftCommitIndexForTest(engine),
+          "D4 Raft 读故障：基线 applied == commit 且已越过本任期 no-op");
+    stopEngineBackgroundForTest(engine);
+    check(raftApplyCommittedForTest(engine), "D4 Raft 读故障：停后台后追平残余已提交条目");
+    const uint64_t u64AppliedBefore = raftAppliedIndexForTest(engine);
+    const uint64_t u64CommitBefore = raftCommitIndexForTest(engine);
+    check(u64AppliedBefore == u64CommitBefore, "D4 Raft 读故障：停后台后 applied == commit");
+    // 保持型注入：直到显式清零前，每次引用点查都失败。
+    pMeta->setFailPrefixChecksForTest(true);
+    const auto optResult = commitForTest(engine, strCommand);
+    check(!optResult.has_value(),
+          "D4 Raft 读故障：施加失败，提交等待超时且不返回业务成功");
+    for (int nWaited = 0;
+         nWaited < 500 && raftCommitIndexForTest(engine) <= u64CommitBefore; ++nWaited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(raftCommitIndexForTest(engine) > u64CommitBefore,
+          "D4 Raft 读故障：命令已提交（commitIndex 前进）");
+    const uint64_t u64AppliedAfter = raftAppliedIndexForTest(engine);
+    check(u64AppliedAfter == u64AppliedBefore,
+          "D4 Raft 读故障：失败命令未推进 lastApplied（before=" +
+              std::to_string(u64AppliedBefore) + " after=" + std::to_string(u64AppliedAfter) +
+              " commit=" + std::to_string(raftCommitIndexForTest(engine)) + " result=" +
+              (optResult.has_value() ? *optResult : std::string("<none>")) + "）");
+    check(pMeta->getChunk(strA).has_value() && pMeta->getChunk(strB).has_value() &&
+              !pMeta->getChunkGc(strA).has_value() &&
+              !pMeta->getChunkGcPending(strA, 1).has_value() &&
+              pMeta->chunkMaxGcGeneration(strA) == 0,
+          "D4 Raft 读故障：已提交未施加期间没有墓碑/任务/水位写入");
+    // 释放注入：手动驱动一次已提交日志的重放（后台 ticker 已停，避免自动重试时序）。
+    pMeta->setFailPrefixChecksForTest(false);
+    check(raftApplyCommittedForTest(engine),
+          "D4 Raft 读故障：恢复后重放已提交日志成功");
+    check(raftAppliedIndexForTest(engine) == raftCommitIndexForTest(engine) &&
+              raftAppliedIndexForTest(engine) > u64AppliedBefore,
+          "D4 Raft 读故障：恢复后重放推进 lastApplied 并追平 commit");
+    check(!pMeta->getChunk(strA).has_value() && pMeta->getChunkGc(strA).has_value() &&
+              pMeta->getChunkGcPending(strA, 1).has_value() &&
+              pMeta->chunkMaxGcGeneration(strA) == 1,
+          "D4 Raft 读故障：重放后块删除、墓碑/任务/水位一致");
+    engine.stop();
+}
+
 int runEngineChunkGcV2UnitTests(const fs::path &pathRoot) {
     // B5-6.3-07（D4 第一波）：跨节点 GC 的键族、启用标记、四条 cv=3 命令与保留辅助函数。
     testChunkGcV2KeyAndTaskEncoding();
     testChunkGcV2FlagProtocol(pathRoot);
     testChunkGcV2DeleteMatrix(pathRoot);
     testChunkGcV2DeleteBadInputAndAtomicity(pathRoot);
+    testChunkGcV2ReferenceReadFailureDiscardsWholeCommand(pathRoot);
+    testChunkGcV2FallbackScanReadFailureDiscardsWholeCommand(pathRoot);
+    testChunkGcV2ReferenceReadFailureBlocksRaftApply(pathRoot);
     testChunkGcV2BackfillMatrix(pathRoot);
     testChunkGcV2CompleteMatrix(pathRoot);
     testChunkGcV2RetentionHelperWiring(pathRoot);

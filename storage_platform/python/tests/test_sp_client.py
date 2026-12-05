@@ -447,6 +447,80 @@ def test_package_download_full_and_partial_failure(fake_server, make_client, tmp
     assert not (path_out2 / ".sp_client" / "complete.json").exists()
 
 
+def test_package_overwrite_failure_invalidates_prior_complete_marker(fake_server, make_client,
+                                                                     tmp_path):
+    """覆盖下载 A→B 失败时不得保留 A 的整包完成标记。
+
+    缺陷形态：先完整下载 A，再向同一目录覆盖下载 B 且 B 的第二个文件 404。旧实现先
+    改写 B 的已成功文件、失败后仍留着 complete.json（声明 A 完整）——目录内容属于 B、
+    标注属于 A，却被下游当成 A。修复要求：在目录级锁下、第一条目标文件被改写前撤销
+    旧标记；部分失败既不声明 A 也不声明 B 完整。
+    """
+
+    client = make_client(fake_server)
+    by_a_raw, by_a_labels = _random_bytes(120), _random_bytes(40)
+    pkg_a, ver_a, _, _ = _publish_package(client, tmp_path, by_a_raw, by_a_labels)
+    path_out = tmp_path / "package"
+    client.download_package(pkg_a.str_package_id, ver_a.n_version, path_out)
+    path_marker = path_out / ".sp_client" / "complete.json"
+    assert path_marker.is_file()
+
+    # B 使用同一路径、不同内容；第二个 Blob 持续 404，制造“部分 A/部分 B”目录。
+    by_b_raw, by_b_labels = _random_bytes(120), _random_bytes(40)
+    pkg_b, ver_b, _, blob_b_labels = _publish_package(
+        client, tmp_path, by_b_raw, by_b_labels)
+    fake_server.state.add_failure(
+        "GET", rf"/v1/blobs/{blob_b_labels.str_blob_id}$", 404, n_times=10)
+
+    with pytest.raises(SpPackageDownloadError):
+        client.download_package(pkg_b.str_package_id, ver_b.n_version, path_out,
+                                b_overwrite=True)
+
+    # 旧 A 的完成标记必须在 B 的第一个文件改写前就消失；失败后也不得出现新标记。
+    assert not path_marker.exists(), "覆盖下载失败后仍保留旧的整包完成标记"
+    # 至少一个目标文件已被 B 改写，证明撤销发生在“第一条落盘”之前而非事后补救。
+    assert (path_out / "raw" / "session.mcap").read_bytes() == by_b_raw
+
+
+def test_package_overwrite_refuses_when_old_marker_cannot_be_invalidated(
+        fake_server, make_client, tmp_path, monkeypatch):
+    """撤销旧完成标记失败时必须中止，不能继续改写目标文件。
+
+    旧实现用尽力而为的 remove_file：unlink 失败被吞掉，随后仍覆盖文件，最终留下
+    “旧 A 标记 + 部分 B 内容”。这里强制 unlink complete.json 抛 EACCES，断言目录里
+    仍是完整 A，且没有任何 B 字节被写入。
+    """
+
+    client = make_client(fake_server)
+    by_a_raw, by_a_labels = _random_bytes(120), _random_bytes(40)
+    pkg_a, ver_a, _, _ = _publish_package(client, tmp_path, by_a_raw, by_a_labels)
+    path_out = tmp_path / "package"
+    client.download_package(pkg_a.str_package_id, ver_a.n_version, path_out)
+    path_marker = path_out / ".sp_client" / "complete.json"
+    by_marker_before = path_marker.read_bytes()
+
+    by_b_raw, by_b_labels = _random_bytes(120), _random_bytes(40)
+    pkg_b, ver_b, _, _ = _publish_package(client, tmp_path, by_b_raw, by_b_labels)
+
+    real_unlink = state_module.os.unlink
+
+    def _fail_marker_unlink(path, *v_args, **js_kwargs):
+        if str(path) == path_marker.name:
+            raise PermissionError(13, "forced unlink failure", str(path))
+        return real_unlink(path, *v_args, **js_kwargs)
+
+    monkeypatch.setattr(state_module.os, "unlink", _fail_marker_unlink)
+
+    with pytest.raises(SpLocalPathError):
+        client.download_package(pkg_b.str_package_id, ver_b.n_version, path_out,
+                                b_overwrite=True)
+
+    # 旧标记与旧字节都原样保留；B 的任何文件都没有落盘。
+    assert path_marker.read_bytes() == by_marker_before
+    assert (path_out / "raw" / "session.mcap").read_bytes() == by_a_raw
+    assert (path_out / "annotations" / "labels.jsonl").read_bytes() == by_a_labels
+
+
 def test_download_rejects_redirect(fake_server, make_client, tmp_path):
     by_data = _random_bytes(60)
     client = make_client(fake_server)

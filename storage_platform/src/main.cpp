@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -44,7 +45,13 @@
 #include "common/log.h"
 #include "http/server.h"
 
+#ifndef SP_SERVER_VERSION
+#define SP_SERVER_VERSION "0.1.0"
+#endif
+
 namespace {
+
+constexpr const char *kServerVersion = SP_SERVER_VERSION;
 
 std::atomic<bool> g_bStopping{false};
 // 信号自管道：handler 只做 signal-safe 的写；常规线程阻塞读它并调用 stop()。
@@ -1757,19 +1764,56 @@ int runBootstrap(int argc, char **argv) {
     return nCode;
 }
 
-// 进程入口：先分派引导与离线子命令，再装配并运行服务。
+void printUsage(std::FILE *fileOut) {
+    std::fprintf(
+        fileOut,
+        "用法: storage-server [--version | --help]\n"
+        "      storage-server <离线子命令> [参数...]\n"
+        "\n"
+        "无参数时按环境变量配置启动服务；信息参数与离线子命令在读取配置前处理。\n"
+        "离线子命令: bootstrap-*、inspect-state、migrate-state、rebuild-snapshot、\n"
+        "            repair-snapshot、audit-manifests、inspect-admin-queue、\n"
+        "            ack-admin-queue-failure\n");
+}
+
+// 进程入口：先分派信息参数与离线子命令，再装配并运行服务。
 int main(int argc, char **argv) {
-    // 引导与离线运维子命令在配置解析之前处理：它们不依赖监听端口、TLS 等运行配置。
-    // inspect-state 只读检测，migrate-state 迁移键空间，rebuild-snapshot 重建快照
-    // （情况 A/B），repair-snapshot 重建损坏快照的键（情况 D，默认 dry-run）。
+    // 信息参数与未知参数必须在配置解析、日志目录创建和实例锁之前处理：
+    // `storage-server --version` 只打印版本，不能因为“参数走正常启动分支”而创建
+    // raft/、meta/、instance.lock 或监听端口。
     if (argc >= 2) {
-        const std::string strSub = argv[1];
-        if (strSub.rfind("bootstrap-", 0) == 0 || strSub == "inspect-state" ||
-            strSub == "migrate-state" || strSub == "rebuild-snapshot" ||
-            strSub == "repair-snapshot" || strSub == "audit-manifests" ||
-            strSub == "inspect-admin-queue" || strSub == "ack-admin-queue-failure") {
+        const std::string strArg = argv[1];
+        if (strArg == "--version" || strArg == "-V") {
+            if (argc != 2) {
+                std::fprintf(stderr, "错误：--version 不接受额外参数。\n");
+                printUsage(stderr);
+                return 2;
+            }
+            std::printf("storage-server %s\n", kServerVersion);
+            return 0;
+        }
+        if (strArg == "--help" || strArg == "-h") {
+            if (argc != 2) {
+                std::fprintf(stderr, "错误：--help 不接受额外参数。\n");
+                printUsage(stderr);
+                return 2;
+            }
+            printUsage(stdout);
+            return 0;
+        }
+        // 引导与离线运维子命令在配置解析之前处理：它们不依赖监听端口、TLS 等运行配置。
+        // inspect-state 只读检测，migrate-state 迁移键空间，rebuild-snapshot 重建快照
+        // （情况 A/B），repair-snapshot 重建损坏快照的键（情况 D，默认 dry-run）。
+        if (strArg.rfind("bootstrap-", 0) == 0 || strArg == "inspect-state" ||
+            strArg == "migrate-state" || strArg == "rebuild-snapshot" ||
+            strArg == "repair-snapshot" || strArg == "audit-manifests" ||
+            strArg == "inspect-admin-queue" || strArg == "ack-admin-queue-failure") {
             return runBootstrap(argc, argv);
         }
+        // 其它任何参数都不是服务启动语义：直接按用法错误返回，绝不落入正常启动分支。
+        std::fprintf(stderr, "错误：未知参数 '%s'。\n", strArg.c_str());
+        printUsage(stderr);
+        return 2;
     }
     sp::Config config;
     try {

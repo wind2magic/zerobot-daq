@@ -16,7 +16,9 @@
    之后用同一条目构造 `ai_window_media.MaterializeRequest`，其中源版本必须使用
    `plan.preview_source_version`（预览生成时的源版本），而不是承载标注的
    `plan.source.version`。
-4. 物料化 -> `ai_task_window.build_task_window` -> 一次
+4. 物料化在父进程硬截止控制的子进程中执行（解码卡死可被终止/回收），结果经
+   `ai_media_ipc` 的 JSON 数据-only 文档回到父进程；随后
+   `ai_task_window.build_task_window` -> 一次
    `ai_worker_port.execute_prepared_window_with_receipt`。没有重试、协议回退、
    二次 begin/send、自动审批或额外提交；失败（包括网络不确定）立即返回有限
    typed 结果。调用方必须显式传入精确的 sender；本模块不构造 transport。
@@ -40,12 +42,16 @@ import os
 import re
 import secrets
 import stat
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 
 from . import ai_chat_completions_protocol as chat_protocol
+from . import ai_media_ipc as media_ipc
 from . import ai_preview_bundle as preview_bundle_lib
 from . import ai_prompts as prompts
 from . import ai_responses_protocol as protocol
@@ -54,6 +60,7 @@ from . import ai_task_window as task_window
 from . import ai_window_executor as executor
 from . import ai_window_media as media
 from . import ai_worker_port as worker_port
+from .sandbox import _kill_process_group, _reap, cleaned_child_env
 
 # 试点硬边界：只允许 Episode 起点 0–5 秒内的单窗口。
 k_pilot_window_start_us = 0
@@ -79,6 +86,17 @@ k_sample_period_us = 500_000
 k_max_image_edge = 480
 k_jpeg_quality = 84
 k_decode_timeout_ms = 30_000
+# 预览解码在独立子进程中执行：`cv2.VideoCapture.read()` 是不可中断的同步调用，
+# 同进程的协作式截止检查救不了卡在读取里的 Worker。父进程按“解码截止 + 启动宽限”
+# 终止整个子进程组并回收；子进程只做本地解码/编码，不拿凭据也不联网。
+k_media_process_grace_seconds = 5.0
+k_media_process_poll_seconds = 0.05
+k_max_media_result_bytes = 16 * 1024 * 1024
+# 三路质量回退阶梯的总预算：所有“缩图/降质”尝试共享一个单调截止，任何一次重试
+# 都不能重新获得完整解码时间。等于单次尝试的原硬截止（解码 + 进程宽限）。
+k_sync_materialize_budget_seconds = (
+    k_decode_timeout_ms / 1000.0 + k_media_process_grace_seconds)
+k_err_media_process = "ai_task_run_media_process_failed"
 k_max_output_frames = 10
 # 2 MiB 请求硬上限；由 executor 的 shared prepared builder 与 profile 同时执行。
 k_max_request_bytes = 2 * 1024 * 1024
@@ -907,16 +925,122 @@ def _manifest_file(entry: preview_bundle_lib.PinnedManifestEntry
     )
 
 
-def _materialize(plan: task_plan.ExecutionPlan,
-                 bundle: preview_bundle_lib.PreviewBundle,
-                 workspace: Path,
-                 *, production: bool = False) -> media.MaterializeResult:
-    """只使用索引与目标相机两条目；源版本必须是 preview_source_version。"""
+def _media_child_command(path_request: Path, path_result: Path) -> List[str]:
+    """构造隔离解码子进程命令；测试可替换为可控命令验证硬超时。"""
+    return [sys.executable, "-m", "sp_worker.ai_media_child",
+            str(path_request), str(path_result)]
+
+
+def _media_child_timeout_seconds(request: Any) -> float:
+    """父进程硬截止：子进程自身解码截止 + 进程启动/退出宽限。"""
+    return max(0.1, float(request.decode_timeout_ms) / 1000.0
+               + k_media_process_grace_seconds)
+
+
+def _run_isolated_media(method: str, request: Any, n_timeout_seconds: float,
+                        *, opt_v_cmd: Optional[Sequence[str]] = None,
+                        opt_work_dir: Optional[Path] = None) -> Any:
+    """在可强制终止的子进程中执行一次预览物料化。
+
+    Args:
+        method: `single` 或 `sync`，选择 `ai_window_media` 的入口。
+        request: `MaterializeRequest` 或 `SyncMaterializeRequest`。
+        n_timeout_seconds: 父进程硬截止（秒）；到期先 SIGTERM 进程组，宽限后 SIGKILL。
+        opt_v_cmd: 测试注入的替换命令；生产为 `ai_media_child` 模块入口。
+        opt_work_dir: 请求/结果文件的落盘目录；默认取 `request.work_root`。
+
+    Returns:
+        子进程反序列化后的 `MaterializeResult` / `SyncMaterializeResult`。
+
+    Raises:
+        media.AiWindowMediaError: 父进程硬截止命中（统一映射为解码超时 code）。
+        AiTaskRunError: 子进程异常退出、结果缺失/超限/类型不符，或子进程报告的稳定 code。
+
+    Note:
+        子进程只收到数据-only JSON 请求与结果路径，环境经 `cleaned_child_env` 清掉凭据；
+        它不持有平台会话、不构造 sender、不联网。结果文件按 owner-only、nofollow、
+        普通文件与大小上限读取，并只按 `ai_media_ipc` 的已知字段重建，不用 `pickle.load`
+        在父进程执行子进程可控的重建代码。超时/失败/中断时终止整个进程组并用 `_reap`
+        回收直接子进程，避免卡在 `cap.read()` 的孙进程继续占用 CPU；请求/结果及子进程
+        的 `.tmp` 中间文件都在 finally 中清理。
+    """
+    path_work = Path(opt_work_dir if opt_work_dir is not None else request.work_root)
+    str_tag = secrets.token_hex(16)
+    path_request = path_work / f".ai-media-request-{str_tag}.json"
+    path_result = path_work / f".ai-media-result-{str_tag}.json"
+    proc: Optional[subprocess.Popen] = None
+    n_pgid = 0
+    try:
+        try:
+            media_ipc.write_document(
+                str(path_request), media_ipc.encode_request(method, request))
+        except (OSError, TypeError, ValueError) as exc:
+            raise AiTaskRunError(k_err_media_process) from exc
+        v_cmd = list(opt_v_cmd) if opt_v_cmd is not None \
+            else _media_child_command(path_request, path_result)
+        try:
+            proc = subprocess.Popen(
+                v_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env=cleaned_child_env())
+        except OSError as exc:
+            raise AiTaskRunError(k_err_media_process) from exc
+        try:
+            n_pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError):
+            n_pgid = proc.pid
+        tp_deadline = time.monotonic() + max(0.0, float(n_timeout_seconds))
+        while proc.poll() is None:
+            if time.monotonic() >= tp_deadline:
+                _kill_process_group(proc, n_pgid)
+                _reap(proc)
+                raise media.AiWindowMediaError(
+                    media.k_err_decode_timeout,
+                    "isolated preview decoder exceeded the hard deadline")
+            time.sleep(k_media_process_poll_seconds)
+        _reap(proc)
+        if proc.returncode != 0:
+            raise AiTaskRunError(k_err_media_process)
+        try:
+            payload = media_ipc.read_document(
+                str(path_result), k_max_media_result_bytes)
+        except Exception as exc:  # 子进程产出的任何畸形文档都按本地预发送失败处理
+            raise AiTaskRunError(k_err_media_process) from exc
+        if not isinstance(payload, dict):
+            raise AiTaskRunError(k_err_media_process)
+        if not payload.get("ok"):
+            code = payload.get("code")
+            if isinstance(code, str) and code:
+                raise AiTaskRunError(code)
+            raise AiTaskRunError(k_err_media_process)
+        try:
+            return media_ipc.decode_result(payload.get("result"))
+        except Exception as exc:  # 只接受已知 schema/类型；任何异常都不得当成成功
+            raise AiTaskRunError(k_err_media_process) from exc
+    finally:
+        if proc is not None and proc.poll() is None:
+            # 被中断（KeyboardInterrupt、上层异常）时也必须在离开前终止并回收子进程。
+            _kill_process_group(proc, n_pgid or None)
+            _reap(proc)
+        for path_tmp in (path_request, path_result,
+                         Path(str(path_request) + ".tmp"),
+                         Path(str(path_result) + ".tmp")):
+            try:
+                path_tmp.unlink()
+            except OSError:
+                pass
+
+
+def _materialize_request(plan: task_plan.ExecutionPlan,
+                         bundle: preview_bundle_lib.PreviewBundle,
+                         workspace: Path, *, production: bool = False
+                         ) -> media.MaterializeRequest:
+    """构造单路物料化请求：只用索引与目标相机两条目，源版本为预览源版本。"""
     b_extended = bool(production and _is_extended_qc_plan(plan))
     n_max_frames = k_extended_max_output_frames if b_extended \
         else k_max_output_frames
     n_allow_tail_us = _nominal_camera_tail_us(plan, bundle) if b_extended else 0
-    result = media.materialize_preview_segment(media.MaterializeRequest(
+    return media.MaterializeRequest(
         work_root=workspace,
         manifest_files=(_manifest_file(bundle.index_entry),
                         _manifest_file(bundle.camera_entry)),
@@ -935,7 +1059,32 @@ def _materialize(plan: task_plan.ExecutionPlan,
         max_output_frames=n_max_frames,
         allow_camera_tail_us=n_allow_tail_us,
         decode_timeout_ms=k_decode_timeout_ms,
-    ))
+    )
+
+
+def _materialize(plan: task_plan.ExecutionPlan,
+                 bundle: preview_bundle_lib.PreviewBundle,
+                 workspace: Path,
+                 *, production: bool = False) -> media.MaterializeResult:
+    """同进程物料化（离线单测/诊断用）；生产入口走 `_materialize_isolated`。"""
+    result = media.materialize_preview_segment(
+        _materialize_request(plan, bundle, workspace, production=production))
+    if len(result.frames) > k_store_frame_guard:
+        _fail(k_err_capacity)
+    return result
+
+
+def _materialize_isolated(plan: task_plan.ExecutionPlan,
+                          bundle: preview_bundle_lib.PreviewBundle,
+                          workspace: Path, *, production: bool = False
+                          ) -> media.MaterializeResult:
+    """在受父进程硬截止控制的子进程中解码/编码单路窗口。"""
+    request = _materialize_request(plan, bundle, workspace, production=production)
+    result = _run_isolated_media(
+        "single", request, _media_child_timeout_seconds(request),
+        opt_work_dir=workspace)
+    if not isinstance(result, media.MaterializeResult):
+        _fail(k_err_media_process)
     if len(result.frames) > k_store_frame_guard:
         _fail(k_err_capacity)
     return result
@@ -991,6 +1140,41 @@ def _sync_materialize_settings() -> tuple[tuple[int, int], ...]:
     )
 
 
+def _sync_materialize_request(
+    plan: task_plan.ExecutionPlan,
+    bundle: SyncPreviewBundle,
+    workspace: Path,
+    *,
+    max_image_edge: int,
+    jpeg_quality: int,
+) -> media.SyncMaterializeRequest:
+    """构造三路同步物料化请求：只用索引 + 三个授权相机条目。"""
+    v_files = [_manifest_file(bundle.index_entry)]
+    v_files.extend(_manifest_file(entry) for entry in bundle.camera_entries)
+    return media.SyncMaterializeRequest(
+        work_root=workspace,
+        manifest_files=tuple(v_files),
+        episode_index=bundle.episode_index,
+        camera_keys=tuple(c.camera_key for c in plan.cameras),
+        window_start_us=plan.start_us,
+        window_end_us=plan.end_us,
+        segment_spans_us=tuple(
+            (segment.start_us, segment.end_us)
+            for segment in plan.qc_segments),
+        max_image_edge=max_image_edge,
+        jpeg_quality=jpeg_quality,
+        task_id=plan.task_id,
+        window_id=plan.window_id,
+        source_package_id=plan.source.package_id,
+        source_version=plan.preview_source_version,
+        raw_digest=plan.workspace_raw_digest,
+        max_triplets=k_sync_max_triplets,
+        pts_tolerance_us=k_sync_tolerance_us,
+        skew_tolerance_us=k_sync_tolerance_us,
+        decode_timeout_ms=k_decode_timeout_ms,
+    )
+
+
 def _materialize_sync(
     plan: task_plan.ExecutionPlan,
     bundle: SyncPreviewBundle,
@@ -999,32 +1183,48 @@ def _materialize_sync(
     max_image_edge: int,
     jpeg_quality: int,
 ) -> media.SyncMaterializeResult:
-    """只用索引 + 三个授权相机条目物料化整个 [0,duration) episode。"""
-    v_files = [_manifest_file(bundle.index_entry)]
-    v_files.extend(_manifest_file(entry) for entry in bundle.camera_entries)
+    """同进程同步物料化（离线单测/诊断用）；生产入口走隔离版本。"""
     result = media.materialize_sync_preview_segments(
-        media.SyncMaterializeRequest(
-            work_root=workspace,
-            manifest_files=tuple(v_files),
-            episode_index=bundle.episode_index,
-            camera_keys=tuple(c.camera_key for c in plan.cameras),
-            window_start_us=plan.start_us,
-            window_end_us=plan.end_us,
-            segment_spans_us=tuple(
-                (segment.start_us, segment.end_us)
-                for segment in plan.qc_segments),
-            max_image_edge=max_image_edge,
-            jpeg_quality=jpeg_quality,
-            task_id=plan.task_id,
-            window_id=plan.window_id,
-            source_package_id=plan.source.package_id,
-            source_version=plan.preview_source_version,
-            raw_digest=plan.workspace_raw_digest,
-            max_triplets=k_sync_max_triplets,
-            pts_tolerance_us=k_sync_tolerance_us,
-            skew_tolerance_us=k_sync_tolerance_us,
-            decode_timeout_ms=k_decode_timeout_ms,
-        ))
+        _sync_materialize_request(
+            plan, bundle, workspace,
+            max_image_edge=max_image_edge, jpeg_quality=jpeg_quality))
+    if len(result.frames) > k_sync_max_triplets * 3:
+        _fail(k_err_sync_capacity)
+    return result
+
+
+def _materialize_sync_isolated(
+    plan: task_plan.ExecutionPlan,
+    bundle: SyncPreviewBundle,
+    workspace: Path,
+    *,
+    max_image_edge: int,
+    jpeg_quality: int,
+    n_budget_seconds: Optional[float] = None,
+) -> media.SyncMaterializeResult:
+    """在受父进程硬截止控制的子进程中解码/编码三路同步窗口。
+
+    Args:
+        n_budget_seconds: 整个三路质量回退阶梯共享的剩余预算（秒）。给出时，本次
+            尝试的子进程内部截止与父进程硬截止都不得超过该值；耗尽由调用方在
+            进入下一次尝试前失败关闭，而不是每次重试重新获得完整预算。
+    """
+    request = _sync_materialize_request(
+        plan, bundle, workspace,
+        max_image_edge=max_image_edge, jpeg_quality=jpeg_quality)
+    n_hard_timeout = _media_child_timeout_seconds(request)
+    if n_budget_seconds is not None:
+        n_budget = max(0.0, float(n_budget_seconds))
+        n_hard_timeout = min(n_hard_timeout, n_budget)
+        request = replace(
+            request,
+            decode_timeout_ms=max(1, min(int(request.decode_timeout_ms),
+                                         int(n_budget * 1000.0))))
+    result = _run_isolated_media(
+        "sync", request, n_hard_timeout,
+        opt_work_dir=workspace)
+    if not isinstance(result, media.SyncMaterializeResult):
+        _fail(k_err_media_process)
     if len(result.frames) > k_sync_max_triplets * 3:
         _fail(k_err_sync_capacity)
     return result
@@ -1068,10 +1268,19 @@ def run_sync_task_once(
 
         built = None
         result = None
+        # 质量回退可重试，但解码预算只给一次：所有 attempt 共享同一个单调截止，
+        # 下一轮只能用剩余时间；耗尽即失败关闭，不重新获得完整预算。
+        tp_materialize_deadline = time.monotonic() + k_sync_materialize_budget_seconds
         for n_edge, n_quality in _sync_materialize_settings():
-            result = _materialize_sync(
+            n_budget = tp_materialize_deadline - time.monotonic()
+            if n_budget <= 0.0:
+                raise media.AiWindowMediaError(
+                    media.k_err_decode_timeout,
+                    "sync quality ladder exceeded the shared decode budget")
+            result = _materialize_sync_isolated(
                 plan, bundle, path_root,
-                max_image_edge=n_edge, jpeg_quality=n_quality)
+                max_image_edge=n_edge, jpeg_quality=n_quality,
+                n_budget_seconds=n_budget)
             frame_count = len(result.frames)
             evidence_times_us = {
                 frame.evidence_id: frame.sample_time_us
@@ -1185,7 +1394,8 @@ def run_task_once(
             _fail(k_err_invalid_input)
         profile = _profile(plan)
 
-        result = _materialize(plan, bundle, path_root, production=production)
+        result = _materialize_isolated(
+            plan, bundle, path_root, production=production)
         frame_count = len(result.frames)
         evidence_times_us = {
             frame.evidence_id: frame.source_time_us for frame in result.frames}
@@ -1256,6 +1466,7 @@ __all__ = [
     "k_err_download",
     "k_err_internal",
     "k_err_invalid_input",
+    "k_err_media_process",
     "k_err_lease",
     "k_err_lease_expired",
     "k_err_plan",

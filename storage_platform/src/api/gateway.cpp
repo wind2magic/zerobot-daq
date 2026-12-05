@@ -140,6 +140,20 @@ int queryInt(const RequestContext &ctxRequest, const std::string &strKey, int nF
     return static_cast<int>(u64Value);
 }
 
+// 读取无符号整数并先按业务上限校验，再做 int 转换。
+//
+// - 直接 static_cast<int>(requireUint64(...)) 会把超范围的 uint64 折成另一个有效整数
+//   （例如 2^32+1 变成 1），随后才做的业务检查就失去了意义。版本号/进度等 int 字段
+//   必须先按原类型校验上限，再转换。
+uint64_t requireUint64AtMost(const Json &jsObject, const std::string &strKey,
+                             const std::string &strWhat, uint64_t u64Max) {
+    const uint64_t u64Value = requireUint64(jsObject, strKey, strWhat);
+    if (u64Value > u64Max) {
+        throw err::invalidRequest(strWhat + "." + strKey + " 超出允许的取值范围");
+    }
+    return u64Value;
+}
+
 // 主动学习检查的严格查询参数：只允许固定五项，且每项恰好出现一次。
 // 复用 queryParams() 保留的重复键，不用 queryValue()（后者会静默取首值）。
 struct ActiveLearningInspectQuery {
@@ -2182,8 +2196,9 @@ bool EngineGateway::handlePackages(RequestContext &ctxRequest) {
         }
         respond(ctxRequest, m_upEngine->createVersion(
                                 strProject, pathParam(ctxRequest, "id"), strKey,
-                                static_cast<int>(requireUint64(jsBody, "expected_parent_version",
-                                                               "创建版本请求体")),
+                                static_cast<int>(requireUint64AtMost(
+                                    jsBody, "expected_parent_version", "创建版本请求体",
+                                    2147483647ULL)),
                                 optSource, jsBody.value("note", "")));
         return true;
     }
@@ -2253,7 +2268,10 @@ bool EngineGateway::handleConversions(RequestContext &ctxRequest) {
         }
         respond(ctxRequest, m_upEngine->createConversion(
                                 strProject, strKey, requireString(jsBody, "source_package_id", 32, "创建转换任务请求体"),
-                                static_cast<int>(requireUint64(jsBody, "source_version", "创建转换任务请求体")), requireString(jsBody, "converter", 128, "创建转换任务请求体"),
+                                static_cast<int>(requireUint64AtMost(
+                                    jsBody, "source_version", "创建转换任务请求体",
+                                    2147483647ULL)),
+                                requireString(jsBody, "converter", 128, "创建转换任务请求体"),
                                 jsParams));
         return true;
     }
@@ -2294,11 +2312,9 @@ bool EngineGateway::handleConversions(RequestContext &ctxRequest) {
     }
     if (strName == "POST /v1/conversions/{id}/heartbeat") {
         const Json jsBody = ctxRequest.parseBodyJson("心跳请求体");
-        const int nProgress = static_cast<int>(requireUint64(jsBody, "progress", "心跳请求体"));
-        // progress 取值 0..100，服务端必须校验。
-        if (nProgress > 100) {
-            throw err::invalidRequest("progress 必须在 0–100 之间");
-        }
+        // progress 取值 0..100：先按原类型校验，再缩窄为 int（否则 2^32+101 会变成 101）。
+        const int nProgress = static_cast<int>(requireUint64AtMost(
+            jsBody, "progress", "心跳请求体", 100ULL));
         respond(ctxRequest, m_upEngine->heartbeatConversion(
                                 strProject, pathParam(ctxRequest, "id"),
                                 requireString(jsBody, "worker_id", 128, "请求体"), nProgress));
@@ -2310,7 +2326,9 @@ bool EngineGateway::handleConversions(RequestContext &ctxRequest) {
                                 strProject, pathParam(ctxRequest, "id"),
                                 requireString(jsBody, "worker_id", 128, "请求体"),
                                 requireString(jsBody, "result_package_id", 32, "完成任务请求体"),
-                                static_cast<int>(requireUint64(jsBody, "result_version", "完成任务请求体")),
+                                static_cast<int>(requireUint64AtMost(
+                                    jsBody, "result_version", "完成任务请求体",
+                                    2147483647ULL)),
                                 jsBody.value("converter_version", "")));
         return true;
     }

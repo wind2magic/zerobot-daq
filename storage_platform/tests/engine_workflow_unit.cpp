@@ -8799,6 +8799,91 @@ int seedLateQualityTask(const fs::path &pathRoot, const std::string &strProject)
                           sp::dumpJson(jsFlow))}) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+// 训练冻结的 episode_map 两种形式必须走同一条唯一性规则：数组形式与对象形式在同一集
+// 出现第二个原始来源时都必须失败，不能按遍历顺序让最后一个覆盖前一个。新规则从生产写
+// 请求版本 kTrainingFreezeUniqueSourceCommandVersion 起生效；更旧日志保留原重放语义。
+// 判别性：只对数组做重复检查时，对象形式的随后覆盖会让歧义报告被固化成看似唯一的来源，
+// 冻结成功（断言失败）；去掉版本门控时，旧 cv7 对象形式命令会被新规则拒绝。
+void testTrainingFreezeRejectsAmbiguousEpisodeMap(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    WorkflowFixture fixture(pathRoot / "freeze-ambig");
+    const sp::Json jsSeed = seedTrainingSources(fixture);
+    const auto fnCommand = [&](uint64_t u64Cv, const std::string &strOperation,
+                               const std::string &strKey, const sp::Json &jsInput) {
+        sp::Json jsCommand = fixture.commandVersion(u64Cv, fixture.m_strUser,
+                                                    fixture.m_strSession, strOperation,
+                                                    strKey, jsInput);
+        if (u64Cv >= cmd::kQualityWorkflowSafetyCommandVersion) {
+            jsCommand["quality_interpretation_version"] = uint64_t{2};
+        }
+        return jsCommand;
+    };
+    const auto fnFreeze = [&](const std::string &strKey, const sp::Json &jsSeedIn,
+                              uint64_t u64FreezeCv) {
+        // 创建草稿仍走普通写版本；只有 snapshot-freeze 使用 cv40 的唯一来源边界。
+        const uint64_t u64CreateCv = u64FreezeCv >= cmd::kTrainingFreezeUniqueSourceCommandVersion
+                                         ? cmd::kQualityWorkflowWriteCommandVersion
+                                         : u64FreezeCv;
+        const sp::Json jsCreated =
+            fixture.apply(fnCommand(u64CreateCv, "snapshot-create", "create-" + strKey,
+                                    {{"members", jsSeedIn["members"]}}));
+        check(jsCreated.value("ok", false), "冻结歧义映射：创建草稿 " + strKey);
+        const std::string strId = jsCreated.at("response").at("snapshot_id").get<std::string>();
+        sp::Json jsFreeze = fnCommand(u64FreezeCv, "snapshot-freeze", "freeze-" + strKey,
+                                      {{"snapshot_id", strId}, {"expected_revision", 1}});
+        jsFreeze["evidence_blobs"] = jsSeedIn["evidence_blobs"];
+        return fixture.apply(jsFreeze);
+    };
+    // 替换转换报告的 episode_map，并同步对象摘要：冻结会复核命令携带的证据正文与
+    // 已提交对象摘要一致，只改正文会让命令在映射判定之前以 source_unavailable 失败。
+    const auto fnReplaceMap = [&](sp::Json &jsSeedIn, const sp::Json &jsEpisodeMap) {
+        sp::Json jsReport = sp::parseJsonStrict(
+            jsSeedIn["evidence_blobs"]["conversion-0"].get<std::string>(), "conversion report");
+        jsReport["provenance"]["episode_map"] = jsEpisodeMap;
+        const std::string strBody = sp::dumpJson(jsReport);
+        jsSeedIn["evidence_blobs"]["conversion-0"] = strBody;
+        const auto optObject = fixture.m_pMeta->getObject("conversion-0");
+        check(optObject.has_value(), "冻结歧义映射：转换报告对象存在");
+        ObjectRecord object = *optObject;
+        object.m_u64Size = strBody.size();
+        object.m_strSha256 = sp::sha256Hex(strBody);
+        check(fixture.m_pMeta->putObject(object), "冻结歧义映射：同步转换报告对象摘要");
+    };
+
+    // 对象形式：两个键都映射到第 0 集。
+    sp::Json jsObjectSeed = jsSeed;
+    fnReplaceMap(jsObjectSeed, sp::Json::object({{"a.hdf5", 0}, {"episode.hdf5", 0}}));
+    const sp::Json jsObject =
+        fnFreeze("ambig-object", jsObjectSeed, cmd::kTrainingFreezeUniqueSourceCommandVersion);
+    check(!jsObject.value("ok", true) &&
+              jsObject.value("code", std::string()) == "training_ineligible" &&
+              jsObject.value("message", std::string()).find("多个原始来源映射") !=
+                  std::string::npos,
+          "冻结歧义映射：对象形式同集两来源 -> training_ineligible（不覆盖）");
+
+    // 数组形式：同一集有两条映射。
+    sp::Json jsArraySeed = jsSeed;
+    fnReplaceMap(jsArraySeed,
+                 sp::Json::array({{{"episode_index", 0}, {"path", "a.hdf5"}},
+                                  {{"episode_index", 0}, {"path", "episode.hdf5"}}}));
+    const sp::Json jsArray =
+        fnFreeze("ambig-array", jsArraySeed, cmd::kTrainingFreezeUniqueSourceCommandVersion);
+    check(!jsArray.value("ok", true) &&
+              jsArray.value("code", std::string()) == "training_ineligible" &&
+              jsArray.value("message", std::string()).find("多个原始来源映射") !=
+                  std::string::npos,
+          "冻结歧义映射：数组形式同集两来源 -> training_ineligible（与对象形式同规则）");
+
+    // 版本保留：cv7 的旧对象形式仍按历史"逐次覆盖"语义重放（最后一个 episode.hdf5
+    // 与原始清单匹配，冻结成功）。数组用例刚改过同一个转换报告对象，这里重新同步回
+    // 对象形式正文，避免摘要不符在映射判定之前失败。
+    fnReplaceMap(jsObjectSeed,
+                 sp::Json::object({{"a.hdf5", 0}, {"episode.hdf5", 0}}));
+    const sp::Json jsLegacy = fnFreeze("ambig-legacy-object", jsObjectSeed, 7);
+    check(jsLegacy.value("ok", false),
+          "冻结歧义映射：cv7 旧对象形式保留历史覆盖语义（版本门控不改变旧日志）");
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--seed-late-quality-task") {
         return seedLateQualityTask(argv[2], argv[3]);
@@ -8812,6 +8897,7 @@ int main(int argc, char **argv) {
     fs::remove_all(pathRoot / "stale-result");
     fs::remove_all(pathRoot / "freeze-atomic");
     fs::remove_all(pathRoot / "freeze-curves");
+    fs::remove_all(pathRoot / "freeze-ambig");
     fs::remove_all(pathRoot / "authorization-order");
     fs::remove_all(pathRoot / "review-guards");
     fs::remove_all(pathRoot / "config-recovery");
@@ -8848,6 +8934,7 @@ int main(int argc, char **argv) {
     testWorkflowLateTaskDoesNotOverwriteCurrentRound(pathRoot);
     testTrainingFreezeAndPurgeBatchAtomicity(pathRoot);
     testTrainingFreezeCurvesEvidenceIsolation(pathRoot);
+    testTrainingFreezeRejectsAmbiguousEpisodeMap(pathRoot);
     testRequestAuthorizationChangesBeforeApply(pathRoot);
     testWorkflowReviewDecisionsAndGuards(pathRoot);
     testQualityConfigValidationAndRecovery(pathRoot);

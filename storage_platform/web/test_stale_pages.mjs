@@ -829,6 +829,120 @@ async function testTrainingFreezeFailureKeepsSelection() {
   check(pageText(tree).includes("当前草稿") && pageText(tree).includes("已退回修改"), "保留服务器草稿并逐集显示阻断原因");
 }
 
+async function testTrainingDraftSelectionIndependentFromFilters() {
+  console.log("训练草稿：打开/冻结保留草稿来源条件，不被当前列表筛选改写");
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React, null);
+  const { TrainingPage } = load("pages/Training.tsx");
+  const member = { package_id: "d".repeat(32), episode_index: 2 };
+  const jsSnapshot = {
+    snapshot_id: "snap-open", name: "原始草稿", state: "DRAFT", revision: 7,
+    members: [member], selection: { task_id: "saved-task", scene_id: "saved-scene" },
+    delivery_status: "ACTIVE", withdrawals: [],
+  };
+  const vQuality = [];
+  const vUpdates = [];
+  const vFreezes = [];
+  const api = {
+    scopeId: "training-project", hasPermission: () => true,
+    listQuality: async (jsQuery) => {
+      vQuality.push(jsQuery);
+      return { enabled: true, counts: {}, next_cursor: null,
+        items: [{ ...member, state: "APPROVED", round: 1, training: { eligible: true, reasons: [] } }] };
+    },
+    listSnapshots: async () => ({ items: [jsSnapshot] }),
+    getSnapshot: async () => jsSnapshot,
+    createSnapshot: async (jsInput) => ({ ...jsInput, snapshot_id: "new", state: "DRAFT", revision: 1 }),
+    snapshotAction: async (_strId, strAction, jsPayload) => {
+      if (strAction === "update") vUpdates.push(jsPayload);
+      if (strAction === "freeze") vFreezes.push(jsPayload);
+      return { ...jsSnapshot, state: strAction === "freeze" ? "FROZEN" : "DRAFT",
+        revision: 8, selection: jsSnapshot.selection };
+    },
+  };
+  const props = { api, onOpen() {} };
+  let tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  const fnInputs = () => nodeByName(tree, "input").filter((el) => el.props.type !== "checkbox");
+  // 在“可选数据”页把可见筛选改成与草稿保存条件不同的值。
+  fnInputs()[0].props.onChange({ target: { value: "visible-task" } });
+  tree = render(TrainingPage, runtime, props); await settle();
+  check(fnInputs()[0].props.value === "visible-task", "列表筛选已改为可见值");
+  // 切到草稿页并打开已保存的草稿。
+  nodeByName(tree, "button").find((el) => pageText(el) === "选数草稿").props.onClick();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  const elOpen = nodeByName(tree, "button").find((el) => pageText(el) === "打开");
+  check(elOpen !== undefined, "草稿列表出现打开入口");
+  elOpen.props.onClick(); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  // 切回可选数据页确认可见筛选没被草稿打开覆盖。
+  nodeByName(tree, "button").find((el) => pageText(el) === "可选数据").props.onClick();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  check(fnInputs()[0].props.value === "visible-task", "打开草稿不覆盖当前可见列表筛选");
+  // 直接冻结：不得因筛选差异把草稿选择条件改写成可见筛选。
+  const elFreeze = nodeByName(tree, "button").find((el) => pageText(el) === "冻结交付清单");
+  elFreeze.props.onClick(); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  check(vUpdates.length === 0, "打开后未因列表筛选差异触发草稿更新");
+  check(vFreezes.length === 1 && vFreezes[0].expected_revision === 7, "以打开的草稿修订号冻结");
+  check(vQuality.every((q) => q.task_id === undefined || q.task_id === "visible-task"),
+    "列表查询仍使用当前可见筛选");
+}
+
+async function testTrainingDirtySaveKeepsDraftSelection() {
+  console.log("训练草稿：修改后保存沿用已恢复的来源条件，不写回可见筛选");
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React, null);
+  const { TrainingPage } = load("pages/Training.tsx");
+  const member = { package_id: "e".repeat(32), episode_index: 3 };
+  const jsSnapshot = {
+    snapshot_id: "snap-2", name: "草稿二", state: "DRAFT", revision: 5,
+    members: [member], selection: { task_id: "saved" }, delivery_status: "ACTIVE",
+  };
+  const vUpdates = [];
+  const api = {
+    scopeId: "training-project", hasPermission: () => true,
+    listQuality: async () => ({ enabled: true, counts: {}, next_cursor: null,
+      items: [{ ...member, state: "APPROVED", round: 1, training: { eligible: true, reasons: [] } }] }),
+    listSnapshots: async () => ({ items: [jsSnapshot] }),
+    getSnapshot: async () => jsSnapshot,
+    createSnapshot: async (jsInput) => ({ ...jsInput, snapshot_id: "new", state: "DRAFT", revision: 1 }),
+    snapshotAction: async (_strId, strAction, jsPayload) => {
+      if (strAction === "update") vUpdates.push(jsPayload);
+      return { ...jsSnapshot, ...jsPayload, revision: jsSnapshot.revision + 1 };
+    },
+  };
+  const props = { api, onOpen() {} };
+  let tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  const fnInputs = () => nodeByName(tree, "input").filter((el) => el.props.type !== "checkbox");
+  // 可见筛选与草稿保存条件不同。
+  fnInputs()[0].props.onChange({ target: { value: "visible-other" } });
+  tree = render(TrainingPage, runtime, props); await settle();
+  nodeByName(tree, "button").find((el) => pageText(el) === "选数草稿").props.onClick();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  nodeByName(tree, "button").find((el) => pageText(el) === "打开").props.onClick(); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  const elName = fnInputs().find((el) => el.props.value === "草稿二");
+  check(elName !== undefined, "名称输入已恢复");
+  elName.props.onChange({ target: { value: "草稿二改名" } });
+  tree = render(TrainingPage, runtime, props); await settle();
+  nodeByName(tree, "button").find((el) => pageText(el) === "保存选数草稿").props.onClick();
+  await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  tree = render(TrainingPage, runtime, props); await settle();
+  check(vUpdates.length === 1, "修改名称后保存发出一次更新");
+  check(JSON.stringify(vUpdates[0].selection) === '{"task_id":"saved"}',
+    "保存沿用草稿恢复的来源条件，而不是可见筛选");
+  check(vUpdates[0].name === "草稿二改名", "名称修改被保存");
+}
+
 async function testUserGrantsLoadingAndPagination() {
   console.log("用户授权：读取完成前禁止保存，并支持游标翻页");
   const { React, runtime } = createHooks();
@@ -1900,6 +2014,8 @@ await testInlineIdFirstSeenOnLaterPage();
 await testNotRetryableHidesActions();
 await testQualityReworkAndLateResponse();
 await testTrainingFreezeFailureKeepsSelection();
+await testTrainingDraftSelectionIndependentFromFilters();
+await testTrainingDirtySaveKeepsDraftSelection();
 await testUserGrantsLoadingAndPagination();
 if (nFailed > 0) {
   console.error(`\n切换会话的迟到响应隔离测试：${nFailed} 项失败`);

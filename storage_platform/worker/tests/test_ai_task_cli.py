@@ -31,6 +31,7 @@ from sp_worker import ai_task_cli as cli
 from sp_worker import ai_task_plan as task_plan
 from sp_worker import ai_task_run as task_run
 from sp_worker import ai_window_executor as executor
+from sp_worker import ai_window_media as media
 from sp_worker import ai_worker_port as worker_port
 
 k_project = "b" * 32
@@ -965,6 +966,153 @@ def test_production_qc_stage_failure_reports_terminal_missing(
         "outcome": "MISSING",
         "error_code": "ai_missing_input",
     }]
+
+
+def test_production_qc_decode_timeout_reports_terminal_missing_once(
+        tmp_path: Path, monkeypatch) -> None:
+    """解码硬超时是安全预发送失败：按既有契约回报一次 MISSING，不发送模型请求。"""
+    plan = task_plan.parse_execution_snapshot(_production_qc_snapshot())
+    port = _RecordingPort()
+
+    def _stage(**kwargs):
+        return SimpleNamespace()
+
+    def _run(**kwargs):
+        return _task_result(media.k_err_decode_timeout,
+                            issued=False, received=False)
+
+    monkeypatch.setattr(task_run, "stage_preview_bundle", _stage)
+    monkeypatch.setattr(task_run, "run_task_once", _run)
+
+    rc, result, b_stop = cli._execute_claimed(
+        _claimed_args(tmp_path, production=True), client=object(),
+        data_dir=tmp_path, task_id=k_task, port=port,
+        grant=_claimed_grant(plan), n_claim_anchor_ns=0)
+
+    assert rc == 2
+    assert b_stop is False, "回报成功后常驻 QC 循环应继续"
+    assert result.outcome.code == media.k_err_decode_timeout
+    assert result.outcome.possibly_sent is False
+    assert result.provider_call_issued is False
+    assert port.calls == [{
+        "window_id": plan.window_id,
+        "call_key": port.calls[0]["call_key"],
+        "outcome": "MISSING",
+        "error_code": "ai_missing_input",
+    }], "解码超时必须以既有安全预发送契约回报一次 MISSING"
+
+
+def test_production_qc_decode_timeout_report_failure_stops_serve(
+        tmp_path: Path, monkeypatch) -> None:
+    """MISSING 回报失败时 fail-closed：不得继续处理下一个任务。"""
+    plan = task_plan.parse_execution_snapshot(_production_qc_snapshot())
+
+    class _FailingPort:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def record_result(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            raise worker_port.AiWorkerPortError(
+                worker_port.k_err_result_ambiguous, status=0,
+                possibly_applied=True)
+
+    port = _FailingPort()
+
+    def _stage(**kwargs):
+        return SimpleNamespace()
+
+    def _run(**kwargs):
+        return _task_result(media.k_err_decode_timeout,
+                            issued=False, received=False)
+
+    monkeypatch.setattr(task_run, "stage_preview_bundle", _stage)
+    monkeypatch.setattr(task_run, "run_task_once", _run)
+
+    rc, result, b_stop = cli._execute_claimed(
+        _claimed_args(tmp_path, production=True), client=object(),
+        data_dir=tmp_path, task_id=k_task, port=port,
+        grant=_claimed_grant(plan), n_claim_anchor_ns=0)
+
+    assert rc == 2
+    assert result.outcome.code == media.k_err_decode_timeout
+    assert len(port.calls) == 1, "只允许尝试回报一次，不得重试"
+    assert b_stop is True, "回报未确认时必须停止，避免静默丢任务"
+
+
+def test_serve_qc_continues_with_next_task_after_acknowledged_timeout(
+        tmp_path: Path, monkeypatch) -> None:
+    """一个任务解码超时后，常驻循环必须继续领取并执行下一个任务。"""
+    task_a = "1" * 32
+    task_b = "2" * 32
+    polls = [cli.QueuePoll(task_id=task_a), cli.QueuePoll(task_id=task_b),
+             cli.QueuePoll(exhausted=True)]
+    executed: list = []
+
+    def _fake_poll(client, scope, after, *, origin, production=False,
+                   claim_schema=None):
+        return polls.pop(0)
+
+    def _fake_claim(client, scope, task_id, *, origin, production=False,
+                    claim_schema_version=2):
+        return object(), SimpleNamespace(
+            plan=SimpleNamespace(task_kind=task_plan.k_task_qc)), 0
+
+    def _fake_execute(args, *, client, data_dir, task_id, port, grant,
+                      n_claim_anchor_ns, label="one-shot"):
+        executed.append(task_id)
+        if task_id == task_a:
+            return 2, _task_result(media.k_err_decode_timeout,
+                                   issued=False, received=False), False
+        return 0, _task_result(None, success=True), False
+
+    monkeypatch.setattr(cli, "_poll_next_qc", _fake_poll)
+    monkeypatch.setattr(cli, "_claim_exact_task", _fake_claim)
+    monkeypatch.setattr(cli, "_execute_claimed", _fake_execute)
+    args = _serve_args(tmp_path)
+    args.serve_qc_max_polls = 3
+
+    rc = cli._run_serve_qc(args, client=object(), scope=_scope(),
+                           origin=k_origin, data_dir=tmp_path)
+
+    assert rc == 0
+    assert executed == [task_a, task_b], "超时任务之后的下一任务未执行"
+
+
+def test_serve_qc_stops_when_timeout_report_not_acknowledged(
+        tmp_path: Path, monkeypatch) -> None:
+    """超时回报未确认时不得越过该任务继续领取下一个。"""
+    task_a = "1" * 32
+    task_b = "2" * 32
+    polls = [cli.QueuePoll(task_id=task_a), cli.QueuePoll(task_id=task_b)]
+    executed: list = []
+
+    def _fake_poll(client, scope, after, *, origin, production=False,
+                   claim_schema=None):
+        return polls.pop(0)
+
+    def _fake_claim(client, scope, task_id, *, origin, production=False,
+                    claim_schema_version=2):
+        return object(), SimpleNamespace(
+            plan=SimpleNamespace(task_kind=task_plan.k_task_qc)), 0
+
+    def _fake_execute(args, *, client, data_dir, task_id, port, grant,
+                      n_claim_anchor_ns, label="one-shot"):
+        executed.append(task_id)
+        return 2, _task_result(media.k_err_decode_timeout,
+                               issued=False, received=False), True
+
+    monkeypatch.setattr(cli, "_poll_next_qc", _fake_poll)
+    monkeypatch.setattr(cli, "_claim_exact_task", _fake_claim)
+    monkeypatch.setattr(cli, "_execute_claimed", _fake_execute)
+    args = _serve_args(tmp_path)
+    args.serve_qc_max_polls = 3
+
+    rc = cli._run_serve_qc(args, client=object(), scope=_scope(),
+                           origin=k_origin, data_dir=tmp_path)
+
+    assert rc == 2
+    assert executed == [task_a], "回报未确认时必须停止，不得继续下一个任务"
 
 
 @pytest.mark.parametrize("code", [

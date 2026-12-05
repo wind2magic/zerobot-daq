@@ -29,7 +29,7 @@ from sp_client.manifest import build_manifest  # noqa: E402
 from sp_worker.api import TaskApiError, TaskClient  # noqa: E402
 from sp_worker.converters import (Converter, ConverterError,  # noqa: E402
                                   _REGISTRY, _find_carry_source)
-from sp_worker.runner import WorkerRunner, _file_sha256  # noqa: E402
+from sp_worker.runner import WorkerAborted, WorkerRunner, _file_sha256  # noqa: E402
 
 k_project = "p" * 32
 k_token = "test-token"
@@ -259,6 +259,37 @@ def test_runner_proactively_refreshes_short_session():
     assert runner.m_str_token == "fresh-token"
 
 
+def test_long_convert_timeout_does_not_relogin_on_every_idle_poll():
+    """长转换超时不能把“会话覆盖整段任务”当成空闲轮询的续期阈值。
+
+    转换超时 3600s、会话估计寿命 3600s 时，旧逻辑每轮都要求 3720s，连续三次检查会
+    触发三次登录。主动阈值必须封顶；长任务中途的会话过期由 401 续期路径兜底。
+    """
+    n_calls = {"n": 0}
+
+    def fn_refresh() -> str:
+        n_calls["n"] += 1
+        return f"fresh-{n_calls['n']}"
+
+    runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project,
+                          fn_refresh_session=fn_refresh,
+                          n_convert_timeout_seconds=3600.0,
+                          n_session_seconds=3600.0)
+    n_threshold = runner._session_refresh_need_seconds()
+    assert n_threshold <= 600.0, n_threshold
+    assert n_threshold <= runner.m_n_session_seconds, n_threshold
+    for _ in range(3):
+        runner._refresh_session_if_needed(n_threshold)
+    assert n_calls["n"] == 0, "刚登录的会话在空闲轮询中不应被反复续期"
+
+    # 临近过期仍会主动续期一次；续期后重新从新会话起算。
+    runner.m_tp_session_issued = time.monotonic() - 3590.0
+    runner._refresh_session_if_needed(n_threshold)
+    assert n_calls["n"] == 1
+    runner._refresh_session_if_needed(n_threshold)
+    assert n_calls["n"] == 1, "续期成功后不得在同一轮继续登录"
+
+
 def test_runner_refresh_token_provider_returns_empty_without_callback():
     runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project)
     assert runner._refresh_token_for_client() == ""
@@ -367,9 +398,17 @@ def _claim(fake_server, str_task, str_worker="w-test"):
 
 
 def _lease_running(js_task, str_worker="w-test"):
+    """模拟真实 GET：只有 claim 时刻写入的绝对字段，没有新鲜相对剩余字段。"""
     n_now = int(time.time() * 1000)
     return {**js_task, "state": "RUNNING", "worker_id": str_worker,
             "server_now_ms": n_now, "lease_expires_ms": n_now + 600_000}
+
+
+def _seed_confirmed_lease(runner, n_seconds: float = 600.0) -> None:
+    """按“claim 响应刚确认”初始化本地单调截止（真实 Worker 的 claim 路径）。"""
+    runner.m_b_lease_known = True
+    runner.m_tp_last_ok = time.monotonic()
+    runner.m_n_lease_remaining_seconds = float(n_seconds)
 
 
 def _new_runner(fake_server):
@@ -519,14 +558,197 @@ def test_check_abort_on_expired_local_lease():
 
 
 def test_publish_lease_guard():
-    """发布 guard：租约剩余不足余量时拒绝。"""
+    """发布 guard：用已确认的单调截止，不拿 GET 的陈旧 server_now_ms 当剩余。"""
     runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project)
+    # GET 里的绝对字段是 claim/heartbeat 时刻的快照：没有本机确认截止时失败关闭。
     assert runner._lease_ok_for_publish(
-        {"lease_expires_ms": 1_000_000, "server_now_ms": 0}) is True
+        {"lease_expires_ms": 1_000_000, "server_now_ms": 0}) is False
     assert runner._lease_ok_for_publish(
         {"lease_expires_ms": 10_000, "server_now_ms": 0}) is False
-    # 旧服务端不给字段：不误伤。
-    assert runner._lease_ok_for_publish({}) is True
+    # 服务端新增的相对剩余字段可直接使用（30s 固定余量），但先扣掉请求往返耗时。
+    assert runner._lease_ok_for_publish({"lease_remaining_ms": 120_000}) is True
+    assert runner._lease_ok_for_publish({"lease_remaining_ms": 10_000}) is False
+    assert runner._lease_ok_for_publish(
+        {"lease_remaining_ms": 31_000}, n_elapsed_seconds=2.0) is False
+    # 既无新鲜相对字段也无已确认截止：无法证明剩余，按失败关闭处理。
+    assert runner._lease_ok_for_publish({}) is False
+
+
+def test_publish_lease_uses_confirmed_monotonic_deadline_not_stale_get():
+    """GET 的 server_now_ms 来自 claim 时，不能把授予时长当成当前剩余。
+
+    600s 租约在 claim 后已过 590s：GET 仍返回 claim 时刻的 server_now_ms，
+    `expires - server_now` 仍是 600s；本地确认的单调截止只剩约 10s，必须拒绝。
+    """
+    runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project)
+    runner.m_b_lease_known = True
+    runner.m_tp_last_ok = time.monotonic() - 590.0
+    runner.m_n_lease_remaining_seconds = 600.0
+    js_stale_get = {"lease_expires_ms": 1_000_000, "server_now_ms": 400_000}
+    assert runner._lease_ok_for_publish(js_stale_get) is False
+    # 刚续租：即使 GET 仍陈旧，也用本地确认截止放行。
+    runner.m_tp_last_ok = time.monotonic()
+    assert runner._lease_ok_for_publish(js_stale_get) is True
+
+
+def test_publish_gate_fails_closed_without_lease_metadata_and_never_heartbeats():
+    """旧响应只有任务身份、没有租约字段：拒绝发布且不得临时发心跳补续租。"""
+    runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project,
+                          str_worker_id="w-test")
+    runner.m_str_current_task = "a" * 32
+    v_heartbeats: list = []
+
+    class _Tasks:
+        def get_task(self, str_task_id):
+            return {"state": "RUNNING", "worker_id": "w-test"}
+
+        def heartbeat(self, *args, **kwargs):
+            v_heartbeats.append(args)
+            return {"cancel_requested": False,
+                    "server_now_ms": 1, "lease_expires_ms": 600_001}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    with pytest.raises(WorkerAborted, match="放弃发布"):
+        runner._assert_publish_lease()
+    assert v_heartbeats == [], "发布路径不得用临时心跳复活无租约字段的任务"
+
+
+def test_publish_gate_aborts_on_get_cancel_before_fresh_lease_success():
+    """GET 已明确 cancel_requested 时，剩余租约再充足也不得继续写。"""
+    runner = WorkerRunner("http://127.0.0.1:1", k_token, k_project,
+                          str_worker_id="w-test")
+    runner.m_str_current_task = "a" * 32
+
+    class _Tasks:
+        def get_task(self, str_task_id):
+            return {"state": "RUNNING", "worker_id": "w-test",
+                    "cancel_requested": True, "lease_remaining_ms": 600_000}
+
+        def heartbeat(self, *args, **kwargs):
+            raise AssertionError("已取消的任务不应再续租/发布")
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    with pytest.raises(WorkerAborted, match="取消"):
+        runner._assert_publish_lease()
+
+
+def test_publish_gate_expired_confirmed_lease_is_not_revived_by_heartbeat(
+        fake_server, client):
+    """GET 仍 RUNNING 但已确认租约过期，且心跳本可续租：不得发心跳、不得发布。"""
+    str_pkg, n_ver = _publish_raw_input(fake_server, client)
+    str_task = fake_server.state.add_task("nop-writer", str_pkg, n_ver)
+    _claim(fake_server, str_task)
+    runner = WorkerRunner(fake_server.endpoint, k_token, k_project,
+                          str_worker_id="w-test")
+    runner.m_str_current_task = str_task
+    n_now = int(time.time() * 1000)
+    v_heartbeats: list = []
+
+    class _Tasks:
+        def get_task(self, str_task_id):
+            # 服务端尚未清理：状态仍是 RUNNING，GET 也没有新的相对剩余字段。
+            return {"state": "RUNNING", "worker_id": "w-test",
+                    "server_now_ms": n_now, "lease_expires_ms": n_now + 600_000}
+
+        def heartbeat(self, *args, **kwargs):
+            v_heartbeats.append(args)
+            n_fresh = int(time.time() * 1000)
+            return {"cancel_requested": False, "server_now_ms": n_fresh,
+                    "lease_expires_ms": n_fresh + 600_000}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    # 已确认的 600s 租约在 700s 前开始：本地截止已经过期。
+    runner.m_b_lease_known = True
+    runner.m_tp_last_ok = time.monotonic() - 700.0
+    runner.m_n_lease_remaining_seconds = 600.0
+    with pytest.raises(WorkerAborted, match="已过期"):
+        runner._assert_publish_lease()
+    assert v_heartbeats == [], "过期租约不得通过临时心跳复活"
+
+    class _Client:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def create_package(self, **kwargs):
+            self.calls.append("create_package")
+            raise AssertionError("过期租约不得创建包")
+
+        def publish_version(self, *args, **kwargs):
+            self.calls.append("publish_version")
+            raise AssertionError("过期租约不得发布")
+
+    with pytest.raises(WorkerAborted, match="已过期"):
+        runner._publish_output(_Client(), _NopConverterWriter(), str_pkg, n_ver,
+                               _fake_info(), [], {})
+    assert v_heartbeats == [], "整个发布路径都不得临时续租"
+
+
+def test_publish_rechecks_lease_immediately_before_final_publish(fake_server, client):
+    """候选检索/建包/写 Manifest 之后、最终 publish 之前必须再次核对租约。"""
+    str_pkg, n_ver = _publish_raw_input(fake_server, client)
+    str_task = fake_server.state.add_task("nop-writer", str_pkg, n_ver)
+    _claim(fake_server, str_task)
+    runner = WorkerRunner(fake_server.endpoint, k_token, k_project,
+                          str_worker_id="w-test")
+
+    class _Tasks:
+        def get_task(self, str_task_id):
+            return _lease_running(fake_server.state.get_task(str_task))
+
+        def heartbeat(self, *args, **kwargs):
+            # 权威续租也只剩 0：模拟租约在写 Manifest 之后已经到期。
+            return {"cancel_requested": False,
+                    "server_now_ms": 1, "lease_expires_ms": 1}
+
+    runner.m_tasks = _Tasks()  # type: ignore[assignment]
+    n_calls = {"n": 0}
+
+    def _lease_ok(_js_task, **_kwargs):
+        n_calls["n"] += 1
+        return n_calls["n"] < 4  # 前三次通过，最终 publish 前的检查失败
+
+    runner._lease_ok_for_publish = _lease_ok  # type: ignore[method-assign]
+
+    class _Client:
+        def __init__(self, real):
+            self._real = real
+            self.published = False
+            self.manifest_set = False
+
+        def list_packages(self, **k):
+            return None
+
+        def create_package(self, **k):
+            return _real_pkg
+
+        def create_version(self, *a, **k):
+            return _real_ver
+
+        def set_manifest(self, *a, **k):
+            self.manifest_set = True
+            return _real_manifest
+
+        def publish_version(self, *a, **k):
+            self.published = True
+            return None
+
+    class _RealPkg:
+        str_package_id = "c" * 32
+
+    class _RealVer:
+        str_state = "DRAFT"
+        n_version = 1
+
+    class _RealManifest:
+        str_manifest_digest = "d" * 64
+
+    _real_pkg, _real_ver, _real_manifest = _RealPkg(), _RealVer(), _RealManifest()
+    fake_client = _Client(client)
+    with pytest.raises(WorkerAborted, match="租约剩余不足"):
+        runner._publish_output(fake_client, _NopConverterWriter(), str_pkg, n_ver,
+                               _fake_info(), [], {})
+    assert fake_client.manifest_set is True
+    assert fake_client.published is False, "最终 publish 前必须重新核对租约"
 
 
 # ================================================================ 4.1.7 内容摘要 + 复用
@@ -588,6 +810,7 @@ def test_publish_reuses_existing_output_by_source_without_byte_compare(fake_serv
 
     runner = WorkerRunner(fake_server.endpoint, k_token, k_project, str_worker_id="w-test")
     runner.m_str_current_task = str_task
+    _seed_confirmed_lease(runner)
     js_base = fake_server.state.get_task(str_task)
     js_running = _lease_running(js_base)
 
@@ -616,6 +839,8 @@ def test_create_version_published_is_reused(fake_server, client):
     str_task = fake_server.state.add_task("nop-writer", str_pkg, n_ver)
     _claim(fake_server, str_task)
     runner = WorkerRunner(fake_server.endpoint, k_token, k_project, str_worker_id="w-test")
+    runner.m_str_current_task = str_task
+    _seed_confirmed_lease(runner)
 
     # 构造一个 client：create_version 返回已发布版本；set_manifest 被调用即失败。
     class _Ver:
@@ -788,3 +1013,74 @@ def test_frame_time_ms_for_force_prefers_sensor_time_axis(tmp_path):
                                            "/force_sensor_100hz/time_ms")
     assert arr2[0] == 1_780_000_000_000.0
     assert arr2[0] > 1e12, "帧时间从 0 起算即为缺陷口径"
+
+
+def test_force_resample_uses_nearest_neighbor_for_single_frame():
+    """单帧也必须按时间轴取最近样本，而不是固定取第一行。"""
+    pytest.importorskip("numpy")
+    mod = _load_tools_module()
+    arr_values = np.array([[10.0], [20.0], [30.0]], dtype=np.float64)
+    arr_src_ms = np.array([0.0, 10.0, 20.0])
+    # 目标帧时间等于第二个样本 → 最近邻是第 2 行（20），不是第 1 行（10）。
+    arr_out = mod.resample_force_by_time(
+        arr_values, arr_src_ms, 1, 30.0, np.array([10.0]))
+    assert arr_out.shape == (1, 1)
+    assert float(arr_out[0, 0]) == 20.0
+
+
+def test_force_resample_uses_nearest_neighbor_for_equal_count():
+    """源/目标数量相等时也要比对时间轴，不能直接按下标返回。"""
+    pytest.importorskip("numpy")
+    mod = _load_tools_module()
+    arr_values = np.array([[10.0], [20.0], [30.0]], dtype=np.float64)
+    arr_src_ms = np.array([0.0, 10.0, 20.0])
+    # 目标时间轴整体后移一个采样周期：期望 [20, 30, 30]，而不是恒等 [10,20,30]。
+    arr_out = mod.resample_force_by_time(
+        arr_values, arr_src_ms, 3, 30.0, np.array([10.0, 20.0, 30.0]))
+    assert arr_out.reshape(-1).tolist() == [20.0, 30.0, 30.0]
+
+
+def test_force_resample_without_time_axis_keeps_index_fallback():
+    """只有完全没有时间轴时才允许索引退化：单帧取首样本、等数量按下标。"""
+    pytest.importorskip("numpy")
+    mod = _load_tools_module()
+    arr_values = np.array([[10.0], [20.0], [30.0]], dtype=np.float64)
+    arr_out = mod.resample_force_by_time(
+        arr_values, None, 1, 30.0, np.array([0.0]))
+    assert arr_out.reshape(-1).tolist() == [10.0]
+    arr_out_equal = mod.resample_force_by_time(
+        arr_values, None, 3, 30.0, np.arange(3, dtype=np.float64))
+    assert arr_out_equal.reshape(-1).tolist() == [10.0, 20.0, 30.0]
+    # 目标时间轴未声明时同样退回索引规则（源轴无从对到目标帧）。
+    arr_out_no_target = mod.resample_force_by_time(
+        arr_values, np.array([0.0, 10.0, 20.0]), 3, 30.0, None)
+    assert arr_out_no_target.reshape(-1).tolist() == [10.0, 20.0, 30.0]
+
+
+def test_force_resample_rejects_malformed_declared_axes():
+    """已声明但损坏的时间轴必须明确报错，不能静默退化成索引对齐。"""
+    pytest.importorskip("numpy")
+    mod = _load_tools_module()
+    arr_values = np.array([[10.0], [20.0], [30.0]], dtype=np.float64)
+    arr_src = np.array([0.0, 10.0, 20.0])
+    arr_target = np.array([0.0, 10.0, 20.0])
+    # 源轴长度与力数据不一致：真实错配，不能隐藏。
+    with pytest.raises(ValueError, match="力传感器时间轴长度"):
+        mod.resample_force_by_time(arr_values, np.array([0.0, 10.0]), 3, 30.0, arr_target)
+    # 源轴 NaN / Inf。
+    with pytest.raises(ValueError, match="非有限"):
+        mod.resample_force_by_time(arr_values, np.array([0.0, np.nan, 20.0]), 3, 30.0, arr_target)
+    with pytest.raises(ValueError, match="非有限"):
+        mod.resample_force_by_time(arr_values, np.array([0.0, np.inf, 20.0]), 3, 30.0, arr_target)
+    # 源轴不单调：searchsorted 会给出不可靠结果。
+    with pytest.raises(ValueError, match="单调"):
+        mod.resample_force_by_time(arr_values, np.array([0.0, 20.0, 10.0]), 3, 30.0, arr_target)
+    # 目标帧轴已声明但长度/有限性损坏。
+    with pytest.raises(ValueError, match="帧时间轴长度"):
+        mod.resample_force_by_time(arr_values, arr_src, 3, 30.0, np.array([0.0, 10.0]))
+    with pytest.raises(ValueError, match="非有限"):
+        mod.resample_force_by_time(arr_values, arr_src, 3, 30.0, np.array([0.0, np.nan, 20.0]))
+    # 有效但整体平移的目标轴仍按最近邻，而不是被上述校验误伤。
+    arr_shifted = mod.resample_force_by_time(
+        arr_values, arr_src, 3, 30.0, np.array([10.0, 20.0, 30.0]))
+    assert arr_shifted.reshape(-1).tolist() == [20.0, 30.0, 30.0]

@@ -1233,6 +1233,73 @@ EngineResult DistributedEngine::listPackages(const std::string &strProjectId,
     std::string strLastPackage;      // 最后**命中并收入本页**的包 ID（游标基准）
     int nCount = 0;
     bool bHasMore = false;
+    // 采集时间筛选按**时间点**比较，不按字符串：不同 UTC 偏移或小数秒的同一时刻必须等价。
+    //
+    // - 边界必须是 RFC 3339；非法边界是请求错误，不静默忽略（否则调用方以为已筛选）。
+    // - parseRfc3339 只把整秒放进 TimePoint，这里保留原文本的小数数字串并按数值比较：
+    //   不把小数秒加回 TimePoint，避免在 TimePoint::max 附近溢出，也不截断到固定位数。
+    struct CaptureInstant {
+        TimePoint m_tpSecond;
+        std::string m_strFraction;  // 去尾零后的十进制数字；空串表示 0
+    };
+    const auto fnParseInstant = [](const std::string &strText)
+        -> std::optional<CaptureInstant> {
+        const std::optional<TimePoint> optSecond = parseRfc3339(strText);
+        if (!optSecond.has_value()) {
+            return std::nullopt;
+        }
+        CaptureInstant instant;
+        instant.m_tpSecond = *optSecond;
+        if (strText.size() > 20 && strText[19] == '.') {
+            for (size_t nIndex = 20; nIndex < strText.size() && strText[nIndex] >= '0' &&
+                                      strText[nIndex] <= '9'; ++nIndex) {
+                instant.m_strFraction.push_back(strText[nIndex]);
+            }
+            while (!instant.m_strFraction.empty() && instant.m_strFraction.back() == '0') {
+                instant.m_strFraction.pop_back();
+            }
+        }
+        return instant;
+    };
+    // 同一秒内按小数数字串右补 '0' 比较，长度不同也按数值处理（0.5 == 0.50）。
+    const auto fnCompareInstant = [](const CaptureInstant &lhs, const CaptureInstant &rhs) {
+        if (lhs.m_tpSecond < rhs.m_tpSecond) {
+            return -1;
+        }
+        if (rhs.m_tpSecond < lhs.m_tpSecond) {
+            return 1;
+        }
+        const size_t nDigits = std::max(lhs.m_strFraction.size(), rhs.m_strFraction.size());
+        for (size_t nIndex = 0; nIndex < nDigits; ++nIndex) {
+            const char chLeft =
+                nIndex < lhs.m_strFraction.size() ? lhs.m_strFraction[nIndex] : '0';
+            const char chRight =
+                nIndex < rhs.m_strFraction.size() ? rhs.m_strFraction[nIndex] : '0';
+            if (chLeft < chRight) {
+                return -1;
+            }
+            if (chRight < chLeft) {
+                return 1;
+            }
+        }
+        return 0;
+    };
+    std::optional<CaptureInstant> optFrom;
+    if (query.m_optFrom.has_value()) {
+        optFrom = fnParseInstant(*query.m_optFrom);
+        if (!optFrom.has_value()) {
+            return {400, {{"error", {{"code", "invalid_request"},
+                                     {"message", "from 必须是 RFC 3339 时间"}}}}};
+        }
+    }
+    std::optional<CaptureInstant> optTo;
+    if (query.m_optTo.has_value()) {
+        optTo = fnParseInstant(*query.m_optTo);
+        if (!optTo.has_value()) {
+            return {400, {{"error", {{"code", "invalid_request"},
+                                     {"message", "to 必须是 RFC 3339 时间"}}}}};
+        }
+    }
     for (const auto &[strPackageId, strPackageJson] : vCandidates) {
         const PackageStore packageEntry = packageFromJson(strPackageJson);
         // 取满足过滤条件的最高已发布版本。
@@ -1263,11 +1330,19 @@ EngineResult DistributedEngine::listPackages(const std::string &strProjectId,
                 continue;
             }
             const std::string strCaptured = stringOrEmpty(jsMetadata, "captured_at");
-            if (query.m_optFrom.has_value() && strCaptured < *query.m_optFrom) {
-                continue;
-            }
-            if (query.m_optTo.has_value() && strCaptured >= *query.m_optTo) {
-                continue;
+            if (optFrom.has_value() || optTo.has_value()) {
+                // 无筛选时不解析，旧记录原样返回；有筛选时无法解析的记录不能证明落在
+                // 区间内，统一排除而不是用字符串碰巧比较。
+                const auto optCaptured = fnParseInstant(strCaptured);
+                if (!optCaptured.has_value()) {
+                    continue;
+                }
+                if (optFrom.has_value() && fnCompareInstant(*optCaptured, *optFrom) < 0) {
+                    continue;
+                }
+                if (optTo.has_value() && fnCompareInstant(*optCaptured, *optTo) >= 0) {
+                    continue;
+                }
             }
             bool bTagsMatch = true;
             for (const auto &[strKey, strValue] : query.m_mapTags) {

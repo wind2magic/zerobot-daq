@@ -409,6 +409,9 @@ endif()
 
 add_executable(storage-server src/main.cpp)
 target_link_libraries(storage-server PRIVATE sp_core)
+# `storage-server --version` 是停机记录的一部分（docs/backup-restore-procedure.md）；
+# 版本来自项目定义，避免源码里再维护一份会漂移的常量。
+target_compile_definitions(storage-server PRIVATE SP_SERVER_VERSION="${PROJECT_VERSION}")
 target_compile_options(storage-server PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror)
 if(SP_ENABLE_COVERAGE)
   target_compile_options(storage-server PRIVATE ${SP_COVERAGE_FLAGS})

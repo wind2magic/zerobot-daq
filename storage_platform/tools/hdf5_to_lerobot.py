@@ -158,7 +158,8 @@ def episode_frame_count(handle: h5py.File, v_cameras: Sequence[str]) -> int:
 
 
 def resample_force_by_time(arr_values: np.ndarray, arr_time_ms: Optional[np.ndarray],
-                           n_frames: int, f_fps: float, arr_frame_ms: np.ndarray) -> np.ndarray:
+                           n_frames: int, f_fps: float,
+                           arr_frame_ms: Optional[np.ndarray]) -> np.ndarray:
     """把 100 Hz 力数据按时间对齐到 n_frames 帧（最近邻）。
 
     `arr_frame_ms` 是**帧的真实时间戳（epoch 毫秒）**，由调用方按来源给出：
@@ -166,26 +167,49 @@ def resample_force_by_time(arr_values: np.ndarray, arr_time_ms: Optional[np.ndar
     `arr_src_ms[0] + arange(n_frames)*(1000/f_fps)` 从传感器时间轴起点外推。
     **不能**用从 0 开始的 `arange(n_frames)*(1000/f_fps)`——传感器时间是 epoch
     毫秒（约 1.78e12），`searchsorted` 会对所有帧都返回 0，实测 478 帧全对到同一行。
+    只要时间轴可用，即使只有 1 帧或源/目标数量相等也逐帧取最近邻（平局取靠前者，
+    首尾钳制）；只有完全没有时间轴时才退化为按下标/比例取样本。已声明的时间轴若
+    长度不符、含 NaN/Inf 或非单调，直接报错而不是静默按索引对齐（那会掩盖错配）。
     """
     n_source = int(arr_values.shape[0])
     if n_source == 0:
         raise ValueError("力数据为空")
-    if n_frames == 1:
-        return arr_values[:1].astype(np.float32)
-    if n_source == n_frames:
-        return arr_values.astype(np.float32)
-    if arr_time_ms is not None and arr_time_ms.shape[0] == n_source:
-        arr_src_ms = np.asarray(arr_time_ms, dtype=np.float64)
-        n_next = np.clip(np.searchsorted(arr_src_ms, arr_frame_ms), 0, n_source - 1)
-        n_prev = np.clip(n_next - 1, 0, n_source - 1)
-        b_take_prev = (np.abs(arr_src_ms[n_prev] - arr_frame_ms) <=
-                       np.abs(arr_src_ms[n_next] - arr_frame_ms))
-        n_index = np.where(b_take_prev, n_prev, n_next)
+    if n_frames <= 0:
+        raise ValueError("帧数必须为正")
+    # 只要时间轴可用，就必须按最近邻对齐：单帧、等数量也不能退化为“取第一帧/按下标”。
+    # 否则目标时间轴整体平移（例如起始相位不同）时，样本会被静默错配。
+    if arr_time_ms is None or arr_frame_ms is None:
+        # 没有可利用的时间轴：才退化为索引规则（单帧取首样本、等数量按下标、其余按比例）。
+        if n_frames == 1:
+            return arr_values[:1].astype(np.float32)
+        if n_source == n_frames:
+            return arr_values.astype(np.float32)
+        print("  [warn] 力数据缺少有效时间轴，按索引比例重采样 "
+              f"{n_source} → {n_frames}", file=sys.stderr)
+        f_scale = (n_source - 1) / (n_frames - 1) if n_frames > 1 else 0.0
+        n_index = np.clip(np.round(np.arange(n_frames) * f_scale).astype(int), 0, n_source - 1)
         return arr_values[n_index].astype(np.float32)
-    print(f"  [warn] 力数据无 {DEFAULT_FORCE_TIME_KEY}，按索引比例重采样 "
-          f"{n_source} → {n_frames}", file=sys.stderr)
-    f_scale = (n_source - 1) / (n_frames - 1) if n_frames > 1 else 0.0
-    n_index = np.clip(np.round(np.arange(n_frames) * f_scale).astype(int), 0, n_source - 1)
+    arr_src_ms = np.asarray(arr_time_ms, dtype=np.float64).reshape(-1)
+    if arr_src_ms.shape[0] != n_source:
+        # 长度不符说明时间轴与力数据不是同一条序列；静默退回索引会掩盖真实错配。
+        raise ValueError(
+            f"力传感器时间轴长度 {arr_src_ms.shape[0]} 与力数据 {n_source} 不一致")
+    if not np.all(np.isfinite(arr_src_ms)):
+        raise ValueError("力传感器时间轴含非有限值（NaN/Inf），无法可靠对齐")
+    if arr_src_ms.size > 1 and np.any(np.diff(arr_src_ms) < 0):
+        raise ValueError("力传感器时间轴不是单调非递减，无法可靠对齐")
+    arr_query_ms = np.asarray(arr_frame_ms, dtype=np.float64).reshape(-1)
+    if arr_query_ms.shape[0] != n_frames:
+        raise ValueError(
+            f"帧时间轴长度 {arr_query_ms.shape[0]} 与帧数 {n_frames} 不一致")
+    if not np.all(np.isfinite(arr_query_ms)):
+        raise ValueError("帧时间轴含非有限值（NaN/Inf），拒绝静默对齐")
+    n_next = np.clip(np.searchsorted(arr_src_ms, arr_query_ms), 0, n_source - 1)
+    n_prev = np.clip(n_next - 1, 0, n_source - 1)
+    # 平局取靠前者，边界钳制在首/末样本，保证同输入同输出。
+    b_take_prev = (np.abs(arr_src_ms[n_prev] - arr_query_ms) <=
+                   np.abs(arr_src_ms[n_next] - arr_query_ms))
+    n_index = np.where(b_take_prev, n_prev, n_next)
     return arr_values[n_index].astype(np.float32)
 
 

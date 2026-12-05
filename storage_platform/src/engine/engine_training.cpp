@@ -344,11 +344,42 @@ std::string DistributedEngine::applyTrainingWorkflow(const Json &jsCmd) {
                         if (jsConversion.is_null() || !jsConversion.value("provenance", Json::object()).value("lerobot_digest", Json()).is_string()) return fnFreezeFail("缺少完整的转换来源及数据摘要");
                         std::string strMappedPath;
                         const Json jsMapping = jsConversion.value("provenance", Json::object()).value("episode_map", jsConversion.value("episode_map", Json::array()));
-                        if (jsMapping.is_array()) for (const Json &jsMap : jsMapping) if (jsMap.is_object() && jsMap.value("episode_index", ~uint64_t{0}) == u64Episode) {
-                            if (!strMappedPath.empty()) return fnFreezeFail("同一集存在多个原始来源映射");
-                            strMappedPath = jsMap.value("path", "");
+                        // 版本边界：历史上对象形式是"后者覆盖前者"，直接改写会让旧日志的
+                        // 重放结果变化。生产写请求从 kTrainingFreezeUniqueSourceCommandVersion
+                        // 起才统一按唯一匹配裁决；更旧日志保留原执行路径。
+                        if (commandVersionOf(jsCmd) >= cmd::kTrainingFreezeUniqueSourceCommandVersion) {
+                            bool bMappingSeen = false;
+                            // 数组与对象两种 episode_map 形式共用同一条唯一性规则：同一集
+                            // 出现第二个来源就是有歧义，不能按遍历顺序让最后一个覆盖前面。
+                            const auto fnRecordMapping = [&](const std::string &strPath) {
+                                if (bMappingSeen) return false;
+                                bMappingSeen = true;
+                                strMappedPath = strPath;
+                                return true;
+                            };
+                            if (jsMapping.is_array()) {
+                                for (const Json &jsMap : jsMapping) {
+                                    if (jsMap.is_object() && jsMap.value("episode_index", ~uint64_t{0}) == u64Episode &&
+                                        !fnRecordMapping(jsMap.value("path", ""))) {
+                                        return fnFreezeFail("同一集存在多个原始来源映射");
+                                    }
+                                }
+                            } else if (jsMapping.is_object()) {
+                                for (auto iter = jsMapping.begin(); iter != jsMapping.end(); ++iter) {
+                                    if (iter.value() == u64Episode && !fnRecordMapping(iter.key())) {
+                                        return fnFreezeFail("同一集存在多个原始来源映射");
+                                    }
+                                }
+                            }
+                        } else {
+                            // 旧日志原样重放：数组形式保留历史"首个路径"判定，对象形式保留
+                            // 历史"逐次覆盖"语义。
+                            if (jsMapping.is_array()) for (const Json &jsMap : jsMapping) if (jsMap.is_object() && jsMap.value("episode_index", ~uint64_t{0}) == u64Episode) {
+                                if (!strMappedPath.empty()) return fnFreezeFail("同一集存在多个原始来源映射");
+                                strMappedPath = jsMap.value("path", "");
+                            }
+                            if (jsMapping.is_object()) for (auto iter = jsMapping.begin(); iter != jsMapping.end(); ++iter) if (iter.value() == u64Episode) strMappedPath = iter.key();
                         }
-                        if (jsMapping.is_object()) for (auto iter = jsMapping.begin(); iter != jsMapping.end(); ++iter) if (iter.value() == u64Episode) strMappedPath = iter.key();
                         std::string strHdf5;
                         std::string strHdf5Sha;
                         for (const Json &jsEntry : jsRaw["manifest"]["entries"]) {

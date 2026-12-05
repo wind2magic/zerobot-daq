@@ -258,6 +258,19 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         u64CommandVersion != cmd::kAnnotationRebindPreviewCommandVersion) {
         return haltApply(strOp, u64Index);
     }
+    // 切换项目存在性复核只接受精确 cv39；不得用旧 cv 解释新 op，也不得把新 op 当旧 op。
+    if (strOp == cmd::kSelectWebProjectV2 &&
+        u64CommandVersion != cmd::kSelectWebProjectV2CommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // cv40 训练冻结唯一来源协议只接受历史 op `quality_workflow` 的 `snapshot-freeze`
+    // 操作；其它 op/operation 不得借用该版本号施加。低 cv 历史 quality_workflow 命令
+    // 不受此分支影响，仍按各自历史语义重放（storage lane 负责冻结判定的具体实现）。
+    if (u64CommandVersion == cmd::kTrainingFreezeUniqueSourceCommandVersion &&
+        (strOp != "quality_workflow" ||
+         stringOrEmpty(js, "operation") != "snapshot-freeze")) {
+        return haltApply(strOp, u64Index);
+    }
     // 生产单项目激活与专用凭据只接受精确 cv=33；低版本号不得按这些 op 施加。
     if ((strOp == cmd::kAiProjectActivationSetV1 ||
          strOp == cmd::kAiProjectActivationDisableV1 ||
@@ -1132,6 +1145,9 @@ std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::st
     }
     if (strOp == cmd::kSelectWebProject) {
         return applySelectWebProject(js);
+    }
+    if (strOp == cmd::kSelectWebProjectV2) {
+        return applySelectWebProjectV2(js);
     }
     if (strOp == cmd::kRenewWebCsrf) {
         return applyRenewWebCsrf(js);

@@ -301,6 +301,13 @@ struct MetaState::Impl {
     // 测试缝（引用判定）：令下一条 scanGenericWithKeysChecked 读取失败一次，用于断言读取
     // 错误不得被当成没有引用，也就不得据此回收数据。生产恒为 false。
     bool m_bFailNextScan = false;
+    // 测试缝（引用点查判定）：令第 N 次 hasKeyWithPrefixChecked 读取失败一次（0=关闭）。
+    // 用于断言"已累计了前一条块删除计划后，第二条读取失败"必须整条命令不落盘。
+    // 生产恒为 0。
+    uint64_t m_u64FailPrefixCheckOnCall = 0;
+    // 测试缝（引用点查判定）：为 true 时每次 hasKeyWithPrefixChecked 都读取失败，直到
+    // 显式清零。用于在真实 Raft 重放循环里保持"已提交未施加"的窗口。生产恒为 false。
+    bool m_bFailPrefixChecks = false;
     // 测试缝：上次 format:3 导出的记录条数与字节数，用于断言导出路径不构造整份内存 JSON
     // （规模与 snapshotJson 分离）。生产不读。
     uint64_t m_u64LastExportRecords = 0;

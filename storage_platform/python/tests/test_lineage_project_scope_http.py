@@ -17,10 +17,10 @@
      重复命中）+ 泄漏敏感变异体（把 A 独有的 ID 交给 B，若实现改为「跨项目可读」
      或按项目范围以外的维度选项目，则本文件失败）。
 
-认证与项目选择一律走真实登录与 POST /v1/auth/project，**不**发 X-Project-ID：
-lineage 路由是 AuthMode::kSession，src/api/service.cpp 的项目覆盖只作用于
-kLegacyOrSession 以及 quality/、training/ 前缀（bProjectScopedSession），血缘请求
-不支持请求级项目覆盖——本文件不为它伪造一个不存在的能力。
+认证与项目选择走真实登录与 POST /v1/auth/project；浏览器标签页另按本页项目发
+X-Project-ID（src/api/service.cpp 的 bProjectScopedSession 覆盖 quality/、training/
+与 lineage/）。引擎只接受已授权项目：不一致/不存在统一 404，覆盖头只能收窄到已授权
+视图，不能把另一标签页的项目或未授权项目读出来。
 
 夹具复用关系：血缘导入发布管线直接用 test_lineage_http._publish_import_package
 （不复制上传实现）；本文件只新增「本地独占服务器 + 两个项目 + 四个账号会话」的
@@ -53,22 +53,27 @@ k_password = "lineage-scope-password"
 k_write_denied = "forbidden"
 
 
-def _wait_import(server, hdr: dict, str_idempotency_key: str) -> dict:
-    """用 A 的会话与既定夹具发布并创建导入，轮询到终结后返回任务体。
+def _wait_import(server, hdr: dict, str_idempotency_key: str,
+                 opt_publish_hdr: dict | None = None,
+                 opt_project: str | None = None,
+                 b_store_evidence: bool = True) -> dict:
+    """在指定项目发布既定夹具并创建导入，轮询到终结后返回任务体。
 
     只复用 _publish_import_package 的产物；创建/轮询在本文件内完成，因为需要在
-    **A 的指定会话头**下发请求，而不是夹具服务器对象的会话。
+    **指定会话头**下发请求，而不是夹具服务器对象的默认会话。默认仍用 A（既有调用
+    不变）；需要 B 的正向对照时显式传入 B 的发布会话与项目。
     """
     # 共享夹具 helper 读的是 server.headers / server.project（单项目命名空间）；
     # 本模块的命名空间只暴露 headers_a/headers_reader_a/headers_b 三个会话，绝不能让
-    # 共享 helper 悄悄取到某个默认会话（那会把「用 A 的会话」变成不确定）。因此这里传
-    # 一个只含 A 可写会话与其项目的窄命名空间：A 的会话是唯一的写者与所有者。
+    # 共享 helper 悄悄取到某个默认会话（那会把「用哪个项目的会话」变成不确定）。
+    hdr_publish = opt_publish_hdr if opt_publish_hdr is not None else server.headers_a
+    str_publish_project = opt_project if opt_project is not None else server.project_a
     package_id, version, manifest_digest, index_sha, manifest_sha = _publish_import_package(
         types.SimpleNamespace(
             root=server.root,
             endpoint=server.endpoint,
-            headers=server.headers_a,
-            project=server.project_a,
+            headers=hdr_publish,
+            project=str_publish_project,
         )
     )
     js_body = {
@@ -93,13 +98,14 @@ def _wait_import(server, hdr: dict, str_idempotency_key: str) -> dict:
     task = res_create.json()
     # 保存"这一次真实成功"的精确证据：同一 body、同一 Idempotency-Key、202 的 import_id。
     # 后续用同一份 body/key 做负控（读者必须 403）与正控（作者必须命中同一任务），
-    # 都不重复发布包、不另造请求。
-    server.import_evidence = types.SimpleNamespace(
-        body=js_body,
-        idempotency_key=str_idempotency_key,
-        create_status=res_create.status_code,
-        import_id=task["import_id"],
-    )
+    # 都不重复发布包、不另造请求。按测试自建对象时显式关闭，避免覆盖共享证据。
+    if b_store_evidence:
+        server.import_evidence = types.SimpleNamespace(
+            body=js_body,
+            idempotency_key=str_idempotency_key,
+            create_status=res_create.status_code,
+            import_id=task["import_id"],
+        )
     # 导入是纯异步的：创建只入队，必须按**墙钟截止时间**轮询到终态，并让出调度。
     # 早先写成「200 次无间隔空转」等于在 1~2 秒内把窗口烧光——服务端还没来得及跑完
     # 后台扫描就必然超时（同一实现的 test_lineage_http 用 time.time() 截止 + sleep 才稳定）。
@@ -209,6 +215,9 @@ def server(tmp_path_factory):
     sp_server.bootstrap_user(
         "scope-reader-a", k_password, [(str_project_a, False)], path_root)
     sp_server.bootstrap_user("scope-member-b", k_password, [(str_project_b, True)], path_root)
+    # 同时获授 A/B 的非管理员：用于验证两个浏览器标签页各自按本页项目读取，互不串项目。
+    sp_server.bootstrap_user(
+        "scope-dual", k_password, [(str_project_a, True), (str_project_b, True)], path_root)
     # 专用管理员：只用于启用平台级开关，不给 A/B 任何授权，也不参与隔离断言。
     # bootstrap-user CLI 契约要求至少一个 --project（src/main.cpp:866），因此给这个
     # 管理员授一个**第三方占位项目**：它既不是 A 也不是 B，隔离断言（B 看不到 A）不受
@@ -233,6 +242,7 @@ def server(tmp_path_factory):
         endpoint=str_endpoint,
         proc=proc,
         project_a=str_project_a,
+        project_b=str_project_b,
     )
     try:
         # 真实认证 + 真实选项目：测试体三会话全部是非管理员。
@@ -302,7 +312,7 @@ def _enable_lineage(server, hdr_admin: dict) -> None:
 
 
 def _headers_with_project_override(hdr: dict, str_project: str) -> dict:
-    """伪造一个请求级项目覆盖头（lineage 路由本不支持，见模块文档）。"""
+    """带一个请求级项目覆盖头；引擎只接受已授权项目（见模块文档）。"""
     return {**hdr, "X-Project-ID": str_project}
 
 
@@ -423,12 +433,11 @@ def test_lineage_project_scope_read_isolation_http(server):
 
 
 def test_lineage_project_scope_over_headers_are_not_trusted_http(server):
-    """项目范围来自认证上下文，不来自请求头：伪造 X-Project-ID 不能让 B 看到 A。
+    """项目范围来自认证上下文：未授权的 X-Project-ID 不能让 B 看到 A。
 
-    这是本文件的「泄漏敏感变异体」正控：若实现改为按请求头（或随手的 query 参数）
-    选项目，B 把 X-Project-ID 设成 A 就能读到 A 的 query_id → 本用例必须失败。
-    lineage 路由是 AuthMode::kSession，当前实现不接受请求级项目覆盖；因此断言的是
-    「覆盖头不改变认证项目」这条事实，而不是另造一个 override 能力。
+    这是本文件的「泄漏敏感变异体」正控：若实现按请求头裸选项目，B 把 X-Project-ID
+    设成 A 就能读到 A 的 query_id → 本用例必须失败。当前实现会把覆盖头交给引擎做
+    项目授权校验，B 未获授 A，所以仍是 404；覆盖头只能收窄到已授权视图，不能扩权。
     """
     owned = _collect_a_owned_ids(server)
     str_path = f"/v1/lineage/queries/{owned.query_id}"
@@ -525,6 +534,100 @@ def test_lineage_read_only_member_can_read_but_write_is_forbidden_http(server):
     assert res_writer.status_code in (200, 202), res_writer.text
     assert res_writer.json().get("import_id") == ev.import_id, (
         res_writer.text, ev.import_id)
+
+
+def test_lineage_browser_tabs_bind_to_authorized_requested_project_http(server):
+    """同一个浏览器会话先把当前项目切到 B；A 页仍按本页 X-Project-ID=A 读取。
+
+    这是实际发现的场景：服务端 Cookie 会话只有一个当前项目，用户在其中一页切到 B
+    后，另一页（A）不能因此读到 B，也不能被 B 覆盖。测试不依赖模块级缓存的旧对象：
+    本用例现场为 A/B 各发布一条导入并生成各自的 query，先做 owner 200 正控，再验证：
+
+      - 同一 Cookie、当前项目=B，A 页带 X-Project-ID=A → A 的 query 200；
+      - 同一请求省略 X-Project-ID → 使用当前项目 B：B 的 query 200（正向），
+        A 的 query 404（B 隔离）；
+      - X-Project-ID=B 读 A 对象 → 404；X-Project-ID=A 读 B 对象 → 404；
+      - 未授权/不存在的预期项目 → 与不存在对象同形 404。
+    """
+    # 稳定、按用例新建的 A/B 对象：避免模块级 query 缓存与保留期/时钟/负载耦合。
+    task_a = _wait_import(server, server.headers_a, "lineage-scope-import-a-tabs",
+                          b_store_evidence=False)
+    assert task_a["state"] == "SUCCEEDED", task_a
+    res_trace_a = _trace(server, server.headers_a, "lineage-scope-trace-a-tabs")
+    assert res_trace_a.status_code == 200, res_trace_a.text
+    str_query_a = res_trace_a.json()["query_id"]
+
+    task_b = _wait_import(server, server.headers_b, "lineage-scope-import-b-tabs",
+                          server.headers_b, server.project_b, b_store_evidence=False)
+    assert task_b["state"] == "SUCCEEDED", task_b
+    res_trace_b = _trace(server, server.headers_b, "lineage-scope-trace-b-tabs")
+    assert res_trace_b.status_code == 200, res_trace_b.text
+    str_query_b = res_trace_b.json()["query_id"]
+    assert str_query_a != str_query_b, (str_query_a, str_query_b)
+
+    # 各自 owner 的 200 正控：证明两条新 query 真实存在。
+    for hdr_own, str_query in ((server.headers_a, str_query_a),
+                               (server.headers_b, str_query_b)):
+        res_own = requests.get(
+            server.endpoint + f"/v1/lineage/queries/{str_query}",
+            headers=hdr_own,
+            timeout=30,
+        )
+        assert res_own.status_code == 200, res_own.text
+
+    # 同一个浏览器会话：登录后 current_project_id 为 null，再用 CSRF 显式选 B。
+    res_login = requests.post(
+        server.endpoint + "/v1/auth/login",
+        json={"username": "scope-dual", "password": k_password, "client": "browser"},
+        timeout=30,
+    )
+    assert res_login.status_code == 200, res_login.text
+    assert res_login.json().get("current_project_id") is None, res_login.text
+    str_cookie = res_login.headers.get("Set-Cookie", "").split(";", 1)[0]
+    assert str_cookie, res_login.headers
+    hdr_cookie = {"Cookie": str_cookie}
+    res_select = requests.post(
+        server.endpoint + "/v1/auth/project",
+        headers={**hdr_cookie, "X-CSRF-Token": res_login.json()["csrf_token"]},
+        json={"project_id": server.project_b},
+        timeout=30,
+    )
+    assert res_select.status_code == 200, res_select.text
+    assert res_select.json().get("current_project_id") == server.project_b, res_select.text
+
+    def get_query(str_query: str, str_project: str | None) -> requests.Response:
+        hdr = dict(hdr_cookie)
+        if str_project is not None:
+            hdr["X-Project-ID"] = str_project
+        return requests.get(
+            server.endpoint + f"/v1/lineage/queries/{str_query}",
+            headers=hdr,
+            timeout=30,
+        )
+
+    # 核心：当前项目已切到 B，但 A 页的预期项目 A 仍必须生效。
+    res_a_tab = get_query(str_query_a, server.project_a)
+    assert res_a_tab.status_code == 200, res_a_tab.text
+
+    # 省略预期项目：使用会话当前项目 B；B 的对象正向可读，A 的对象不可见。
+    res_omit_b = get_query(str_query_b, None)
+    assert res_omit_b.status_code == 200, res_omit_b.text
+    res_omit_a = get_query(str_query_a, None)
+    assert _no_leak_error(res_omit_a) == (404, "not_found"), res_omit_a.text
+
+    # 显式 B 读 A 对象、显式 A 读 B 对象：项目归属正确，互不串项目。
+    res_b_on_a = get_query(str_query_a, server.project_b)
+    assert _no_leak_error(res_b_on_a) == (404, "not_found"), res_b_on_a.text
+    res_a_on_b = get_query(str_query_b, server.project_a)
+    assert _no_leak_error(res_a_on_b) == (404, "not_found"), res_a_on_b.text
+
+    # 未授权/不存在的预期项目：与不存在对象同形 404。
+    res_bad = get_query(str_query_a, "0" * 32)
+    assert _no_leak_error(res_bad) == (404, "not_found"), res_bad.text
+
+    # 再切回 A 页读取：同一 Cookie 会话的当前项目不必改变。
+    res_a_again = get_query(str_query_a, server.project_a)
+    assert res_a_again.status_code == 200, res_a_again.text
 
 
 # ---------------------------------------------------------------------------

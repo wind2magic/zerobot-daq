@@ -1072,6 +1072,10 @@ def _qc_tags_publish(client, fake_server, str_task, str_src, n_ver, js_task):
     stub = _QcTagsTasks({**js_task, "state": "RUNNING", "worker_id": "w-test",
                          "server_now_ms": n_now, "lease_expires_ms": n_now + 600_000})
     runner.m_tasks = stub
+    # 真实 claim 响应会初始化本地确认截止；GET 本身没有新鲜相对剩余字段。
+    runner.m_b_lease_known = True
+    runner.m_tp_last_ok = _time.monotonic()
+    runner.m_n_lease_remaining_seconds = 600.0
 
     class _Info:
         opt_manifest = {"metadata": {}, "entries": []}

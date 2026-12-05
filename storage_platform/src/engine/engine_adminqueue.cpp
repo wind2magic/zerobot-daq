@@ -348,6 +348,20 @@ bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion
     // 只豁免未知能力：本节点或显式上报的低版本仍拒绝；不改变 cv=5/6/7 的门控。
     const bool bAtomicPartActivated = u64CommandVersion == 8 && m_meta != nullptr &&
                                       m_meta->maxCommandVersion() >= 8;
+    // cv39 选项目存在性复核的「已激活」证明。
+    //
+    // - cv39 首次提交仍要求全部已提交 voter+learner 明确上报 >=39（nQuorum=全员）。
+    // - 本地已应用水位 >=39，说明完整成员集已通过 cv39 或更高协议的门控；cv40 的水位
+    //   同样证明所有成员支持 cv39。
+    // - changeMembership 在 maxCommandVersion>=5 时要求每个**目标**成员当场上报
+    //   >= maxCommandVersion，因此激活后新增成员必须 >=39；移除只缩小集合。
+    // - 因此，换主后即使缓存里没有某个已提交成员的版本，也可依据此前的完整成员门控
+    //   或后续成员准入结果，为它按已知支持 39 计票。
+    // - 只豁免未知能力：显式上报 <39 仍拒绝；本节点自报低版本仍按低版本计票；不改变
+    //   cv8/cv5/6/7/40 及未来版本；首次 cv39（水位<39）不放宽。
+    const bool bSelectV2Attested =
+        u64CommandVersion == cmd::kSelectWebProjectV2CommandVersion && m_meta != nullptr &&
+        m_meta->maxCommandVersion() >= cmd::kSelectWebProjectV2CommandVersion;
     size_t nVotes = 0;
     {
         std::lock_guard<std::mutex> lkGuard(m_mtxPeerVersions);
@@ -361,7 +375,9 @@ bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion
             } else if (const auto iter = m_mapPeerCommandVersions.find(strVoter);
                        iter != m_mapPeerCommandVersions.end()) {
                 u64VoterVersion = iter->second;
-            } else if (bAtomicPartActivated) {
+            } else if (bAtomicPartActivated || bSelectV2Attested) {
+                // 未知能力：仅当对应协议已由持久化水位证明在完整旧成员集上激活时计票。
+                // 显式上报的低版本不会走到这里（map 命中后按真实值比较）。
                 ++nVotes;
                 continue;
             }
@@ -466,7 +482,14 @@ SubmissionPreflight DistributedEngine::submissionPreflight(
                                     u64CommandVersion ==
                                         cmd::kAiQcSyncEpisodeCommandVersion ||
                                     u64CommandVersion ==
-                                        cmd::kAnnotationRebindPreviewCommandVersion;
+                                        cmd::kAnnotationRebindPreviewCommandVersion ||
+                                    // cv39：切换项目存在性复核。与 cv38 同属在途成员配置
+                                    // 之前必须放行的协议边界，避免命令落在能力未确认的新成员上。
+                                    u64CommandVersion ==
+                                        cmd::kSelectWebProjectV2CommandVersion ||
+                                    // cv40：训练冻结逐集来源唯一性（quality_workflow/snapshot-freeze）。
+                                    u64CommandVersion ==
+                                        cmd::kTrainingFreezeUniqueSourceCommandVersion;
     if (bNeedsConfPrecheck && m_raft != nullptr) {
         const RaftNode::LineageAppendContext context = m_raft->lineageAppendContext();
         // 保守判据：只要存在在途配置索引就拒绝，不区分 pending 是否已确认提交。

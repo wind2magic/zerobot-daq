@@ -95,7 +95,9 @@ Set-Cookie: <WEB_AUTH_COOKIE_NAME，默认 sp_web_session>=<会话值>; Path=/; 
 用户会话；旧项目 Token 仅在 `AUTH_LEGACY_TOKEN_MODE=shadow` 的切换窗口内可用并附
 `Deprecation`/`Sunset` 响应头，默认的 `reject` 模式下旧项目 Token 返回 401
 `legacy_token_disabled`。会话空闲超过 `WEB_SESSION_IDLE_SECONDS`（默认 1800）或达到绝对
-过期时间返回 401 `session_expired`。
+过期时间返回 401 `session_expired`。升级前写入的浏览器会话（`absolute_expires_ms=0`）
+按 `created_at + WEB_SESSION_ABSOLUTE_SECONDS` 补界；缺创建时间等无法判定时按已过期
+处理，这类旧会话可能需要重新登录。
 
 > `reject` 模式下：确认是旧项目 Token 的请求返回 401 `legacy_token_disabled` 并计入
 > `sp_auth_legacy_token_requests_total`；其他无效/已吊销 Bearer 一律 401 `unauthorized`，不计数。

@@ -184,12 +184,16 @@ void ApiService::authenticate(RequestContext &ctxRequest) {
 
     // 请求项目覆盖（§3.2）。
     //
-    // - 接受方是 kLegacyOrSession 路由，以及 quality/ 与 training/ 前缀的会话路由；
-    //   覆盖只影响本次请求的授权视图，绝不修改会话当前项目。
+    // - 接受方是 kLegacyOrSession 路由，以及 quality/、training/ 与 lineage/ 前缀的会话
+    //   路由；覆盖只影响本次请求的授权视图，绝不修改会话当前项目。
+    // - lineage 页面按本页项目发 X-Project-ID：引擎据此校验预期项目，未授权/不存在统一
+    //   404，另一标签页切换项目不会改变本页读取的项目（只收窄到已授权视图，不扩权）。
     // - 显式 X-Project-ID 优先；?project_id= 仅对原本支持该参数的媒体 GET/HEAD 生效。
     // - 两者不同即 400，不静默择一。
     const bool bProjectScopedSession = eMode == AuthMode::kSession &&
-        (ctxRequest.m_strRouteName.find("/v1/quality/") != std::string::npos || ctxRequest.m_strRouteName.find("/v1/training/") != std::string::npos);
+        (ctxRequest.m_strRouteName.find("/v1/quality/") != std::string::npos ||
+         ctxRequest.m_strRouteName.find("/v1/training/") != std::string::npos ||
+         ctxRequest.m_strRouteName.find("/v1/lineage/") != std::string::npos);
     const std::string strHeaderProject =
         (eMode == AuthMode::kLegacyOrSession || bProjectScopedSession)
             ? ctxRequest.m_request.headerOr("x-project-id", std::string())

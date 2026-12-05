@@ -99,6 +99,65 @@ def test_restore_refuses_nonempty_without_force(tmp_path):
     assert exc_info.value.n_exit_code == 3
 
 
+def test_restore_refuses_input_inside_target_before_side_effects(tmp_path):
+    """备份位于恢复目标之内：必须在锁文件/移动现场前拒绝（P1 冷恢复）。
+
+    缺陷形态：恢复把目标根内的备份连同现场 rename 到 .failed.*，随后仍从旧路径
+    复制，目标只剩 instance.lock。现在应直接返回参数错误，不移动任何文件。
+    """
+    path_source = tmp_path / "source"
+    path_source.mkdir()
+    _prepare_root(path_source)
+    path_target = tmp_path / "target"
+    path_target.mkdir()
+    path_backup = path_target / "backup"
+    assert cmd_backup(_backup_args(path_source, path_backup)) == 0
+
+    with pytest.raises(BackupError) as exc_info:
+        cmd_restore(_restore_args(path_backup, path_target, b_force=True))
+    assert exc_info.value.n_exit_code == 2
+    # 无锁、无现场移动、备份原样保留：输入和目标都没有被恢复流程改写。
+    assert not (path_target / kInstanceLockName).exists()
+    assert not list(tmp_path.glob("target.failed.*"))
+    assert (path_backup / "manifest.json").is_file()
+    assert (path_backup / "meta" / "CURRENT").is_file()
+
+
+def test_restore_refuses_target_inside_input(tmp_path):
+    """恢复目标位于备份之内：同样必须在写入/加锁前拒绝。"""
+    path_source = tmp_path / "source"
+    path_source.mkdir()
+    _prepare_root(path_source)
+    path_backup = tmp_path / "backup"
+    assert cmd_backup(_backup_args(path_source, path_backup)) == 0
+    path_target = path_backup / "restore-target"
+    path_target.mkdir()
+
+    with pytest.raises(BackupError) as exc_info:
+        cmd_restore(_restore_args(path_backup, path_target, b_force=True))
+    assert exc_info.value.n_exit_code == 2
+    assert not (path_target / kInstanceLockName).exists()
+    assert (path_backup / "manifest.json").is_file()
+
+
+def test_restore_refuses_symlink_alias_overlap(tmp_path):
+    """符号链接别名也必须按真实路径判为重叠，不能绕过检查。"""
+    path_source = tmp_path / "source"
+    path_source.mkdir()
+    _prepare_root(path_source)
+    path_real_root = tmp_path / "real-root"
+    path_real_root.mkdir()
+    path_backup = path_real_root / "backup"
+    assert cmd_backup(_backup_args(path_source, path_backup)) == 0
+
+    path_link = tmp_path / "root-link"
+    os.symlink(path_real_root, path_link)
+    with pytest.raises(BackupError) as exc_info:
+        cmd_restore(_restore_args(path_backup, path_link, b_force=True))
+    assert exc_info.value.n_exit_code == 2
+    assert not (path_real_root / kInstanceLockName).exists()
+
+
 def test_restore_force_keeps_failed_copy(tmp_path):
     path_root = tmp_path / "root"
     path_root.mkdir()

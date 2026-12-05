@@ -466,15 +466,16 @@ bool DistributedEngine::workflowActorAllowed(const std::string &strProjectId, co
     const auto optRaw = m_meta->getGeneric(MetaState::cfMeta(), keyWebSession(strSessionDigest));
     if (!optRaw.has_value()) return false;
     const auto optSession = decodeWebSession(*optRaw);
-    // 绝对期限只在两侧都大于 0 时才参与判定：浏览器会话按设计在服务端不设绝对期限
-    // （记录写 absolute_expires_ms=0，见 WEB_SESSION_ABSOLUTE_SECONDS 的说明），
-    // 直接比较 0 <= now 会把每个浏览器会话判成已过期，使 quality / collection-tasks /
-    // training 族的流转接口一律返回 403。口径与 engine_admin.cpp 的会话校验保持一致。
+    // apply/复制路径只复核记录自带的绝对期限（命令携带时间），保持历史日志与混合版本
+    // 重放的确定性；闲置期限与存量 absolute=0 的补界判定在 HTTP 入口的 webSession，
+    // 这里不读本机配置。0 表示存量记录，不当作已过期（旧记录语义不变）。
     if (!optSession.has_value() || optSession->m_strUserId != strUserId ||
         optSession->m_bRevoked ||
         (i64NowMs > 0 && optSession->i64AbsoluteExpiresMs > 0 &&
          optSession->i64AbsoluteExpiresMs <= i64NowMs) ||
-        sessionCredentialRevoked(*optSession)) return false;
+        sessionCredentialRevoked(*optSession)) {
+        return false;
+    }
     if (optUser->m_bAdmin) return strProjectId.empty() || m_meta->getProjectRecord(strProjectId).has_value();
     if (strPermission == "admin") return false;
     const auto optGrant = m_meta->getGeneric(MetaState::cfMeta(), keyUserProject(strUserId, strProjectId));
@@ -1348,8 +1349,12 @@ EngineResult DistributedEngine::workflowRequest(const std::string &strProjectId,
         strOperation == "project-config-create" ? std::string(cmd::kCreateQualityProjectConfig)
         : strOperation == "activation-set" ? std::string(cmd::kSetQualityProjectActivation)
                                            : std::string("quality_workflow");
-    const uint64_t u64CommandVersion = bProjectQuality ? cmd::kQualityProjectConfigCommandVersion
-                                                       : cmd::kQualityWorkflowWriteCommandVersion;
+    // 训练冻结的逐集来源唯一性从 cv40 起生效；其它 quality_workflow 写请求仍用 cv10。
+    // 历史 quality_workflow 最低版本（7）不变，旧日志按旧语义重放。
+    const uint64_t u64CommandVersion =
+        bProjectQuality ? cmd::kQualityProjectConfigCommandVersion
+        : strOperation == "snapshot-freeze" ? cmd::kTrainingFreezeUniqueSourceCommandVersion
+                                            : cmd::kQualityWorkflowWriteCommandVersion;
     Json jsCmd = {{"op", strCommandOp}, {"cv", u64CommandVersion}, {"operation", strOperation},
         {"project_id", strProjectId}, {"actor_id", strUserId}, {"session_digest", strSessionDigest},
         {"input", jsInput}, {"now_ms", epochMsNow()}, {"created_at", nowRfc3339()},

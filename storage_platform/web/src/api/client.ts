@@ -83,7 +83,10 @@ const kNodeNotMemberDetail = "node_not_member";
  * 能力探测的进程内去重表：键为能力名，值为「身份指纹 + 在途 Promise」。
  *
  * 同一页面的多个组件常同时挂载并各探一次能力，会并发打同一端点；403 时更会
- * 叠加成请求风暴。按 端点|用户|项目 缓存，身份变化自然换键，不会读到别人的结果。
+ * 叠加成请求风暴。只在**无取消信号的调用**之间、且在途期间合并，按 端点|用户|项目
+ * 区分身份，不会读到别人的结果；Promise settle（成功或失败）后立即移除，因此管理员
+ * 后来启用工作流或补授权后，重新进入页面能看到新结果，而不是永久复用第一次的成功/403。
+ * 带 `AbortSignal` 的调用不参与合并，避免一个订阅者的取消毒化其它独立订阅者。
  */
 const kCapabilityCache = new Map<string, { strKey: string; pPromise: Promise<unknown> }>();
 
@@ -174,34 +177,30 @@ export class ApiClient {
   get isAdmin(): boolean { return this.cfg.admin ?? false; }
   hasPermission(strPermission: string): boolean { return this.isAdmin || (this.cfg.permissions?.includes(strPermission) ?? true); }
   // 能力探测是"读一次就够"的接口，但同一页面常常有多个组件同时挂载（例如入口页
-  // 与内嵌的审核队列），会并发打同一个端点。这里做进程内去重：同一端点+用户+项目
-  // 在短窗口内共用同一个在途 Promise；被拒绝（403）的结果同样缓存，
-  // 因为它对当前身份是终态——重复请求只会制造无意义的 403 风暴。
-  qualityCapability(signal?: AbortSignal): Promise<{ enabled: boolean; command_version: number }> {
+  // 与内嵌的审核队列），会并发打同一个端点。这里只合并在途请求：同一端点+用户+项目
+  // 的并发调用共用同一个 Promise；请求 settle 后立即清除，让下一次进入按最新权限重新探测。
+  // 清除时校验登记的身份与 Promise，旧会话的迟到 settle 不会删掉新会话的在途请求。
+  // 带取消信号的调用不参与合并：否则一个调用方取消会连带取消共享该请求的独立订阅者。
+  private capabilityRequest<T>(strName: string, strPath: string, signal?: AbortSignal): Promise<T> {
+    if (signal !== undefined) return this.request<T>("GET", strPath, { signal });
     const strKey = `${this.cfg.endpoint}|${this.cfg.user}|${this.cfg.project}`;
-    const jsCache = kCapabilityCache.get("quality");
-    if (jsCache !== undefined && jsCache.strKey === strKey) return jsCache.pPromise as Promise<{ enabled: boolean; command_version: number }>;
-    const pPromise = this.request<{ enabled: boolean; command_version: number }>("GET", "/v1/quality/capability", { signal })
-      .catch((err) => {
-        // 只有 403 值得缓存（身份决定，不会再变）；其他错误下次重试。
-        if ((err as { status?: number })?.status !== 403) kCapabilityCache.delete("quality");
-        throw err;
-      });
-    kCapabilityCache.set("quality", { strKey, pPromise });
+    const jsCache = kCapabilityCache.get(strName);
+    if (jsCache !== undefined && jsCache.strKey === strKey) return jsCache.pPromise as Promise<T>;
+    const pPromise = this.request<T>("GET", strPath);
+    const jsEntry = { strKey, pPromise };
+    kCapabilityCache.set(strName, jsEntry);
+    const fnClear = () => {
+      if (kCapabilityCache.get(strName) === jsEntry) kCapabilityCache.delete(strName);
+    };
+    pPromise.then(fnClear, fnClear);
     return pPromise;
   }
-  // 同 qualityCapability：多组件并发探测时共享在途 Promise，403 结果也缓存。
+  qualityCapability(signal?: AbortSignal): Promise<{ enabled: boolean; command_version: number }> {
+    return this.capabilityRequest("quality", "/v1/quality/capability", signal);
+  }
+  // 同 qualityCapability：多组件并发探测时共享在途 Promise，settle 后立即释放以便权限变更生效。
   activeLearningCapability(signal?: AbortSignal): Promise<ActiveLearningCapability> {
-    const strKey = `${this.cfg.endpoint}|${this.cfg.user}|${this.cfg.project}`;
-    const jsCache = kCapabilityCache.get("active-learning");
-    if (jsCache !== undefined && jsCache.strKey === strKey) return jsCache.pPromise as Promise<ActiveLearningCapability>;
-    const pPromise = this.request<ActiveLearningCapability>("GET", "/v1/active-learning/capability", { signal })
-      .catch((err) => {
-        if ((err as { status?: number })?.status !== 403) kCapabilityCache.delete("active-learning");
-        throw err;
-      });
-    kCapabilityCache.set("active-learning", { strKey, pPromise });
-    return pPromise;
+    return this.capabilityRequest("active-learning", "/v1/active-learning/capability", signal);
   }
   activeLearningList<T>(collection: ActiveLearningCollection, cursor?: string, signal?: AbortSignal): Promise<ActiveLearningPageResult<T>> {
     const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";

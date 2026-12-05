@@ -2,14 +2,21 @@
 
 ## 版本清单与 CI 校验（整改条目 P1-3）
 
-log4cplus 和 nlohmann/json 的版本、上游来源、用途与引用状态登记在同目录的
-[`VERSION`](VERSION)。在 `storage_platform/` 中运行
-`python3 scripts/check_third_party_versions.py` 可离线校验这两项依赖。
+log4cplus、nlohmann/json、Protobuf、RocksDB 与 gRPC gitlink 的版本、上游来源、
+用途与引用状态登记在同目录的 [`VERSION`](VERSION)。在 `storage_platform/` 中运行
+`python3 scripts/check_third_party_versions.py` 可离线校验这五项依赖。
 
-- 更新清单中的两项依赖时，应同步检查 `VERSION` 与脚本中的版本提取器。
+- 更新清单中的依赖时，应同步检查 `VERSION` 与脚本中的版本提取器。
 - `third_party/log4cplus/` 当前 `referenced = yes`：运行期日志框架（`src/common/log.cpp`），
   静态构建并关闭其自带测试与 logging server；校验脚本检查它在构建路径中有引用。
-- 本仓库中的 RocksDB、gRPC 和 Protobuf 源码不在此清单与脚本的校验范围内。
+- `third_party/protobuf/`（7.37.0）与 `third_party/grpc/` 仅作参照、不参与构建，因此
+  `referenced = no`；`third_party/rocksdb/`（11.12.0）只在
+  `SP_USE_BUNDLED_ROCKSDB=ON` 时参与构建，故 `referenced = yes`。
+- gRPC 是 Git gitlink（子模块），版本锁定为 Git HEAD 记录的 commit。脚本只读
+  `git ls-files` / `git ls-tree`，**不会初始化或修改** vendor checkout。
+- 脚本从 `storage_platform/` 向上解析 Git 根，因此本仓库（Git 根在上一级）也能读取
+  真实索引，而不是误走无索引分支。`git archive` 产物没有 Git 索引、也不含 gitlink：
+  源码树仍逐项校验，gRPC pin 会显式显示 `[SKIP]`，不会报告成“全部一致”。
 
 ## nlohmann/json 3.12.0
 

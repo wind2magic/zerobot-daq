@@ -238,10 +238,19 @@ async function readStream(client: TransferTransport, strBlobId: string, meta: Bl
   }
   const hReader = resStream.body.getReader();
   let nReceived = nOffset;
+  // 作业取消必须覆盖**响应头之后**的正文读取：`client.request` 在返回响应时已解除
+  // 自己的 abort 转发，若网络停在 `reader.read()`，仅标记 UI 取消并不会释放连接。
+  // 这里把取消信号直接接到 reader.cancel()，读取结束（含异常）后再清理监听。
+  const fnAbortRead = () => {
+    void hReader.cancel(signalAbort.reason).catch(() => undefined);
+  };
+  if (signalAbort.aborted) fnAbortRead();
+  else signalAbort.addEventListener("abort", fnAbortRead, { once: true });
   try {
     while (true) {
       signalAbort.throwIfAborted();
       const resRead = await hReader.read();
+      signalAbort.throwIfAborted();
       if (resRead.done) break;
       if (nReceived + resRead.value.length > meta.nSize) throw new Error("下载正文超过声明长度");
       for (let nSlice = 0; nSlice < resRead.value.length; nSlice += 1 << 20) {
@@ -252,7 +261,18 @@ async function readStream(client: TransferTransport, strBlobId: string, meta: Bl
       }
     }
     if (nReceived !== meta.nSize) throw new Error("下载正文不完整");
-  } finally { await hReader.cancel().catch(() => undefined); hReader.releaseLock(); }
+  } finally {
+    signalAbort.removeEventListener("abort", fnAbortRead);
+    // 不等待底层 cancel：某些实现的 cancel promise 可能永不 settle（或与第一次
+    // abort 触发的 cancel 共用同一个挂起 promise）。取消已经发起，读取循环也已退出，
+    // 清理若继续 await 会把已取消的执行和它的并发位无限期挂住。
+    void hReader.cancel().catch(() => undefined);
+    try {
+      hReader.releaseLock();
+    } catch {
+      // 读取仍未 settle 时不能 releaseLock；交给流自身回收，绝不为清理再等待。
+    }
+  }
 }
 
 /**

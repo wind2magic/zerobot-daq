@@ -1782,11 +1782,273 @@ void testQualityProjectConfigEndToEnd(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// §3.4/§8：浏览器会话服务端 TTL、存量 absolute=0 在 HTTP 边界补界、迟到的 touch
+// 不复活过期会话、apply 复核保持历史语义（不读本机配置）与 GC 回收。
+// 判别性：把 webSession/gc 的租约判定各自去掉 → 对应的过期/回收断言失败；
+// 把 touch 改成写 apply 时刻或把闲置判定塞进 verifyAdminOperator → 一致性断言失败。
+void testWebSessionTtlAndProjectSelection(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    fs::remove_all(pathRoot / "session-ttl");
+    sp::Config config = makeEngineConfig(pathRoot / "session-ttl");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    // 短租约只在本用例的引擎里生效，便于在真实时钟下观察过期；不修改部署默认值。
+    // idle > 60s 才允许 touch 的写放大阈值生效（生产默认也是 300s 以上）。
+    config.m_nWebSessionIdleSeconds = 120;
+    config.m_nWebSessionAbsoluteSeconds = 300;
+    config.m_nWebSessionGcGraceSeconds = 0;
+    config.m_nWebProgramSessionSeconds = 240;
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "会话TTL：引擎启动");
+    waitEngineLeader(engine, "会话TTL");
+
+    const int64_t i64Now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    const std::string strProject = "proj-session-ttl";
+    check(metaStateForTest(engine)->putProject(
+              strProject,
+              sp::dumpJson({{"project_id", strProject}, {"project_name", "TTL"}})),
+          "会话TTL：预置项目");
+
+    // ① 登录：浏览器写 20s 绝对期限，程序写 15s；不再写 0。
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebUser(
+        "user-login", "login-user", "login-user", sp::passwordHash("pw-login"),
+        "Login User", i64Now));
+    const EngineResult resBrowserLogin =
+        engine.webLogin("login-user", "pw-login", "browser", "1.2.3.4");
+    check(resBrowserLogin.m_nStatus == 200 &&
+              resBrowserLogin.m_jsBody.contains("session_token"),
+          "会话TTL：浏览器登录成功");
+    {
+        const std::string strDigest = sp::tokenDigest(
+            resBrowserLogin.m_jsBody.value("session_token", std::string()));
+        const sp::Json jsRecord = orderSessionForTest(engine, strDigest);
+        check(jsRecord.value("absolute_expires_ms", int64_t{0}) -
+                      jsRecord.value("created_at_ms", int64_t{0}) ==
+                  300000,
+              "会话TTL：浏览器会话写入 WEB_SESSION_ABSOLUTE_SECONDS 绝对期限");
+    }
+    const EngineResult resProgramLogin =
+        engine.webLogin("login-user", "pw-login", "program", "1.2.3.4");
+    check(resProgramLogin.m_nStatus == 200 &&
+              resProgramLogin.m_jsBody.contains("session_token"),
+          "会话TTL：程序登录成功");
+    {
+        const std::string strDigest = sp::tokenDigest(
+            resProgramLogin.m_jsBody.value("session_token", std::string()));
+        const sp::Json jsRecord = orderSessionForTest(engine, strDigest);
+        check(jsRecord.value("absolute_expires_ms", int64_t{0}) -
+                      jsRecord.value("created_at_ms", int64_t{0}) ==
+                  240000,
+              "会话TTL：程序会话仍写 WEB_PROGRAM_SESSION_SECONDS 绝对期限");
+    }
+
+    // ② 浏览器会话闲置/绝对过期都在服务端生效；活跃会话仍可用。
+    const std::string strLive = sp::sha256Hex("ws-ttl-live");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strLive, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 1000, i64Now + 100000, sp::sha256Hex("csrf-ttl-live")));
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebUser(
+        "user-login-up", "login-up", "login-up", "unused-hash", "Login Up", i64Now));
+    check(engine.webSession(strLive).m_nStatus == 200,
+          "会话TTL：闲置/绝对期限内的浏览器会话可用");
+
+    const std::string strIdle = sp::sha256Hex("ws-ttl-idle");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strIdle, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 300000, i64Now + 100000, sp::sha256Hex("csrf-ttl-idle")));
+    const EngineResult resIdle = engine.webSession(strIdle);
+    check(resIdle.m_nStatus == 401 &&
+              resIdle.m_jsBody["error"].value("code", "") == "session_expired" &&
+              resIdle.m_jsBody["error"].value("audit", sp::Json::object())
+                      .value("expiry", "") == "idle",
+          "会话TTL：浏览器闲置过期 → 401 session_expired(idle)");
+
+    // ③ 迟到的 touch 不能把已过期会话复活。这里模拟"在有效期内被接受、但晚到 apply"
+    //    的 touch：命令时间停在原闲置窗口内（created+119s），apply 后 last_seen 只推进到
+    //    该命令时间；随后按真实当前时间读取仍因闲置过期被拒。历史 apply 语义保持不变。
+    const sp::Json jsIdleBefore = orderSessionForTest(engine, strIdle);
+    const int64_t i64TouchAccepted = i64Now - 181000;
+    const sp::Json jsTouch = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeTouchWebSession(strIdle, i64TouchAccepted)),
+        "delayed touch");
+    check(jsTouch.value("ok", false),
+          "会话TTL：有效期内被接受的 touch 仍按历史语义落盘");
+    const int64_t i64SeenAfterTouch =
+        orderSessionForTest(engine, strIdle).value("last_seen_at_ms", int64_t{0});
+    check(i64SeenAfterTouch == i64TouchAccepted &&
+              i64SeenAfterTouch != jsIdleBefore.value("last_seen_at_ms", int64_t{0}),
+          "会话TTL：touch 只把 last_seen 推进到命令时间（不是 apply 时刻）");
+    check(engine.webSession(strIdle).m_nStatus == 401,
+          "会话TTL：迟到的 touch 未复活会话（真实当前时间仍判闲置过期）");
+
+    // ③b 竞态/证明：在窗口内被接受、晚到的 touch 只补记该请求时刻（不按 apply 时刻续命）。
+    //     - touch 时刻离 now 仍短于闲置窗口 → 请求仍有效；
+    //     - touch 时刻已使闲置期限早于 now → 请求 401（HTTP 以当前时间判定）；
+    //     - 绝对期限不会被 touch 延长 → 绝对过期后仍 401。
+    const std::string strTouchFresh = sp::sha256Hex("ws-ttl-touch-fresh");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strTouchFresh, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 200000, i64Now + 100000, sp::sha256Hex("csrf-ttl-touch-fresh")));
+    (void)applyCommandForTest(engine, cmd::encodeTouchWebSession(strTouchFresh, i64Now - 81000));
+    check(engine.webSession(strTouchFresh).m_nStatus == 200,
+          "会话TTL：窗口内接受的活动补记后仍在闲置期内（200）");
+
+    const std::string strTouchStale = sp::sha256Hex("ws-ttl-touch-stale");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strTouchStale, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 200000, i64Now + 100000, sp::sha256Hex("csrf-ttl-touch-stale")));
+    (void)applyCommandForTest(engine, cmd::encodeTouchWebSession(strTouchStale, i64Now - 130000));
+    const EngineResult resTouchStale = engine.webSession(strTouchStale);
+    check(resTouchStale.m_nStatus == 401 &&
+              resTouchStale.m_jsBody["error"].value("audit", sp::Json::object())
+                      .value("expiry", "") == "idle",
+          "会话TTL：HTTP 以当前时间判定，晚到 touch 不能把闲置过期改成有效");
+
+    const std::string strAbsDead = sp::sha256Hex("ws-ttl-abs-dead");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strAbsDead, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 300000, i64Now - 1000, sp::sha256Hex("csrf-ttl-abs-dead")));
+    (void)applyCommandForTest(engine, cmd::encodeTouchWebSession(strAbsDead, i64Now - 240000));
+    const EngineResult resAbsDead = engine.webSession(strAbsDead);
+    check(resAbsDead.m_nStatus == 401 &&
+              resAbsDead.m_jsBody["error"].value("audit", sp::Json::object())
+                      .value("expiry", "") == "absolute",
+          "会话TTL：touch 不延长绝对期限（绝对过期后仍 401）");
+
+    const std::string strLegacyTouched = sp::sha256Hex("ws-ttl-legacy-touched");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strLegacyTouched, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 600000, 0, sp::sha256Hex("csrf-ttl-legacy-touched")));
+    (void)applyCommandForTest(engine, cmd::encodeTouchWebSession(strLegacyTouched,
+                                                                 i64Now - 500000));
+    check(engine.webSession(strLegacyTouched).m_nStatus == 401,
+          "会话TTL：legacy absolute=0 的补界不被 touch 延长（仍 401）");
+
+    // ④ 存量 absolute=0：按 created_at + 配置租期补界并 fail closed。
+    const std::string strLegacyLive = sp::sha256Hex("ws-ttl-legacy-live");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strLegacyLive, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 1000, 0, sp::sha256Hex("csrf-ttl-legacy-live")));
+    const EngineResult resLegacyLive = engine.webSession(strLegacyLive);
+    check(resLegacyLive.m_nStatus == 200 &&
+              resLegacyLive.m_jsBody.value("expires_at", std::string()).find("1970") ==
+                  std::string::npos,
+          "会话TTL：存量浏览器会话按 created_at+TTL 补界（expires_at 不为 1970）");
+
+    const std::string strLegacyExpired = sp::sha256Hex("ws-ttl-legacy-expired");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strLegacyExpired, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 600000, 0, sp::sha256Hex("csrf-ttl-legacy-expired")));
+    check(engine.webSession(strLegacyExpired).m_nStatus == 401,
+          "会话TTL：存量 absolute=0 且超过配置租期 → 401（fail closed）");
+
+    // ⑤ 管理命令仍由 HTTP 入口做闲置判定；apply 复核保留历史的绝对期限语义，
+    //    所以过期会话在 apply 层不会因本机配置不同而产生分歧。
+    auto [strAdminIdle, strAdminIdleSession] =
+        seedAdminAndSession(engine, "admin-ttl-idle", "admin-ttl-idle",
+                            i64Now - 300000, i64Now + 100000);
+    const EngineResult resAdminIdle = engine.webSession(strAdminIdleSession);
+    check(resAdminIdle.m_nStatus == 401 &&
+              resAdminIdle.m_jsBody["error"].value("code", "") == "session_expired" &&
+              resAdminIdle.m_jsBody["error"].value("audit", sp::Json::object())
+                      .value("expiry", "") == "idle",
+          "会话TTL：HTTP 入口拒绝闲置过期的管理员会话");
+    // apply 复核保持历史的绝对期限语义，不读本机配置：同一日志在不同配置节点上不会
+    // 得到不同结果。生产请求在到达 apply 前已被 HTTP 入口拒绝。
+    const sp::Json jsAdminIdle = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeCreateProject(
+                                        "proj-admin-ttl", "Admin TTL",
+                                        onlineEnv("op-admin-ttl", strAdminIdle,
+                                                  strAdminIdleSession, i64Now))),
+        "admin idle");
+    check(jsAdminIdle.value("ok", false),
+          "会话TTL：apply 复核不按本机配置判定闲置（历史/混合版本一致）");
+
+    // ⑥ 项目选择：存在性在已追上 Leader 的 HTTP 预检里校验；管理员也不能选中不存在
+    //    项目，失败不得改写会话当前项目。（apply 侧不新增按当前状态拒绝的分支，避免
+    //    历史日志在混合版本重放中分歧；推进到 apply 需要单独的命令版本/op 边界。）
+    auto [strAdminLive, strAdminLiveSession] =
+        seedAdminAndSession(engine, "admin-ttl-live", "admin-ttl-live",
+                            i64Now - 1000, i64Now + 100000);
+    check(engine.webSelectProject(strAdminLiveSession, strProject).m_nStatus == 200,
+          "会话TTL：选择已存在项目成功");
+    check(engine.webSelectProject(strAdminLiveSession, "proj-ttl-missing").m_nStatus == 404,
+          "会话TTL：选择不存在项目 → 404");
+    const EngineResult resAfterMissing = engine.webSession(strAdminLiveSession);
+    check(resAfterMissing.m_nStatus == 200 &&
+              resAfterMissing.m_jsBody.value("project_id", std::string()) == strProject,
+          "会话TTL：失败的选择未改写会话当前项目");
+    // cv39 新 op：apply 内基于复制状态复核存在性；预检放行/竞态删除也必须 404。
+    const sp::Json jsApplySelectV2 = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeSelectWebProjectV2(strAdminLiveSession,
+                                                                  "proj-ttl-missing")),
+        "apply select v2");
+    check(jsApplySelectV2.value("code", std::string()) == "not_found" &&
+              jsApplySelectV2.value("message", std::string()) == "对象不存在",
+          "会话TTL：cv39 在 apply 内复核项目存在性 → not_found");
+    // 旧 op（cv=1）字节/apply 语义不变：仍按历史行为写入，不能由新版本悄悄改写。
+    auto [strAdminLegacyOp, strAdminLegacySession] =
+        seedAdminAndSession(engine, "admin-ttl-legacy-op", "admin-ttl-legacy-op",
+                            i64Now - 1000, i64Now + 100000);
+    const sp::Json jsApplySelectOld = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeSelectWebProject(strAdminLegacySession,
+                                                                "proj-ttl-missing")),
+        "apply select old");
+    check(jsApplySelectOld.value("ok", false),
+          "会话TTL：旧 select_web_project 仍按历史语义成功（不变）");
+    check(orderSessionForTest(engine, strAdminLegacySession)
+                  .value("project_id", std::string()) == "proj-ttl-missing",
+          "会话TTL：旧 op 的历史写入结果未被新逻辑改写");
+    // cv39 的防御：缺失会话与已撤销会话都由 apply 的 checked 读取/撤销复核拒绝。
+    const sp::Json jsV2NoSession = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeSelectWebProjectV2(
+                                        sp::sha256Hex("ws-ttl-no-session"), strProject)),
+        "apply select v2 no session");
+    check(jsV2NoSession.value("code", std::string()) == "unauthorized",
+          "会话TTL：cv39 缺失会话 → unauthorized");
+    auto [strAdminRevoked, strAdminRevokedSession] =
+        seedAdminAndSession(engine, "admin-ttl-revoked", "admin-ttl-revoked",
+                            i64Now - 1000, i64Now + 100000);
+    (void)strAdminRevoked;
+    (void)applyCommandForTest(engine, cmd::encodeRevokeWebSession(strAdminRevokedSession));
+    const sp::Json jsV2Revoked = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeSelectWebProjectV2(strAdminRevokedSession,
+                                                                  strProject)),
+        "apply select v2 revoked");
+    check(jsV2Revoked.value("code", std::string()) == "unauthorized",
+          "会话TTL：cv39 已撤销会话 → unauthorized（只读复制状态）");
+
+    // ⑦ GC：先到者 min(absolute, idle) + 宽限期后回收；活跃浏览器会话保留。
+    const std::string strGcDead = sp::sha256Hex("ws-ttl-gc-dead");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strGcDead, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 300000, i64Now - 5000, sp::sha256Hex("csrf-ttl-gc-dead")));
+    const std::string strGcLive = sp::sha256Hex("ws-ttl-gc-live");
+    (void)applyCommandForTest(engine, cmd::encodeCreateWebSession(
+        strGcLive, "user-login-up", "", "browser", "metadata,transfer",
+        i64Now - 1000, i64Now + 100000, sp::sha256Hex("csrf-ttl-gc-live")));
+    check(engine.sweepWebSessions(16) >= 1,
+          "会话TTL：GC 回收已过期浏览器会话");
+    check(!metaStateForTest(engine)
+               ->getGeneric(MetaState::cfMeta(), keyWebSession(strGcDead))
+               .has_value(),
+          "会话TTL：已过期会话记录被删除");
+    check(metaStateForTest(engine)
+              ->getGeneric(MetaState::cfMeta(), keyWebSession(strGcLive))
+              .has_value(),
+          "会话TTL：未过期浏览器会话不被 GC 删除");
+
+    engine.stop();
+}
+
 int runEngineAdminUnitTests(const fs::path &pathRoot) {
     // 管理操作的在线化（引擎侧：共用管理命令层 + 队列）。
     testAdminCommandsApply(pathRoot);
     testAdminRevokeAllTokensUsesWatermark(pathRoot);
     testAdminDisableAndRevokeSessionsUseWatermark(pathRoot);
+    testWebSessionTtlAndProjectSelection(pathRoot);
     testAdminOpIdempotencyAndAudit(pathRoot);
     testAdminOperatorAuthorization(pathRoot);
     // 两个复制功能标记的管理命令层启用入口（§4「已决」+ §5.3）。

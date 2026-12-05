@@ -175,37 +175,15 @@ def ensure_state_dir(path_dir) -> None:
 
 
 @contextlib.contextmanager
-def destination_lock(path_dest):
-    """同一目标路径的下载临界区（跨进程 flock）。
-
-    - 同一目标始终使用同一个受管 partial 名字（<目标父>/.sp_client/tmp），而断点状态
-      读取、partial 写入、摘要计算与最终安装之间没有天然互斥：两个独立客户端或进程同时
-      下载到同一目标时，一方会截断另一方写了一半的 partial，随后"校验通过"的一方可能
-      把另一方的字节安装成自己的结果。
-    - 因此用 <目标父>/.sp_client/locks/<目标绝对路径摘要>.lock 上的 flock(LOCK_EX) 把
-      整个下载过程（含 preflight 与安装）串行化。
-    - 锁文件常驻不删：删除会让"已打开旧 inode 的 A"与"新建同名锁的 B"同时持锁。
-    - 锁目录与锁文件均由受管目录句柄创建（0700/0600、O_NOFOLLOW），不影响目标目录的
-      既有权限语义。
-
-    Raises:
-        SpLocalPathError: 平台不支持 fcntl，或锁目录、锁文件不安全。
-    """
-
+def _flock_path(str_abs_key: str, path_lock_dir: Path):
+    """在 path_lock_dir 下按绝对 key 的摘要取跨进程排他 flock。"""
     try:
         import fcntl
     except ImportError as exc:  # pragma: no cover - 非 POSIX 平台
         raise SpLocalPathError(
             "当前平台不支持进程间文件锁（fcntl），拒绝下载到本地目标") from exc
 
-    path_dest = Path(path_dest).expanduser()
-    # 用词法绝对路径定址，锁目录由受管目录句柄逐层 O_NOFOLLOW 打开：父目录是符号链接
-    # 时在创建任何东西之前就抛 SpLocalPathError（下载逃逸检查），不会先在链接目标里留下
-    # .sp_client。换成 realpath 会把锁目录直接建到链接目标里。
-    str_parent = os.path.abspath(str(path_dest.parent))
-    str_abs_dest = os.path.join(str_parent, path_dest.name)
-    str_digest = hashlib.sha256(str_abs_dest.encode("utf-8", "surrogateescape")).hexdigest()
-    path_lock_dir = Path(str_parent) / ".sp_client" / "locks"
+    str_digest = hashlib.sha256(str_abs_key.encode("utf-8", "surrogateescape")).hexdigest()
     n_fd_dir = open_managed_dir(path_lock_dir, b_create=True)
     n_fd_lock = -1
     try:
@@ -234,6 +212,49 @@ def destination_lock(path_dest):
                 pass
             os.close(n_fd_lock)
         os.close(n_fd_dir)
+
+
+@contextlib.contextmanager
+def destination_lock(path_dest):
+    """同一目标路径的下载临界区（跨进程 flock）。
+
+    - 同一目标始终使用同一个受管 partial 名字（<目标父>/.sp_client/tmp），而断点状态
+      读取、partial 写入、摘要计算与最终安装之间没有天然互斥：两个独立客户端或进程同时
+      下载到同一目标时，一方会截断另一方写了一半的 partial，随后"校验通过"的一方可能
+      把另一方的字节安装成自己的结果。
+    - 因此用 <目标父>/.sp_client/locks/<目标绝对路径摘要>.lock 上的 flock(LOCK_EX) 把
+      整个下载过程（含 preflight 与安装）串行化。
+    - 锁文件常驻不删：删除会让"已打开旧 inode 的 A"与"新建同名锁的 B"同时持锁。
+    - 锁目录与锁文件均由受管目录句柄创建（0700/0600、O_NOFOLLOW），不影响目标目录的
+      既有权限语义。
+
+    Raises:
+        SpLocalPathError: 平台不支持 fcntl，或锁目录、锁文件不安全。
+    """
+
+    path_dest = Path(path_dest).expanduser()
+    # 用词法绝对路径定址，锁目录由受管目录句柄逐层 O_NOFOLLOW 打开：父目录是符号链接
+    # 时在创建任何东西之前就抛 SpLocalPathError（下载逃逸检查），不会先在链接目标里留下
+    # .sp_client。换成 realpath 会把锁目录直接建到链接目标里。
+    str_parent = os.path.abspath(str(path_dest.parent))
+    str_abs_dest = os.path.join(str_parent, path_dest.name)
+    with _flock_path(str_abs_dest, Path(str_parent) / ".sp_client" / "locks"):
+        yield
+
+
+@contextlib.contextmanager
+def package_lock(path_dir):
+    """整包下载的目录级临界区（跨进程 flock）。
+
+    ``download_package`` 会先撤销旧完成标记再改写目标文件。标记撤销与第一条文件写入
+    必须对同一目标目录的所有下载者互斥；否则两个覆盖下载交错时，A 的旧标记可能留到
+    B 的失败之后，目录内容属于 B 却仍被声明为 A 完整。
+    """
+
+    path_dir = Path(path_dir).expanduser()
+    str_abs_dir = os.path.abspath(str(path_dir))
+    with _flock_path(str_abs_dir, Path(str_abs_dir) / ".sp_client" / "locks"):
+        yield
 
 
 def serialized_download(fn):
@@ -348,6 +369,46 @@ def remove_file(path_file) -> None:
             os.unlink(path_file.name, dir_fd=n_fd_dir)
         except OSError:
             pass
+    finally:
+        os.close(n_fd_dir)
+
+
+def remove_file_strict(path_file) -> None:
+    """相对受管目录严格 unlink 并 fsync 父目录。
+
+    Args:
+        path_file: 要删除的受管文件路径。
+
+    Raises:
+        SpLocalPathError: 父目录不安全、unlink 失败（含权限/只读/非空目录等），或父目录
+            fsync 失败。
+
+    Note:
+        只容忍“父目录或叶文件确实不存在”：父目录不存在时不可能有标记文件；叶文件不存在
+        时无需撤销。其余错误必须让调用方中止后续写入，不能把“旧完成标记还在”当成成功
+        清理——那会让新内容继续被旧标记声明完整。
+    """
+
+    path_file = Path(path_file)
+    try:
+        n_fd_dir = open_managed_dir(path_file.parent, b_create=False)
+    except FileNotFoundError:
+        return
+    except SpLocalPathError:
+        raise
+    try:
+        try:
+            os.unlink(path_file.name, dir_fd=n_fd_dir)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise SpLocalPathError(
+                f"无法撤销旧完成标记 {path_file}：{exc}") from exc
+        try:
+            os.fsync(n_fd_dir)
+        except OSError as exc:
+            raise SpLocalPathError(
+                f"撤销旧完成标记后无法 fsync 父目录 {path_file.parent}：{exc}") from exc
     finally:
         os.close(n_fd_dir)
 

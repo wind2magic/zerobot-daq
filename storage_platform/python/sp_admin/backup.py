@@ -349,6 +349,28 @@ def _restore_identity_problems(js_manifest: Dict[str, Any]) -> List[str]:
     return v_problems
 
 
+def _check_restore_paths_disjoint(path_backup: Path, path_root: Path) -> None:
+    """拒绝备份输入与恢复目标相等或互相包含。
+
+    Args:
+        path_backup: 已 resolve 的备份目录。
+        path_root: 已 resolve 的数据根目录。
+
+    Raises:
+        BackupError: 两者相等、互为祖先/后代；退出码 2。
+
+    Note:
+        两个路径在调用前都已 ``resolve()``，因此符号链接别名也会落到真实路径比较；
+        检查必须在取实例锁或移动现场之前完成——否则把位于目标根内的备份移进
+        ``.failed.<stamp>`` 后，恢复读到的是旧路径下的空目录，现场已不可用。
+    """
+    if (path_backup == path_root or path_backup.is_relative_to(path_root)
+            or path_root.is_relative_to(path_backup)):
+        raise BackupError(
+            f"备份输入与恢复目标重叠（input={path_backup}, storage_root={path_root}）："
+            f"恢复前必须把备份放在数据根之外，且二者不能互相包含", 2)
+
+
 def _check_restore_identity(js_manifest: Dict[str, Any]) -> None:
     """restore 的身份门禁：身份错配默认拒绝（退出 2），逃生开关只降级为警告。
 
@@ -466,6 +488,8 @@ def cmd_restore(args) -> int:
     _verify_entries(path_backup, js_manifest["files"])
     _check_restore_identity(js_manifest)
     path_root = resolve_storage_root(args.storage_root)
+    # 在创建锁文件、移动现场或复制任何内容之前拒绝重叠路径（含符号链接别名）。
+    _check_restore_paths_disjoint(path_backup, path_root)
     with _InstanceLock(path_root):
         # 整个恢复生命周期保持 STORAGE_ROOT/instance.lock 这个 inode 稳定：服务与停机
         # 子命令都按"根下这个路径"取同一把 flock（src/common/blobstore.cpp:43），一旦

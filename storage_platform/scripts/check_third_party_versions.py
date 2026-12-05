@@ -18,9 +18,13 @@ version.h；同一目录里还有几百个受跟踪文件，谁真正参与构�
 - 引用一致：referenced=yes 必须在检测范围（k_reference_scope）命中，referenced=no 必须零命中。
   范围是构建与运行路径，**不含** docs/ 与 third_party/ 自身：文档提到某个依赖不代表它在用；
   校验脚本自身因登记提取器会提到依赖名，因此扫描时排除它自己（k_script_relpath）。
-- 目录一致：third_party/ 下的受跟踪依赖目录与清单一一对应。被 .gitignore 忽略的本地源码树
-  （rocksdb/grpc/protobuf，见 k_untracked_dirs）不入库、无法在仓库内锁版本，故不在范围内，
-  但脚本会检查它们确实没有被 git 跟踪（有人 git add 了 ignored 树，就该改清单或改 .gitignore）。
+- 目录一致：third_party/ 下的受跟踪依赖目录与清单一一对应。Git 根可能位于本目录的上级
+  （本仓库的 storage_platform/ 就在上级 Git 根内），因此用 `git rev-parse --show-toplevel`
+  解析，并把查询路径拼回仓库相对路径。rocksdb/protobuf 是受跟踪源码树；grpc 是 Git
+  gitlink（子模块），版本锁定为 HEAD 记录的 commit。脚本只读索引/HEAD，不初始化、不修改
+  vendor checkout。
+- 归档限制：`git archive` 产物没有 Git 索引，也不含 gitlink。源码树仍逐项校验版本与引用；
+  gitlink pin 无法核对时必须显式标记 SKIP，绝不能报告成“已全部一致”。
 
 确定性：不联网、不写临时文件、不打印时间戳与绝对路径，输出按依赖名排序。同一 commit 两次
 全新检出（git archive 到 /tmp/b1、/tmp/b2）输出逐字节相同，`diff` 为空。
@@ -40,7 +44,8 @@ version.h；同一目录里还有几百个受跟踪文件，谁真正参与构�
     sed -i 's/^dir        = log4cplus$/dir        = log4cplus-x/' "$tmp/third_party/VERSION"
     python3 scripts/check_third_party_versions.py --root "$tmp"          # exit 1：清单与目录不一致
 
-退出码：0＝全部一致；1＝清单与树内不一致（版本/引用/目录/未登记提取器）；2＝用法或环境错误
+退出码：0＝已核对的依赖全部一致（归档缺少 gitlink 时输出 [SKIP] 并在结论中说明未核对项，
+不代表全部验证通过）；1＝清单与树内不一致（版本/引用/目录/未登记提取器）；2＝用法或环境错误
 （清单缺失、格式损坏、--root 不存在）。
 """
 
@@ -66,8 +71,9 @@ k_required_keys = ("dir", "name", "version", "upstream", "purpose", "referenced"
 # 引用检测范围：构建与运行路径。docs/ 与 third_party/ 自身不计（见模块 docstring）。
 k_reference_scope = ("CMakeLists.txt", "src", "scripts", "python", "worker", "web", "proto", "deploy")
 
-# .gitignore 忽略的本地源码树：不入库 → 无法在仓库内锁版本，不写进清单。
-k_untracked_dirs = frozenset({"rocksdb", "grpc", "protobuf"})
+# 兼容旧口径：现在 rocksdb/protobuf 源码与 grpc gitlink 都已被 Git 跟踪，全部进入清单。
+# 保留空集合是给非 git 归档检出的目录枚举分支用的（归档里每个存在的目录都算受跟踪）。
+k_untracked_dirs = frozenset()
 
 # 扫描时跳过的生成物/缓存目录：否则 node_modules、构建产物会被当成引用证据。
 k_skip_dir_names = frozenset(
@@ -169,11 +175,84 @@ def _extract_log4cplus(path_root: Path) -> tuple[str, str]:
     return str_version, str_rel
 
 
+def _extract_protobuf(path_root: Path) -> tuple[str, str]:
+    """返回 (树内版本, 取证文件相对路径)。"""
+    str_rel = "third_party/protobuf/CMakeLists.txt"
+    str_text = _read_text(path_root / str_rel)
+    m_ver = re.search(
+        r'^set\(protobuf_VERSION_STRING\s+"([0-9]+\.[0-9]+\.[0-9]+)"\)\s*$',
+        str_text,
+        re.MULTILINE,
+    )
+    if m_ver is None:
+        raise ManifestError(f"{str_rel}：找不到 set(protobuf_VERSION_STRING \"X.Y.Z\")")
+    return m_ver.group(1), str_rel
+
+
+def _extract_rocksdb(path_root: Path) -> tuple[str, str]:
+    """返回 (树内版本, 取证文件相对路径)。"""
+    str_rel = "third_party/rocksdb/include/rocksdb/version.h"
+    str_text = _read_text(path_root / str_rel)
+    v_parts: list[str] = []
+    for str_suffix in ("MAJOR", "MINOR", "PATCH"):
+        m_match = re.search(
+            rf"^#define\s+ROCKSDB_{str_suffix}\s+(\d+)", str_text, re.MULTILINE)
+        if m_match is None:
+            raise ManifestError(f"{str_rel}：找不到 ROCKSDB_{str_suffix}")
+        v_parts.append(m_match.group(1))
+    return ".".join(v_parts), str_rel
+
+
+def _extract_gitlink(path_root: Path, str_dir: str) -> tuple[str, str]:
+    """返回 (Git index 记录的 gitlink commit, evidence 标识)。
+
+    Note:
+        版本锁定的是 Git 索引里的子模块 commit，不需要初始化或修改 vendor checkout。
+        非 git 检出（git archive）没有 gitlink 信息，调用方必须先按 ``_git_toplevel``
+        判断并显式跳过，不能把“无法核对”伪装成通过。
+    """
+    path_top = _git_toplevel(path_root)
+    if path_top is None:
+        raise ManifestError(
+            f"third_party/{str_dir}/ 是 gitlink，但当前检出没有 Git 索引，无法核对 pin")
+    import subprocess
+
+    str_prefix = _git_prefix(path_root, path_top)
+    str_query = (f"{str_prefix}/{k_third_party_relpath}/{str_dir}"
+                 if str_prefix else f"{k_third_party_relpath}/{str_dir}")
+    try:
+        obj_proc = subprocess.run(
+            ["git", "-C", str(path_top), "ls-tree", "HEAD", "--", str_query],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ManifestError(f"无法读取 third_party/{str_dir}/ 的 gitlink pin: {exc}") from exc
+    for str_line in obj_proc.stdout.splitlines():
+        str_meta, _, _str_path = str_line.partition("\t")
+        v_fields = str_meta.split()
+        if len(v_fields) >= 3 and v_fields[0] == "160000":
+            return v_fields[2], f"gitlink:{k_third_party_relpath}/{str_dir}"
+    raise ManifestError(
+        f"third_party/{str_dir}/ 在 HEAD 中不是 gitlink（清单声明为子模块）")
+
+
+def _extract_grpc(path_root: Path) -> tuple[str, str]:
+    return _extract_gitlink(path_root, "grpc")
+
+
 # 依赖名 → 版本提取器。新增依赖必须在这里登记，否则清单里那一项会被判为「无人校验」。
 k_version_extractors = {
     "log4cplus": _extract_log4cplus,
     "nlohmann/json": _extract_nlohmann,
+    "protobuf": _extract_protobuf,
+    "rocksdb": _extract_rocksdb,
+    "grpc": _extract_grpc,
 }
+
+# 只存在于 Git index 的 gitlink 依赖：归档检出无法核对 pin，必须显式跳过而不是误报通过。
+k_gitlink_dirs = frozenset({"grpc"})
 
 
 def _parse_manifest(path_manifest: Path) -> list[Dep]:
@@ -243,29 +322,115 @@ def _parse_manifest(path_manifest: Path) -> list[Dep]:
     return v_deps
 
 
-def _git_ls_files(path_root: Path, v_paths: tuple[str, ...]) -> list[str] | None:
-    """受跟踪文件（仓库内相对路径）。非 git 检出（git archive）返回 None。
+def _git_toplevel(path_root: Path) -> Path | None:
+    """解析 path_root 所属 Git 根；非 git 检出（git archive）返回 None。
 
-    只用本地 git、不联网：能读到索引时，「引用」的口径就与 `git grep` 完全一致（只算受跟踪
-    文件），不会被工作区里未跟踪的临时文件影响。
+    不能只看 ``path_root/.git``：项目位于更大的仓库子目录时（本仓库的
+    ``storage_platform/`` 就在上级 Git 根内），那样会误判成“无索引”并跳过所有受跟踪
+    依赖。这里用 ``git rev-parse --show-toplevel`` 向上解析，且要求结果确实是
+    path_root 的祖先/自身。
     """
-    if not (path_root / ".git").exists():
-        return None
-    import subprocess  # 只在有 .git 时用；无 git 的检出走文件系统，方便离线校验归档
+    import subprocess
 
     try:
         obj_proc = subprocess.run(
-            ["git", "-C", str(path_root), "ls-files", "-z", "--", *v_paths],
+            ["git", "-C", str(path_root), "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    str_top = obj_proc.stdout.strip()
+    if not str_top:
+        return None
+    path_top = Path(str_top).resolve()
+    try:
+        path_root.resolve().relative_to(path_top)
+    except ValueError:
+        return None
+    return path_top
+
+
+def _git_prefix(path_root: Path, path_top: Path) -> str:
+    """path_root 相对 Git 根的 POSIX 前缀（Git 根本身为空串）。"""
+    str_rel = path_root.resolve().relative_to(path_top).as_posix()
+    return "" if str_rel == "." else str_rel
+
+
+def _git_ls_files(path_root: Path, v_paths: tuple[str, ...]) -> list[str] | None:
+    """受跟踪文件（相对 path_root 的路径）。非 git 检出（git archive）返回 None。
+
+    只用本地 git、不联网：能读到索引时，「引用」的口径就与 `git grep` 完全一致（只算受跟踪
+    文件），不会被工作区里未跟踪的临时文件影响。Git 根可能位于 path_root 的上级；
+    查询路径按 Git 根拼接前缀后再剥回 path_root 相对路径。
+    """
+    path_top = _git_toplevel(path_root)
+    if path_top is None:
+        return None
+    import subprocess
+
+    str_prefix = _git_prefix(path_root, path_top)
+    v_query = [f"{str_prefix}/{str_rel}" if str_prefix else str_rel for str_rel in v_paths]
+    try:
+        obj_proc = subprocess.run(
+            ["git", "-C", str(path_top), "ls-files", "-z", "--", *v_query],
             check=True,
             capture_output=True,
         )
     except (OSError, subprocess.CalledProcessError):
         return None
-    return [str_rel for str_rel in obj_proc.stdout.decode("utf-8", "replace").split("\0") if str_rel]
+    v_out: list[str] = []
+    str_lead = f"{str_prefix}/" if str_prefix else ""
+    for str_rel in obj_proc.stdout.decode("utf-8", "replace").split("\0"):
+        if not str_rel:
+            continue
+        if str_lead:
+            if not str_rel.startswith(str_lead):
+                continue
+            str_rel = str_rel[len(str_lead):]
+        v_out.append(str_rel)
+    return v_out
+
+
+def _gitlink_dirs(path_root: Path) -> set[str]:
+    """third_party/ 下由 Git index 记录为 gitlink（子模块）的一级目录。"""
+    path_top = _git_toplevel(path_root)
+    if path_top is None:
+        return set()
+    import subprocess
+
+    str_prefix = _git_prefix(path_root, path_top)
+    str_query = f"{str_prefix}/{k_third_party_relpath}" if str_prefix else k_third_party_relpath
+    try:
+        obj_proc = subprocess.run(
+            ["git", "-C", str(path_top), "ls-files", "-s", "-z", "--", str_query],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    v_dirs: set[str] = set()
+    str_lead = (f"{str_prefix}/{k_third_party_relpath}/"
+                if str_prefix else f"{k_third_party_relpath}/")
+    for by_entry in obj_proc.stdout.split(b"\0"):
+        if not by_entry:
+            continue
+        str_entry = by_entry.decode("utf-8", "replace")
+        # 格式：<mode> <object> <stage>\t<path>
+        str_meta, _, str_path = str_entry.partition("\t")
+        if not str_path.startswith(str_lead):
+            continue
+        if str_meta.split(" ", 1)[0] != "160000":
+            continue
+        str_dir = str_path[len(str_lead):].split("/", 1)[0]
+        if str_dir:
+            v_dirs.add(str_dir)
+    return v_dirs
 
 
 def _tracked_dep_dirs(path_root: Path) -> set[str] | None:
-    """third_party/ 下含受跟踪文件的一级目录。非 git 检出返回 None。"""
+    """third_party/ 下含受跟踪文件或 gitlink 的一级目录。非 git 检出返回 None。"""
     v_tracked = _git_ls_files(path_root, (k_third_party_relpath,))
     if v_tracked is None:
         return None
@@ -274,6 +439,9 @@ def _tracked_dep_dirs(path_root: Path) -> set[str] | None:
         v_parts = str_rel.split("/")
         if len(v_parts) >= 3 and v_parts[0] == k_third_party_relpath:
             v_dirs.add(v_parts[1])
+    # gitlink 本身在 ls-files 中就是一条路径（grpc），上面的 len>=3 判断已覆盖；
+    # 这里保留显式合并，便于将来 gitlink 以其他形式出现时不静默漏掉。
+    v_dirs |= _gitlink_dirs(path_root)
     return v_dirs
 
 
@@ -360,6 +528,7 @@ def main(argv: list[str]) -> int:
     v_files = _scan_files(path_root)
     v_failures: list[str] = []
     v_report: list[str] = []
+    v_skips: list[str] = []
 
     # 目录一致：受跟踪依赖目录 ↔ 清单。
     set_tracked = _tracked_dep_dirs(path_root)
@@ -384,6 +553,10 @@ def main(argv: list[str]) -> int:
             f"新增依赖必须同时登记清单与版本提取器"
         )
     for str_dir in sorted(set_manifest_dirs - set_present):
+        # 非 git 检出（git archive）不含 gitlink 条目；只能显式跳过，不能当成目录缺失失败，
+        # 也不能因为“没报错”就声称 pin 已核对。
+        if set_tracked is None and str_dir in k_gitlink_dirs:
+            continue
         v_failures.append(
             f"{k_manifest_relpath} 登记了 dir = {str_dir}，但 {k_third_party_relpath}/{str_dir}/ "
             f"不存在或没有受跟踪文件（删目录忘了改清单，或目录名写错）"
@@ -392,6 +565,13 @@ def main(argv: list[str]) -> int:
     # 版本与引用一致：逐项校验。
     for dep in v_deps_sorted:
         n_fail_before = len(v_failures)
+        if dep.str_dir in k_gitlink_dirs and set_tracked is None:
+            str_reason = (
+                f"{dep.str_name}：归档/非 git 检出没有 Git 索引，无法核对 gitlink pin "
+                f"{dep.str_version}（不是通过项）")
+            v_skips.append(str_reason)
+            v_report.append(f"  [skip] {dep.str_name} {dep.str_version}  {str_reason}")
+            continue
         obj_extractor = k_version_extractors.get(dep.str_name)
         if obj_extractor is None:
             v_failures.append(
@@ -449,6 +629,11 @@ def main(argv: list[str]) -> int:
     print("")
     for str_line in v_report:
         print(str_line)
+    if v_skips:
+        print("")
+        print(f"未核对（{len(v_skips)} 项，归档限制；不计为通过）：")
+        for str_line in v_skips:
+            print(f"  [SKIP] {str_line}")
     if v_failures:
         print("")
         print(f"不一致（{len(v_failures)}）：")
@@ -458,7 +643,12 @@ def main(argv: list[str]) -> int:
         print(f"结论：{len(v_failures)} 项不一致（exit 1）")
         return 1
     print("")
-    print(f"结论：{len(v_deps_sorted)} 项依赖的清单、树内版本与引用标记全部一致（exit 0）")
+    n_verified = len(v_deps_sorted) - len(v_skips)
+    if v_skips:
+        print(f"结论：已核对 {n_verified} 项依赖的清单、树内版本与引用标记一致；"
+              f"{len(v_skips)} 项因归档/非 git 检出无法核对（exit 0，但不代表全部依赖已验证）")
+    else:
+        print(f"结论：{len(v_deps_sorted)} 项依赖的清单、树内版本与引用标记全部一致（exit 0）")
     return 0
 
 

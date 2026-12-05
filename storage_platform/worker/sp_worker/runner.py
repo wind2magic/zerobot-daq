@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import shutil
 import tempfile
 import threading
@@ -71,6 +72,9 @@ k_publish_share = 5
 k_session_seconds_default = 3600.0
 # 会话续期余量：转换超时之外再留出的登录与传输缓冲。
 k_session_refresh_margin_seconds = 120.0
+# 空闲轮询时主动续期的上限：不能要求会话覆盖整段转换超时（默认会话本身只有 1 小时，
+# 而转换超时可达 1 小时）；否则每次空轮询都会登录一次。长任务中途由 401 续期路径兜底。
+k_session_proactive_max_seconds = 600.0
 # 租约余量上限：心跳超过（剩余租约 − 余量）未成功、或发布前剩余租约不足即中止。
 k_lease_abort_margin_seconds = 30.0
 k_publish_lease_margin_ms = 30_000.0
@@ -429,8 +433,14 @@ class WorkerRunner:
         self.m_ev_progress = None  # type: ignore[assignment]
         # 上次成功续租的本机单调时刻（租约丢失的本地判据）。
         self.m_tp_last_ok = 0.0
-        # 最近一次心跳返回的租约长度（秒），用于 _check_abort 的截止判断。
+        # 最近一次由服务端确认的租约剩余长度（秒），用于 _check_abort 与发布前判据。
         self.m_n_lease_remaining_seconds = 0.0
+        # 该值是否来自服务端租约字段（claim/心跳）。旧服务端不给字段时为 False：
+        # 发布 guard 不得把本地提示的默认租约当成服务端确认结果。
+        self.m_b_lease_known = False
+        # 最近一次 claim 请求的发出时刻（单调钟）：领取响应里的剩余按请求发出时刻
+        # 初始化，网络与处理耗时只会让确认截止更保守。
+        self.m_tp_claim_sent = 0.0
         # 任务代际：每次 _start_heartbeat / _stop_heartbeat 递增。心跳线程在每次网络返回
         # 后与每个异常分支里都要复查它：请求可能阻塞超过 join 上限，迟到响应只能作用于
         # 发请求时的任务，不能改写下一个任务的 abort / 租约 / 进度状态。
@@ -499,11 +509,28 @@ class WorkerRunner:
         """程序会话剩余寿命（秒）；会话从签发起绝对过期，按签发时刻推算。"""
         return self.m_session.session_remaining_seconds()
 
+    def _session_refresh_need_seconds(self) -> float:
+        """空闲轮询时主动续期所需的会话剩余阈值（秒）。
+
+        Returns:
+            转换超时与传输余量之和，但不高于 `k_session_proactive_max_seconds`，也不
+            高于会话估算寿命的一半。上限保证默认 1 小时会话在长任务配置下不会每次空
+            轮询都立即续期；长任务中途仍由 401 续期路径处理。
+
+        Note:
+            只用于 claim 前的空闲轮询。领取到任务后不再按整段转换超时要求会话，避免
+            把“任务需要多久”与“会话还能活多久”混为一谈。
+        """
+        n_needed = self.m_n_convert_timeout_seconds + k_session_refresh_margin_seconds
+        n_cap = min(k_session_proactive_max_seconds,
+                    max(1.0, self.m_n_session_seconds / 2.0))
+        return min(n_needed, n_cap)
+
     def _refresh_session_if_needed(self, n_needed_seconds: float) -> None:
-        """claim 前主动续期：剩余寿命不足以覆盖整段任务时先续期。
+        """claim 前主动续期：剩余寿命不足以覆盖本轮预估时先续期。
 
         Args:
-            n_needed_seconds: 本轮任务预计需要的秒数（转换超时 + 登录与传输余量）。
+            n_needed_seconds: 本轮需要的会话剩余秒数。
 
         Note:
             续期失败不阻断本轮：沿用旧令牌，claim 若仍 401 会再走一次刷新路径。
@@ -523,7 +550,10 @@ class WorkerRunner:
         Note:
             能力每次领取现构造，不缓存：同一进程内 `SP_QC_MM_MODE` 与注册表都可能变化，
             缓存会让声明与实现脱节。
+            发出时刻在请求前记录：领取响应里的租约剩余以该更早时刻为锚点初始化为
+            本机单调截止，网络与处理耗时只会让截止更保守。
         """
+        self.m_tp_claim_sent = time.monotonic()
         return self.m_tasks.claim(self.m_str_worker_id, build_capabilities())
 
     def run_forever(self) -> None:
@@ -541,10 +571,10 @@ class WorkerRunner:
         logger.info("Worker %s 启动: endpoint=%s project=%s",
                     self.m_str_worker_id, self.m_str_endpoint, self.m_str_project)
         while not self.m_b_stop.is_set():
-            # 领取前先看会话是否还够整段任务用（转换超时 + 登录/传输余量）：程序会话
-            # 从登录起绝对过期，只等 401 才续期会让超 1 小时的转换必然失败。
-            self._refresh_session_if_needed(
-                self.m_n_convert_timeout_seconds + k_session_refresh_margin_seconds)
+            # 领取前先看会话是否临近过期。主动续期阈值必须封顶：若要求会话覆盖整段
+            # 转换超时，默认 1 小时会话在空轮询时每轮都会登录（长任务配置下持续抖动）。
+            # 长任务自身中途由现有 401 续期路径兜底，不靠空轮询反复延长会话。
+            self._refresh_session_if_needed(self._session_refresh_need_seconds())
             try:
                 task = self._claim_next_task()
             except TaskApiError as exc:
@@ -608,6 +638,29 @@ class WorkerRunner:
             避免毒化队列。临时目录（state、work）都在 finally 中删除。
         """
         str_task_id = str(js_task["task_id"])
+        # 领取成功即启动心跳：get_version、审核快照、标注者查询等预读以及任何早退
+        # 清理都必须在租约覆盖之下；心跳线程首轮立即续租，不等待第一个周期。
+        self.m_n_heartbeat_seconds = self._heartbeat_seconds_for_task(js_task)
+        n_claim_sent = self.m_tp_claim_sent
+        # 该锚点属于本次领取；消费后清空，避免直接调用 _process 的嵌入方/测试复用旧值。
+        self.m_tp_claim_sent = 0.0
+        self._start_heartbeat(str_task_id, js_task, opt_tp_sent=n_claim_sent or None)
+        try:
+            self._process_claimed(js_task)
+        finally:
+            self._stop_heartbeat()
+
+    def _process_claimed(self, js_task: Dict[str, Any]) -> None:
+        """在当前任务的心跳覆盖下执行预读、转换、发布与回报。
+
+        Args:
+            js_task: 服务端返回的任务对象。
+
+        Note:
+            调用方 `_process` 在进入本方法前已启动心跳，并在返回（含异常/早退）后
+            统一停止；因此本方法内部的 `_fail` 早退不需要再管理租约。
+        """
+        str_task_id = str(js_task["task_id"])
         str_converter_name = str(js_task["converter"])
         js_parameters = js_task.get("parameters") or {}
         str_source_package = str(js_task["source_package_id"])
@@ -669,225 +722,224 @@ class WorkerRunner:
                         if not info.opt_manifest_digest:
                             self._fail(str_task_id, "已发布输入版本缺少 manifest_digest，不能绑定 QC 来源")
                             return
+                        # 预读本身可能跨多集/多次网络请求：进入扫描前与每次请求后都要
+                        # 检查本地中止/租约截止，租约已丢失就不要再继续读或准备发布。
+                        self._check_abort()
                         js_review_snapshots, js_review_errors = self._fetch_review_snapshots(
                             client, str_source_package, v_entries)
                         js_params["review_snapshots"] = js_review_snapshots
                         js_params["review_snapshot_errors"] = js_review_errors
+                        self._check_abort()
                         # 抽检报表按（任务 × 机器人 × 操作员）分层（§10.2）：操作员=
                         # 该 episode 最近一次提交的标注者，经按 episode 列状态的接口取。
                         js_params["annotator_by_episode"] = self._fetch_annotators(
                             client, str_source_package)
+                        self._check_abort()
 
-                    # 用该任务的真实租约重算心跳周期，再启动心跳线程。
-                    self.m_n_heartbeat_seconds = self._heartbeat_seconds_for_task(js_task)
-                    self._start_heartbeat(str_task_id)
-                    try:
-                        # 取消检查回调：SDK 分片/字节块之间调用，进度回调抛 JobCanceled
-                        # 语义的 WorkerAborted，实现传输中途可取消（§4.2 停止请求）。
-                        def _cancelled() -> bool:
-                            """是否已请求停止；供 SDK 进度回调在分片之间调用。"""
-                            return self.m_b_abort.is_set()
+                    # 心跳已由 _process 入口启动并覆盖整段任务，此处直接执行主体。
+                    # 取消检查回调：SDK 分片/字节块之间调用，进度回调抛 JobCanceled
+                    # 语义的 WorkerAborted，实现传输中途可取消（§4.2 停止请求）。
+                    def _cancelled() -> bool:
+                        """是否已请求停止；供 SDK 进度回调在分片之间调用。"""
+                        return self.m_b_abort.is_set()
 
-                        # 1) 下载固定输入（0-40%）：两阶段任务只下载 phase-A，计划条目
-                        # 在规划校验后补下；旧任务仍由 required_input_paths 一次选定。
-                        path_input = path_work / "input"
-                        if b_frozen:
-                            v_download = initial_download_entries(
-                                converter, v_entries, js_params)
-                        else:
-                            # 旧任务没有规划器补下其余输入：保持一次下载的旧行为。
-                            v_download = legacy_download_entries(
-                                converter, v_entries, js_params)
-                        js_limits: Dict[str, Any] = {}
-                        n_phase_a_bytes = 0
-                        if b_frozen:
+                    # 1) 下载固定输入（0-40%）：两阶段任务只下载 phase-A，计划条目
+                    # 在规划校验后补下；旧任务仍由 required_input_paths 一次选定。
+                    path_input = path_work / "input"
+                    if b_frozen:
+                        v_download = initial_download_entries(
+                            converter, v_entries, js_params)
+                    else:
+                        # 旧任务没有规划器补下其余输入：保持一次下载的旧行为。
+                        v_download = legacy_download_entries(
+                            converter, v_entries, js_params)
+                    js_limits: Dict[str, Any] = {}
+                    n_phase_a_bytes = 0
+                    if b_frozen:
+                        try:
+                            js_limits = input_plan.plan_limits()
+                        except input_plan.InputPlanError as exc:
+                            self._fail(str_task_id, f"输入规划配置不合法：{exc}")
+                            return
+                        n_phase_a_bytes = sum(int(e.get("size") or 0)
+                                              for e in v_download)
+                        if n_phase_a_bytes > js_limits["max_bytes"]:
+                            self._fail(
+                                str_task_id,
+                                f"输入下载预算超限：固定输入 {n_phase_a_bytes} 字节"
+                                f" 超过 SP_QC_MAX_DOWNLOAD_BYTES="
+                                f"{js_limits['max_bytes']}")
+                            return
+                    self._download_entries(
+                        client, str_task_id, v_download, path_input, 0,
+                        k_plan_phase_a_share if b_plan else k_download_share,
+                        _cancelled)
+
+                    # 1b) 规划并下载计划条目（仍在 0-40%）：规划在无网络子进程内完成，
+                    # 父进程校验通过后才下载；任何异常都按任务失败处理，不降级全量下载。
+                    if b_frozen:
+                        if b_plan:
+                            self._heartbeat(str_task_id, k_plan_phase_a_share)
                             try:
-                                js_limits = input_plan.plan_limits()
-                            except input_plan.InputPlanError as exc:
-                                self._fail(str_task_id, f"输入规划配置不合法：{exc}")
+                                harden_parent_process()
+                                js_plan = run_planner_in_subprocess(
+                                    str_converter_name, v_entries, path_input,
+                                    planner_parameters(js_params), path_work,
+                                    d_timeout_seconds=js_limits["timeout_seconds"],
+                                    js_spec=converter_spec(converter),
+                                    fn_cancel=_cancelled)
+                            except WorkerSandboxError:
+                                # 隔离失效不是任务失败，交给 run_forever 停 Worker。
+                                raise
+                            except ConverterError as exc:
+                                self._fail(str_task_id, f"输入规划失败：{exc}")
                                 return
-                            n_phase_a_bytes = sum(int(e.get("size") or 0)
-                                                  for e in v_download)
-                            if n_phase_a_bytes > js_limits["max_bytes"]:
+                            try:
+                                input_plan.validate_plan(
+                                    v_entries, js_plan, n_target_episode,
+                                    js_params.get("quality_config") or {}, js_limits)
+                                v_plan_entries = [
+                                    js_entry for js_entry in
+                                    input_plan.planned_entries(v_entries, js_plan)
+                                    if str(js_entry.get("path") or "")
+                                    not in {str(e.get("path") or "")
+                                            for e in v_download}]
+                            except input_plan.InputPlanError as exc:
+                                self._fail(str_task_id, f"输入计划不合法：{exc}")
+                                return
+                            n_total_bytes = n_phase_a_bytes + sum(
+                                int(e.get("size") or 0) for e in v_plan_entries)
+                            if n_total_bytes > js_limits["max_bytes"]:
                                 self._fail(
                                     str_task_id,
-                                    f"输入下载预算超限：固定输入 {n_phase_a_bytes} 字节"
-                                    f" 超过 SP_QC_MAX_DOWNLOAD_BYTES="
+                                    f"输入下载预算超限：固定输入与计划合计 "
+                                    f"{n_total_bytes} 字节超过 "
+                                    f"SP_QC_MAX_DOWNLOAD_BYTES="
                                     f"{js_limits['max_bytes']}")
                                 return
-                        self._download_entries(
-                            client, str_task_id, v_download, path_input, 0,
-                            k_plan_phase_a_share if b_plan else k_download_share,
-                            _cancelled)
+                            self._download_entries(
+                                client, str_task_id, v_plan_entries, path_input,
+                                k_plan_phase_a_share, k_download_share, _cancelled)
+                        else:
+                            js_plan = missing_planner_plan(n_target_episode)
+                        js_params["input_plan"] = js_plan
+                    self._heartbeat(str_task_id, k_download_share)
 
-                        # 1b) 规划并下载计划条目（仍在 0-40%）：规划在无网络子进程内完成，
-                        # 父进程校验通过后才下载；任何异常都按任务失败处理，不降级全量下载。
-                        if b_frozen:
-                            if b_plan:
-                                self._heartbeat(str_task_id, k_plan_phase_a_share)
-                                try:
-                                    harden_parent_process()
-                                    js_plan = run_planner_in_subprocess(
-                                        str_converter_name, v_entries, path_input,
-                                        planner_parameters(js_params), path_work,
-                                        d_timeout_seconds=js_limits["timeout_seconds"],
-                                        js_spec=converter_spec(converter),
-                                        fn_cancel=_cancelled)
-                                except WorkerSandboxError:
-                                    # 隔离失效不是任务失败，交给 run_forever 停 Worker。
-                                    raise
-                                except ConverterError as exc:
-                                    self._fail(str_task_id, f"输入规划失败：{exc}")
-                                    return
-                                try:
-                                    input_plan.validate_plan(
-                                        v_entries, js_plan, n_target_episode,
-                                        js_params.get("quality_config") or {}, js_limits)
-                                    v_plan_entries = [
-                                        js_entry for js_entry in
-                                        input_plan.planned_entries(v_entries, js_plan)
-                                        if str(js_entry.get("path") or "")
-                                        not in {str(e.get("path") or "")
-                                                for e in v_download}]
-                                except input_plan.InputPlanError as exc:
-                                    self._fail(str_task_id, f"输入计划不合法：{exc}")
-                                    return
-                                n_total_bytes = n_phase_a_bytes + sum(
-                                    int(e.get("size") or 0) for e in v_plan_entries)
-                                if n_total_bytes > js_limits["max_bytes"]:
-                                    self._fail(
-                                        str_task_id,
-                                        f"输入下载预算超限：固定输入与计划合计 "
-                                        f"{n_total_bytes} 字节超过 "
-                                        f"SP_QC_MAX_DOWNLOAD_BYTES="
-                                        f"{js_limits['max_bytes']}")
-                                    return
-                                self._download_entries(
-                                    client, str_task_id, v_plan_entries, path_input,
-                                    k_plan_phase_a_share, k_download_share, _cancelled)
-                            else:
-                                js_plan = missing_planner_plan(n_target_episode)
-                            js_params["input_plan"] = js_plan
-                        self._heartbeat(str_task_id, k_download_share)
+                    # 2) 转换（40-50%）：转换子进程不提供细粒度进度，
+                    # 进入转换即上报 50%，避免下载完成后长时间停在 40%。
+                    self._check_abort()
+                    self._heartbeat(str_task_id, k_download_share + k_convert_share)
+                    path_output = path_work / "output"
+                    # 转换启动前再次核验父进程保护状态（D7）：不经 run_forever 的路径
+                    # （测试/嵌入方直接调 _process）也不能带着未保护的父进程启动第三方
+                    # 转换器；这里失败即抛，任务走既有失败回报。沙箱内部还会再核验一次。
+                    harden_parent_process()
+                    try:
+                        # 转换在可杀死的子进程中执行并施加硬性超时（§4.3、§7）：
+                        # 挂死的转换器必须被终止，否则心跳会一直续租、租约回收永不
+                        # 生效，任务永久 RUNNING。转换运行期间轮询取消请求，
+                        # 命中即终止子进程（心跳线程仍续租到进程真正退出）。
+                        v_output = run_converter_in_subprocess(
+                            str_converter_name, v_entries, path_input, path_output,
+                            js_params, path_work,
+                            d_timeout_seconds=self._convert_timeout_for(str_converter_name),
+                            js_spec=converter_spec(converter),
+                            fn_cancel=_cancelled)
+                    except WorkerSandboxError:
+                        # 隔离失效不是任务失败：不回报 fail（会毒化队列），交给
+                        # run_forever 记录错误、置停止标志并向上传播，让 Worker
+                        # 以非零退出被 systemd 重启。
+                        raise
+                    except ConverterError as exc:
+                        self._fail(str_task_id, str(exc))
+                        return
+                    self._heartbeat(str_task_id, k_download_share + k_convert_share)
 
-                        # 2) 转换（40-50%）：转换子进程不提供细粒度进度，
-                        # 进入转换即上报 50%，避免下载完成后长时间停在 40%。
+                    # 3) 上传转换产物（50-95%）；carry 条目直接引用原 Blob
+                    self._check_abort()
+                    v_manifest_entries: List[Dict[str, Any]] = []
+                    n_upload_done = 0
+                    n_upload_total = sum(1 for item in v_output if item["source"] == "converted")
+                    for item in v_output:
                         self._check_abort()
-                        self._heartbeat(str_task_id, k_download_share + k_convert_share)
-                        path_output = path_work / "output"
-                        # 转换启动前再次核验父进程保护状态（D7）：不经 run_forever 的路径
-                        # （测试/嵌入方直接调 _process）也不能带着未保护的父进程启动第三方
-                        # 转换器；这里失败即抛，任务走既有失败回报。沙箱内部还会再核验一次。
-                        harden_parent_process()
-                        try:
-                            # 转换在可杀死的子进程中执行并施加硬性超时（§4.3、§7）：
-                            # 挂死的转换器必须被终止，否则心跳会一直续租、租约回收永不
-                            # 生效，任务永久 RUNNING。转换运行期间轮询取消请求，
-                            # 命中即终止子进程（心跳线程仍续租到进程真正退出）。
-                            v_output = run_converter_in_subprocess(
-                                str_converter_name, v_entries, path_input, path_output,
-                                js_params, path_work,
-                                d_timeout_seconds=self._convert_timeout_for(str_converter_name),
-                                js_spec=converter_spec(converter),
-                                fn_cancel=_cancelled)
-                        except WorkerSandboxError:
-                            # 隔离失效不是任务失败：不回报 fail（会毒化队列），交给
-                            # run_forever 记录错误、置停止标志并向上传播，让 Worker
-                            # 以非零退出被 systemd 重启。
-                            raise
-                        except ConverterError as exc:
-                            self._fail(str_task_id, str(exc))
-                            return
-                        self._heartbeat(str_task_id, k_download_share + k_convert_share)
-
-                        # 3) 上传转换产物（50-95%）；carry 条目直接引用原 Blob
-                        self._check_abort()
-                        v_manifest_entries: List[Dict[str, Any]] = []
-                        n_upload_done = 0
-                        n_upload_total = sum(1 for item in v_output if item["source"] == "converted")
-                        for item in v_output:
-                            self._check_abort()
-                            if item["source"] == "carry":
-                                # 按 source_path（转换器声明的源路径）或 blob_id 回指输入
-                                # 条目：源 HDF5 可能不在 hdf5/ 下（episode_386.hdf5、
-                                # raw/ep.hdf5），改写后的 path 与原路径不同。找不到时给
-                                # 可读的 ConverterError，不让 StopIteration 冒到任务错误里。
-                                js_src = self._find_source_entry(v_entries, item)
-                                # carry 的路径可以由转换器改写（例如 hdf5/{basename}），但
-                                # Blob 身份不能改写：否则不可信子进程能把一个合法源路径绑到
-                                # 同项目的另一个 Blob，发布出与输入血缘不一致的 Manifest。
-                                str_source_blob = str(js_src.get("blob_id") or "")
-                                if not str_source_blob or str(item.get("blob_id") or "") != str_source_blob:
-                                    raise ConverterError(
-                                        f"carry 条目的 Blob 身份与源 Manifest 不一致："
-                                        f"{item.get('path')}"
-                                    )
-                                v_manifest_entries.append(
-                                    {"path": item["path"], "role": item["role"],
-                                     "blob_id": str_source_blob, "size": js_src.get("size"),
-                                     "sha256": js_src.get("sha256")})
-                                continue
-                            # 上传幂等键带本地文件内容摘要：只按 task+path 组键时，重跑的
-                            # 产物字节若不同（视频编码器线程、时间基），会命中旧幂等记录
-                            # 并被判 409 idempotency_conflict。
-                            path_local = _validated_converter_output(
-                                Path(item["local_path"]), path_output)
-                            str_file_digest = _file_sha256(path_local)
-                            str_upload_key = (
-                                f"conv-{str_task_id[:16]}-{str_file_digest[:16]}-"
-                                f"{hashlib.sha256(item['path'].encode()).hexdigest()[:16]}")
-                            n_file_index = n_upload_done
-                            n_file_total = n_upload_total
-
-                            def _on_upload(n_part_done, n_part_total,
-                                           n_index=n_file_index, n_total_files=n_file_total):
-                                """把单文件上传进度映射到任务的 50–95% 区间并顺带检查取消。
-
-                                Args:
-                                    n_part_done: 本文件已传字节数。
-                                    n_part_total: 本文件总字节数；<=0 时按 0 处理。
-                                    n_index: 本文件在待传列表里的下标。
-                                    n_total_files: 待传文件数。
-                                """
-                                _check_cancel_progress(_cancelled)
-                                d_frac = (n_index + (n_part_done / n_part_total
-                                                     if n_part_total > 0 else 0.0)) \
-                                    / max(1, n_total_files)
-                                self._heartbeat(
-                                    str_task_id,
-                                    k_download_share + k_convert_share
-                                    + int(d_frac * k_upload_share))
-
-                            blob = client.upload_file(
-                                path_local,
-                                opt_idempotency_key=str_upload_key,
-                                fn_progress=_on_upload)
-                            n_upload_done += 1
-                            self._heartbeat(
-                                str_task_id,
-                                k_download_share + k_convert_share +
-                                int(n_upload_done * k_upload_share / max(1, n_upload_total)))
+                        if item["source"] == "carry":
+                            # 按 source_path（转换器声明的源路径）或 blob_id 回指输入
+                            # 条目：源 HDF5 可能不在 hdf5/ 下（episode_386.hdf5、
+                            # raw/ep.hdf5），改写后的 path 与原路径不同。找不到时给
+                            # 可读的 ConverterError，不让 StopIteration 冒到任务错误里。
+                            js_src = self._find_source_entry(v_entries, item)
+                            # carry 的路径可以由转换器改写（例如 hdf5/{basename}），但
+                            # Blob 身份不能改写：否则不可信子进程能把一个合法源路径绑到
+                            # 同项目的另一个 Blob，发布出与输入血缘不一致的 Manifest。
+                            str_source_blob = str(js_src.get("blob_id") or "")
+                            if not str_source_blob or str(item.get("blob_id") or "") != str_source_blob:
+                                raise ConverterError(
+                                    f"carry 条目的 Blob 身份与源 Manifest 不一致："
+                                    f"{item.get('path')}"
+                                )
                             v_manifest_entries.append(
                                 {"path": item["path"], "role": item["role"],
-                                 "blob_id": blob.str_blob_id, "size": blob.n_size,
-                                 "sha256": blob.str_sha256})
+                                 "blob_id": str_source_blob, "size": js_src.get("size"),
+                                 "sha256": js_src.get("sha256")})
+                            continue
+                        # 上传幂等键带本地文件内容摘要：只按 task+path 组键时，重跑的
+                        # 产物字节若不同（视频编码器线程、时间基），会命中旧幂等记录
+                        # 并被判 409 idempotency_conflict。
+                        path_local = _validated_converter_output(
+                            Path(item["local_path"]), path_output)
+                        str_file_digest = _file_sha256(path_local)
+                        str_upload_key = (
+                            f"conv-{str_task_id[:16]}-{str_file_digest[:16]}-"
+                            f"{hashlib.sha256(item['path'].encode()).hexdigest()[:16]}")
+                        n_file_index = n_upload_done
+                        n_file_total = n_upload_total
 
-                        # 4) 自动发布（95-100%）：新包 + source 引用（§4.3）
-                        self._check_abort()
-                        self._heartbeat(str_task_id, k_download_share + k_convert_share +
-                                        k_upload_share)
-                        # Manifest 请求条目只允许 path/role/blob_id（§2.2：
-                        # size/sha256 由服务端按 Blob 属性附加，调用方不可提交）。
-                        v_request_entries = [
-                            {"path": e["path"], "role": e["role"], "blob_id": e["blob_id"]}
-                            for e in v_manifest_entries]
-                        js_result = self._publish_output(
-                            client, converter, str_source_package, n_source_version,
-                            info, v_request_entries, js_parameters)
-                        self._heartbeat(str_task_id, 100)
-                    finally:
-                        self._stop_heartbeat()
+                        def _on_upload(n_part_done, n_part_total,
+                                       n_index=n_file_index, n_total_files=n_file_total):
+                            """把单文件上传进度映射到任务的 50–95% 区间并顺带检查取消。
 
+                            Args:
+                                n_part_done: 本文件已传字节数。
+                                n_part_total: 本文件总字节数；<=0 时按 0 处理。
+                                n_index: 本文件在待传列表里的下标。
+                                n_total_files: 待传文件数。
+                            """
+                            _check_cancel_progress(_cancelled)
+                            d_frac = (n_index + (n_part_done / n_part_total
+                                                 if n_part_total > 0 else 0.0)) \
+                                / max(1, n_total_files)
+                            self._heartbeat(
+                                str_task_id,
+                                k_download_share + k_convert_share
+                                + int(d_frac * k_upload_share))
+
+                        blob = client.upload_file(
+                            path_local,
+                            opt_idempotency_key=str_upload_key,
+                            fn_progress=_on_upload)
+                        n_upload_done += 1
+                        self._heartbeat(
+                            str_task_id,
+                            k_download_share + k_convert_share +
+                            int(n_upload_done * k_upload_share / max(1, n_upload_total)))
+                        v_manifest_entries.append(
+                            {"path": item["path"], "role": item["role"],
+                             "blob_id": blob.str_blob_id, "size": blob.n_size,
+                             "sha256": blob.str_sha256})
+
+                    # 4) 自动发布（95-100%）：新包 + source 引用（§4.3）
+                    self._check_abort()
+                    self._heartbeat(str_task_id, k_download_share + k_convert_share +
+                                    k_upload_share)
+                    # Manifest 请求条目只允许 path/role/blob_id（§2.2：
+                    # size/sha256 由服务端按 Blob 属性附加，调用方不可提交）。
+                    v_request_entries = [
+                        {"path": e["path"], "role": e["role"], "blob_id": e["blob_id"]}
+                        for e in v_manifest_entries]
+                    js_result = self._publish_output(
+                        client, converter, str_source_package, n_source_version,
+                        info, v_request_entries, js_parameters)
+                    self._heartbeat(str_task_id, 100)
                     # 5) 回报完成；网络失败时查询任务状态确认（§7 禁止盲目重建）。
                     self._complete_task(str_task_id, converter, js_result)
                 finally:
@@ -1041,12 +1093,15 @@ class WorkerRunner:
             读取失败不阻断 QC：返回已取到的部分，缺失的 episode 在报表里 operator 为 null。
         """
         map_out: Dict[str, str] = {}
+        self._check_abort()
         try:
             v_items = client.list_annotation_episodes(str_source_package)
         except SpError as exc:
             logger.warning("读取 episode 状态失败（抽检分层缺少操作员，跳过）：%s", exc)
             return map_out
+        self._check_abort()
         for js_item in v_items:
+            self._check_abort()
             str_annotator = str(js_item.get("annotator_id") or "")
             if str_annotator:
                 map_out[str(js_item.get("episode_index"))] = str_annotator
@@ -1081,7 +1136,9 @@ class WorkerRunner:
                     v_episodes.add(int(js_match.group(1)))
         map_out: Dict[str, Any] = {}
         map_errors: Dict[str, str] = {}
+        self._check_abort()
         for n_episode in sorted(v_episodes):
+            self._check_abort()
             try:
                 map_out[str(n_episode)] = client.list_annotation_reviews(
                     str_source_package, n_episode)
@@ -1090,6 +1147,7 @@ class WorkerRunner:
                                n_episode, exc)
                 map_out[str(n_episode)] = []
                 map_errors[str(n_episode)] = str(exc)
+            self._check_abort()
         return map_out, map_errors
 
     def _publish_output(self, client: StorageClient, converter, str_source_package: str,
@@ -1115,19 +1173,14 @@ class WorkerRunner:
         Note:
             发布前先 `get_task` 核对 `state=RUNNING` 与 `worker_id`：状态为 RUNNING 也
             可能租约临近到期，剩余不足余量即放弃，否则会把结果写到即将失效的租约上。
+            候选检索、创建包、写 Manifest 与最终 publish 之间都可能耗时，因此在每个
+            会留下服务端状态的写操作前重新核对，尤其是最终 `publish_version`。
             检索条件只用 `converted_by` + `source_task`：升级前发布的输出没有源检索
             标签，把它们并进条件会让历史输出再也匹配不到，重跑改为再造一个包。复用分支
             在任何写操作之前返回，历史输出的标签原样保留。
         """
-        # 发布前确认任务仍在本 Worker 手中（租约可能已被回收，§7）。
-        js_task = self.m_tasks.get_task(self.m_str_current_task)
-        if js_task.get("state") != "RUNNING" or \
-                js_task.get("worker_id") != self.m_str_worker_id:
-            raise WorkerAborted("任务租约已丢失，放弃发布")
-        # 状态仍是 RUNNING 也可能租约已临近到期（随后被回收）：剩余不足余量即放弃，
-        # 否则会把结果发布到即将失效的租约上。
-        if not self._lease_ok_for_publish(js_task):
-            raise WorkerAborted("任务租约剩余不足，放弃发布")
+        # 发布前确认任务仍在本 Worker 手中（租约可能已被回收，§7），且剩余租约足够。
+        self._assert_publish_lease()
         js_metadata = dict((info.opt_manifest or {}).get("metadata") or {})
         js_tags = dict(js_metadata.get("tags") or {})
         js_tags["converted_by"] = f"{converter.name}@{converter.version}"
@@ -1180,6 +1233,8 @@ class WorkerRunner:
 
         # 幂等记录以（项目, key）为主键、不区分接口：三个接口必须用不同后缀，否则同一
         # key 因请求体不同会被判为“同键不同指纹”而返回 409。
+        # 创建包会留下服务端状态：在写入前用最新观察再确认一次租约。
+        self._assert_publish_lease()
         pkg = client.create_package(opt_idempotency_key=f"{str_publish_key}-pkg")
         ver = client.create_version(
             pkg.str_package_id, 0,
@@ -1193,6 +1248,8 @@ class WorkerRunner:
             logger.info("任务 %s 的 create_version 幂等重放返回已发布版本 %s v%s，直接复用",
                         self.m_str_current_task, pkg.str_package_id, ver.n_version)
             return {"package_id": pkg.str_package_id, "version": ver.n_version}
+        # 写 Manifest 也是服务端可见状态：在最终 publish 前重新确认租约。
+        self._assert_publish_lease()
         try:
             res_manifest = client.set_manifest(pkg.str_package_id, ver.n_version, js_manifest)
         except SpConflictError:
@@ -1203,6 +1260,8 @@ class WorkerRunner:
                             self.m_str_current_task, pkg.str_package_id, ver.n_version)
                 return {"package_id": pkg.str_package_id, "version": ver.n_version}
             raise
+        # 最终不可逆提交前最后一次核对：不能把结果发布到已过期的租约上。
+        self._assert_publish_lease()
         client.publish_version(pkg.str_package_id, ver.n_version,
                                res_manifest.str_manifest_digest,
                                opt_idempotency_key=f"{str_publish_key}-pub")
@@ -1237,11 +1296,42 @@ class WorkerRunner:
                 return max(1.0, n_remaining / 3.0)
         return max(1.0, self.m_n_lease_seconds_hint / 3.0)
 
-    def _start_heartbeat(self, str_task_id: str) -> None:
+    @staticmethod
+    def _task_has_lease_fields(js_task: Dict[str, Any]) -> bool:
+        """响应是否带服务端租约时刻字段（`lease_expires_ms` 与 `server_now_ms`）。
+
+        Args:
+            js_task: claim / heartbeat / get_task 的响应。
+
+        Returns:
+            两个字段都是非布尔数值且到期时间为正时为 True。
+
+        Note:
+            只判断“字段是否可信地存在”，不判断剩余多少。没有字段时该响应本身不足以
+            确认剩余；发布路径不会临时发心跳补齐，而是直接拒绝发布。字段存在但只有旧
+            `server_now_ms` 时也不得拿它推算当前剩余。
+        """
+        n_expires_ms = js_task.get("lease_expires_ms")
+        n_server_now_ms = js_task.get("server_now_ms")
+        return (isinstance(n_expires_ms, (int, float))
+                and not isinstance(n_expires_ms, bool)
+                and math.isfinite(float(n_expires_ms))
+                and n_expires_ms > 0
+                and isinstance(n_server_now_ms, (int, float))
+                and not isinstance(n_server_now_ms, bool)
+                and math.isfinite(float(n_server_now_ms)))
+
+    def _start_heartbeat(self, str_task_id: str,
+                         opt_js_task: Optional[Dict[str, Any]] = None,
+                         opt_tp_sent: Optional[float] = None) -> None:
         """为当前任务启动心跳线程，并初始化租约与代际上下文。
 
         Args:
             str_task_id: 任务 ID。
+            opt_js_task: 领取响应；给出且带租约字段时直接用其同源差值初始化本地
+                单调截止，避免发布前还要等第一次心跳。
+            opt_tp_sent: claim 请求发出时刻（单调钟）。响应剩余以更早的发送时刻为
+                锚点，比收到响应后再起算更保守。
 
         Note:
             停止请求可能在领取任务之后、启动心跳之前到达：新事件必须继承停止状态，
@@ -1255,6 +1345,13 @@ class WorkerRunner:
         # 停止事件按任务独立：上一个任务的心跳线程超时返回后只会看到自己的事件已置位。
         ev_stop_task = threading.Event()
         ev_progress = threading.Event()
+        # 领取响应带服务端租约字段时，初始剩余就按同源差值取；否则退回心跳周期提示的
+        # 三倍，但标记为“非服务端确认”，发布 guard 不会据此放行。
+        b_lease_known = opt_js_task is not None and \
+            self._task_has_lease_fields(opt_js_task)
+        n_initial_remaining = (
+            max(0.0, self._lease_remaining_for_task(opt_js_task))
+            if b_lease_known else self.m_n_heartbeat_seconds * 3.0)
         # 上下文切换与租约基准初始化放在同一临界区：心跳线程“核对代际 + 写租约”也在这把
         # 锁内，不会观察到“仍是旧代际、字段已重置”的中间态。
         with self.m_mtx_heartbeat:
@@ -1267,9 +1364,13 @@ class WorkerRunner:
                 ev_abort.set()
             self.m_b_stop_heartbeat = ev_stop_task
             self.m_n_last_progress = 0
-            # 重置租约截止基准：任务开始时尚未有任何成功心跳。
-            self.m_tp_last_ok = time.monotonic()
-            self.m_n_lease_remaining_seconds = self.m_n_heartbeat_seconds * 3.0
+            # 重置租约截止基准：领取响应的同源租约即初始确认；没有字段时用提示值，
+            # 但不标记为服务端确认。
+            self.m_tp_last_ok = (float(opt_tp_sent)
+                                 if opt_tp_sent is not None
+                                 else time.monotonic())
+            self.m_b_lease_known = b_lease_known
+            self.m_n_lease_remaining_seconds = n_initial_remaining
             self.m_ev_progress = ev_progress
             # 本任务的心跳周期：循环等待用它而不是 self.m_n_heartbeat_seconds，后者会被
             # 下一个任务按它自己的租约改写，不应改变本任务的重试节奏。
@@ -1283,7 +1384,15 @@ class WorkerRunner:
                 with self.m_mtx_heartbeat:
                     if not self._task_context_current_locked(str_task_id, n_generation):
                         return
+                    # 已中止或本地确认的截止已过期：不再发心跳去“复活”一个可能已被
+                    # 服务端判定失效但尚未清理的租约。正常续租必须在截止之内完成。
+                    if self.m_b_abort.is_set() or self._lease_locally_expired_locked():
+                        self.m_b_abort.set()
+                        return
                     n_progress = self.m_n_last_progress
+                # 以请求发出时刻作为单调截止锚点：响应里的剩余是服务端响应时刻的值，
+                # 用更早的发送时刻去扣流逝时间只会低估剩余，不会把网络往返当成租约。
+                tp_sent = time.monotonic()
                 try:
                     js_task = self.m_tasks.heartbeat(
                         str_task_id, self.m_str_worker_id, n_progress)
@@ -1293,14 +1402,19 @@ class WorkerRunner:
                     # 租约剩余先算（纯函数、锁外）；核对代际与写字段必须原子，但计算不能
                     # 放进锁内，否则 start/stop 会被心跳线程的计算卡住。
                     n_remaining = self._lease_remaining_for_task(js_task)
+                    b_lease_known = self._task_has_lease_fields(js_task)
                     b_cancel = bool(js_task.get("cancel_requested"))
                     with self.m_mtx_heartbeat:
                         if not self._task_context_current_locked(str_task_id, n_generation):
                             logger.warning("丢弃迟到的心跳响应（任务 %s 代际 %d 已结束）",
                                            str_task_id, n_generation)
                             return
+                        # 请求期间已被停止/判定租约丢失：迟到响应不得再续租或继续发布。
+                        if self.m_b_abort.is_set():
+                            return
                         n_failures = 0
-                        self.m_tp_last_ok = time.monotonic()
+                        self.m_tp_last_ok = tp_sent
+                        self.m_b_lease_known = b_lease_known
                         self.m_n_lease_remaining_seconds = n_remaining
                         if b_cancel:
                             ev_abort.set()
@@ -1399,8 +1513,13 @@ class WorkerRunner:
         """
         n_expires_ms = js_task.get("lease_expires_ms")
         n_server_now_ms = js_task.get("server_now_ms")
-        if isinstance(n_expires_ms, (int, float)) and isinstance(n_server_now_ms, (int, float)):
-            return max(0.0, (n_expires_ms - n_server_now_ms) / 1000.0)
+        if isinstance(n_expires_ms, (int, float)) \
+                and not isinstance(n_expires_ms, bool) \
+                and isinstance(n_server_now_ms, (int, float)) \
+                and not isinstance(n_server_now_ms, bool) \
+                and math.isfinite(float(n_expires_ms)) \
+                and math.isfinite(float(n_server_now_ms)):
+            return max(0.0, (float(n_expires_ms) - float(n_server_now_ms)) / 1000.0)
         return 0.0
 
     def _heartbeat(self, str_task_id: str, n_progress: int) -> None:
@@ -1436,9 +1555,28 @@ class WorkerRunner:
             self.m_str_current_task = ""
             self.m_tp_last_ok = 0.0
             self.m_n_lease_remaining_seconds = 0.0
+            self.m_b_lease_known = False
         # join 必须在锁外：心跳线程返回后要取同一把锁才能丢弃迟到响应，
         # 持锁 join 会让 join 超时变成互等。
         self.m_thread_heartbeat.join(timeout=k_heartbeat_stop_join_seconds)
+
+    def _lease_locally_expired_locked(self) -> bool:
+        """本地确认的租约是否已经越过原截止（尚未扣减宽限余量）。
+
+        Returns:
+            已过期返回 True；没有服务端确认的租约字段时为 False（旧服务端由既有
+            心跳失败路径处理）。
+
+        Note:
+            必须持 `m_mtx_heartbeat` 调用。该判据用于两件事：不再发计划心跳去续一个
+            本地已过期的租约；发布 guard 在截止已过时直接失败关闭。正常续租应在
+            截止前由周期心跳完成，不能靠迟到的成功响应复活。
+        """
+        if not self.m_b_lease_known or self.m_tp_last_ok <= 0.0 or \
+                self.m_n_lease_remaining_seconds <= 0.0:
+            return False
+        return time.monotonic() - self.m_tp_last_ok >= \
+            self.m_n_lease_remaining_seconds
 
     def _lease_deadline_exceeded_locked(self) -> bool:
         """距上次成功续租是否已超过“租约长度 − 余量”。
@@ -1480,35 +1618,113 @@ class WorkerRunner:
         if b_expired:
             raise WorkerAborted("距上次成功续租已超过租约余量，放弃当前任务")
 
-    def _lease_ok_for_publish(self, js_task: Dict[str, Any]) -> bool:
+    def _confirmed_lease_remaining_locked(self) -> Optional[float]:
+        """按最近一次服务端确认的本机单调截止，返回当前剩余秒数。
+
+        Returns:
+            服务端确认过租约且截止基准有效时返回剩余秒数（可为 0）；否则 None。
+
+        Note:
+            必须持 `m_mtx_heartbeat` 调用。`m_n_lease_remaining_seconds` 是最近一次
+            claim/heartbeat 响应里与服务端同源算出的剩余；`m_tp_last_ok` 是对应请求的
+            本机发送时刻（claim 没有单独发送时刻时取心跳初始化时刻）。用更早的锚点扣
+            流逝时间只会低估剩余，不依赖 `get_task` 里可能来自旧 claim 的
+            `server_now_ms`，也不会从陈旧数据延长租约。
+        """
+        if not self.m_b_lease_known or self.m_tp_last_ok <= 0.0 or \
+                self.m_n_lease_remaining_seconds <= 0.0:
+            return None
+        f_elapsed = time.monotonic() - self.m_tp_last_ok
+        return max(0.0, self.m_n_lease_remaining_seconds - f_elapsed)
+
+    def _lease_ok_for_publish(self, js_task: Dict[str, Any],
+                              n_elapsed_seconds: float = 0.0) -> bool:
         """发布前的租约 guard。
 
         Args:
-            js_task: `get_task` 的返回，取 `lease_expires_ms` 与 `server_now_ms`。
+            js_task: `get_task` 的返回；优先读取服务端新增的 `lease_remaining_ms`，
+                否则使用本机已确认的单调截止。
+            n_elapsed_seconds: 该响应从请求发出到现在的保守耗时（秒）。相对剩余字段
+                与截止都按请求发出时刻向后扣减，避免把网络往返当成额外租约。
 
         Returns:
-            剩余租约大于余量为 True；服务端没给租约字段时也返回 True。
+            仍有足够剩余租约为 True；无法证明剩余或已临期返回 False。
 
         Note:
             只看 `state=RUNNING` 且 `worker_id` 匹配不够：租约快到期时状态可能仍是
             RUNNING，随后就被回收，此时发布等于在废弃租约上写入。
-            余量按租约长度缩放（租约长度 / 3，上限 `k_publish_lease_margin_ms`，未知时
-            直接用该上限）：固定 30s 在 5s 租约的部署下会让所有发布失败，长租约下又偏松。
-            旧服务端不返回租约字段时放行，心跳路径仍会判 abort。
+            不能用 GET 响应里的 `lease_expires_ms - server_now_ms` 当剩余：GET 原样
+            返回 claim/heartbeat 时写入的 `server_now_ms`，其差值只是原始授予时长，
+            长任务会把它误当作“还有很多时间”。若响应带新的相对字段则优先使用；否则
+            使用最近一次 claim/heartbeat 确认的单调截止。两者都没有时失败关闭——不
+            把“无法证明”当成“仍然有效”，也不会在发布前临时发心跳去复活已过期租约。
+            余量按租约长度缩放（租约长度 / 3，上限 `k_publish_lease_margin_ms`）。
         """
-        n_expires_ms = js_task.get("lease_expires_ms")
-        n_server_now_ms = js_task.get("server_now_ms")
-        if not isinstance(n_expires_ms, (int, float)) or \
-                not isinstance(n_server_now_ms, (int, float)):
-            return True  # 旧服务端不给租约字段：不误伤（心跳路径仍会判 abort）
-        n_remaining_ms = n_expires_ms - n_server_now_ms
-        # 租约长度：心跳线程记录的剩余租约（秒）；未知时退回固定上限。
+        n_fresh_ms = js_task.get("lease_remaining_ms")
         with self.m_mtx_heartbeat:
-            n_lease_remaining_seconds = self.m_n_lease_remaining_seconds
-        n_lease_ms = n_lease_remaining_seconds * 1000.0
-        n_margin_ms = n_lease_ms / 3.0 if n_lease_ms > 0.0 else k_publish_lease_margin_ms
+            n_confirmed = self._confirmed_lease_remaining_locked()
+            n_confirmed_lease = self.m_n_lease_remaining_seconds
+        n_elapsed_ms = max(0.0, float(n_elapsed_seconds)) * 1000.0
+        if isinstance(n_fresh_ms, (int, float)) \
+                and not isinstance(n_fresh_ms, bool) \
+                and math.isfinite(float(n_fresh_ms)):
+            n_remaining_ms = max(0.0, float(n_fresh_ms) - n_elapsed_ms)
+            n_lease_ms = n_confirmed_lease * 1000.0 if n_confirmed is not None else 0.0
+        elif n_confirmed is not None:
+            # `_confirmed_lease_remaining_locked` 已按 m_tp_last_ok（请求发出时刻）
+            # 扣掉流逝时间；这里的 elapsed 只是 GET 自身的往返，不再重复扣。
+            n_remaining_ms = n_confirmed * 1000.0
+            n_lease_ms = n_confirmed_lease * 1000.0
+        else:
+            # 既无新鲜相对字段，也无服务端确认的单调截止：无法证明当前剩余，失败关闭。
+            return False
+        n_margin_ms = n_lease_ms / 3.0 if n_lease_ms > 0.0 \
+            else k_publish_lease_margin_ms
         n_margin_ms = min(n_margin_ms, k_publish_lease_margin_ms)
         return n_remaining_ms > n_margin_ms
+
+    def _assert_publish_lease(self) -> None:
+        """在写入前重新核对任务身份与剩余租约；任何不确定都放弃发布。
+
+        Raises:
+            WorkerAborted: 已中止、查询失败、任务已不在本 Worker 手中、租约已知过期/
+                剩余不足，或无法用已有确认事实证明当前剩余。
+
+        Note:
+            每次调用都重新 `get_task`，不缓存发布开始时的观察：候选检索、创建包、
+            写 Manifest 与最终 publish 之间可能已过去足够久，租约在最终提交前失效时
+            必须停写。查询失败按失败关闭处理，不把网络异常当成“租约仍然有效”。
+            这里**不再**临时发心跳续租：已确认的本地截止过期，或 GET 只有旧
+            `server_now_ms` 而无法证明当前剩余时，直接放弃发布，避免用服务端尚未
+            清理的“过期但可被心跳复活”租约完成提交。正常周期心跳只能在原截止内续租。
+        """
+        str_task_id = self.m_str_current_task
+        if self.m_b_abort.is_set():
+            raise WorkerAborted("任务已中止，放弃发布")
+        with self.m_mtx_heartbeat:
+            if self.m_str_current_task != str_task_id:
+                raise WorkerAborted("任务租约已丢失，放弃发布")
+            b_expired = self._lease_locally_expired_locked()
+        if b_expired:
+            # 已知截止已过：即使随后 GET/心跳能“复活”租约也不得发布。
+            raise WorkerAborted("任务租约已过期，放弃发布")
+        tp_sent = time.monotonic()
+        try:
+            js_task = self.m_tasks.get_task(str_task_id)
+        except Exception as exc:  # noqa: BLE001 查询失败不能证明租约仍有效
+            raise WorkerAborted("发布前无法确认任务租约，放弃发布") from exc
+        n_elapsed = time.monotonic() - tp_sent
+        # GET 往返期间可能收到停止/租约丢失；返回后再看一次本地中止标志。
+        if self.m_b_abort.is_set():
+            raise WorkerAborted("任务已中止，放弃发布")
+        if js_task.get("state") != "RUNNING" or \
+                js_task.get("worker_id") != self.m_str_worker_id:
+            raise WorkerAborted("任务租约已丢失，放弃发布")
+        # GET 已经明确报告取消：即使剩余租约看起来充足也必须停写。
+        if bool(js_task.get("cancel_requested")):
+            raise WorkerAborted("任务已请求取消，放弃发布")
+        if not self._lease_ok_for_publish(js_task, n_elapsed_seconds=n_elapsed):
+            raise WorkerAborted("任务租约剩余不足，放弃发布")
 
     def _fail(self, str_task_id: str, str_error: str) -> None:
         """回报任务失败；回报本身失败只记 error，不再抛出。

@@ -125,7 +125,24 @@ inline constexpr uint64_t kAiQcSyncEpisodeCommandVersion = 37;
 //   工作区预览身份当成未知字段静默忽略。
 // - 独立字面量：最高支持版本漂移不得抬高它；cv37 及更早命令的字节语义不变。
 inline constexpr uint64_t kAnnotationRebindPreviewCommandVersion = 38;
-inline constexpr uint64_t kCurrentCommandVersion = kAnnotationRebindPreviewCommandVersion;
+// 39 = 会话项目切换的确定性存在性复核（`select_web_project_v2`）。
+//
+// - 旧 `select_web_project` 保持 cv=1 与既有 apply 语义（历史日志/混合版本逐字节重放）。
+// - 新 op 在 apply 内基于复制状态（project/<seg>）复核项目存在；不存在统一 not_found，
+//   不读本机配置、不读本机时钟。
+// - 独立字面量 39：只有全体成员明确支持 39 才允许提交；旧二进制重放该 op 时先因 cv
+//   高于其最高支持版本 fail-stop，而不会把旧 op 名当成同一条命令静默接受。
+inline constexpr uint64_t kSelectWebProjectV2CommandVersion = 39;
+// 40 = 训练冻结的逐集来源唯一性（`quality_workflow` 的 `snapshot-freeze` 操作）。
+//
+// - 复用历史 op `quality_workflow`（最低版本仍为 cv=7），由 storage lane 的编码器在
+//   `snapshot-freeze` 写请求上显式写 cv40；其它 quality_workflow 写请求仍用 cv10。
+// - 独立字面量 40：只有全体成员明确支持 40 才允许提交；旧节点重放该命令时因 cv 高于
+//   其最高支持版本 fail-stop，不会把唯一来源判定当成旧语义静默接受。
+// - apply 侧只接受 `quality_workflow` + `operation=snapshot-freeze` 的结构；低 cv 历史
+//   quality_workflow 命令仍按各自历史语义重放。
+inline constexpr uint64_t kTrainingFreezeUniqueSourceCommandVersion = 40;
+inline constexpr uint64_t kCurrentCommandVersion = kTrainingFreezeUniqueSourceCommandVersion;
 // 块记录与上传分片引用原子登记；旧成员必须先升级，不能忽略新字段继续施加。
 inline constexpr uint64_t kUploadPartAtomicCommandVersion = 8;
 // 基线版本：无 cv 字段的存量日志按此处理。
@@ -393,6 +410,9 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         {"prepare_annotation_v2", kWorkspaceFreezeCommandVersion},
         // cv38：标注预览重绑。独立 op 名与精确版本边界；apply 分支与登记同批提交。
         {"rebind_annotation_preview_v1", kAnnotationRebindPreviewCommandVersion},
+        // cv39：切换项目的确定性存在性复核。新 op 名让旧二进制先因版本门控 fail-stop，
+        // 而不是把缺少复核的旧 op 当成同一条命令静默接受；旧 op 仍为 cv=1。
+        {"select_web_project_v2", kSelectWebProjectV2CommandVersion},
         // 登录失败路径统一（与 apply 分支同批提交）。
         {"record_login_failure_v2", kLoginFailureV2CommandVersion},
         // cv=3：跨节点 GC 的启用标记、批量删除、回填与完成。四条命令与各自 apply 分支
@@ -720,6 +740,8 @@ inline constexpr char kSetWebUserProject[] = "set_web_user_project";
 inline constexpr char kCreateWebSession[] = "create_web_session";
 inline constexpr char kTouchWebSession[] = "touch_web_session";
 inline constexpr char kSelectWebProject[] = "select_web_project";
+// 带确定性存在性复核的切换项目命令（cv39）。旧 op 保留，历史日志重放语义不变。
+inline constexpr char kSelectWebProjectV2[] = "select_web_project_v2";
 inline constexpr char kRenewWebCsrf[] = "renew_web_csrf";
 inline constexpr char kRevokeWebSession[] = "revoke_web_session";
 inline constexpr char kRecordLoginAttempt[] = "record_login_attempt";
@@ -1082,6 +1104,9 @@ std::string encodeCreateWebSession(const std::string &strDigest, const std::stri
 /** @brief 刷新 last_seen_at（仅当距上次超过 60 秒，由 apply 依据命令带入的时间戳判定）。 */
 std::string encodeTouchWebSession(const std::string &strDigest, int64_t i64NowMs);
 std::string encodeSelectWebProject(const std::string &strDigest, const std::string &strProjectId);
+/** @brief cv39 切换项目：apply 内确定性复核项目存在；旧 op 字节语义不变。 */
+std::string encodeSelectWebProjectV2(const std::string &strDigest,
+                                     const std::string &strProjectId);
 std::string encodeRenewWebCsrf(const std::string &strDigest, const std::string &strCsrfDigest);
 std::string encodeRevokeWebSession(const std::string &strDigest);
 std::string encodeRecordLoginAttempt(const std::string &strDimension, const std::string &strSubject,

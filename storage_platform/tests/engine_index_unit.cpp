@@ -740,6 +740,92 @@ void testDeletePackageVersionIsFieldLevel(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// 采集时间筛选按时间点比较：不同 UTC 偏移与小数秒的同一时刻必须等价，边界按 RFC 3339
+// 解析；非法边界是请求错误，非法采集时间在带时间筛选时不命中。
+// 判别性：恢复字符串比较后，00:00:00.500Z 在 [00:00:00Z,00:00:01Z) 内会被排除、
+// 08:00:00+08:00 会被当成晚 8 小时，断言失败。
+void testPkgListCaptureTimeUsesInstants(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    fs::remove_all(pathRoot / "pkgidx-capture");
+    sp::Config config = makeEngineConfig(pathRoot / "pkgidx-capture");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "采集时间筛选：引擎启动");
+    waitEngineLeader(engine, "采集时间筛选");
+    const std::string strProject = "proj-capture";
+    const auto fnSeed = [&](const std::string &strPackage, const std::string &strCaptured) {
+        (void)applyCommandForTest(
+            engine, cmd::encodePutPackageMeta(
+                        strPackage, pkgMetaJson(strProject, strPackage, 1)));
+        (void)applyCommandForTest(
+            engine, cmd::encodePutPackageVersion(
+                        strPackage, 1,
+                        publishedVersionJson(strPackage, 1, "d1", "t1", strCaptured)));
+    };
+    fnSeed("cap-exact", "2026-01-01T00:00:00Z");
+    fnSeed("cap-ms", "2026-01-01T00:00:00.500Z");
+    fnSeed("cap-offset", "2026-01-01T08:00:00+08:00");
+    fnSeed("cap-900", "2026-01-01T00:00:00.900Z");
+    fnSeed("cap-before", "2025-12-31T23:59:59.999Z");
+    fnSeed("cap-upper", "2026-01-01T00:00:01Z");
+    fnSeed("cap-bad", "not-a-time");
+    // 超过 9 位的小数也必须按数值比较，不能被截断成同一个时刻。
+    fnSeed("cap-long1", "2026-01-01T00:00:00.5000000001Z");
+    fnSeed("cap-long3", "2026-01-01T00:00:00.5000000003Z");
+
+    const auto fnList = [&](const PackageQuery &query, const std::string &strWhat) {
+        const EngineResult res = engine.listPackages(strProject, query);
+        std::set<std::string> setIds;
+        if (res.m_nStatus == 200) {
+            for (const sp::Json &jsItem :
+                 res.m_jsBody.value("items", sp::Json::array())) {
+                setIds.insert(jsItem.value("package_id", std::string()));
+            }
+        }
+        check(res.m_nStatus == 200, strWhat + "：200");
+        return setIds;
+    };
+
+    PackageQuery qWhole;
+    qWhole.m_nLimit = 100;
+    qWhole.m_optFrom = "2026-01-01T00:00:00Z";
+    qWhole.m_optTo = "2026-01-01T00:00:01Z";
+    const std::set<std::string> setExpectedWhole = {"cap-exact", "cap-ms", "cap-offset",
+                                                    "cap-900", "cap-long1", "cap-long3"};
+    check(fnList(qWhole, "整秒区间") == setExpectedWhole,
+          "采集时间筛选：小数秒/带偏移的同一时刻都命中，上界排他");
+
+    PackageQuery qFractional;
+    qFractional.m_nLimit = 100;
+    qFractional.m_optFrom = "2026-01-01T00:00:00.800Z";
+    qFractional.m_optTo = "2026-01-01T00:00:01Z";
+    check(fnList(qFractional, "小数秒边界") == std::set<std::string>({"cap-900"}),
+          "采集时间筛选：小数秒边界按时间点比较（0.900 命中、0.500 排除）");
+
+    PackageQuery qLongFraction;
+    qLongFraction.m_nLimit = 100;
+    qLongFraction.m_optFrom = "2026-01-01T00:00:00.5000000002Z";
+    qLongFraction.m_optTo = "2026-01-01T00:00:01Z";
+    check(fnList(qLongFraction, "超长小数") ==
+              std::set<std::string>({"cap-900", "cap-long3"}),
+          "采集时间筛选：超过 9 位的小数按完整精度比较（0.5000000001 排除、0.5000000003 命中）");
+
+    PackageQuery qNoFilter;
+    qNoFilter.m_nLimit = 100;
+    check(fnList(qNoFilter, "无时间筛选").size() == 9,
+          "采集时间筛选：无时间筛选时不解析采集时间，旧/坏值原样保留");
+
+    PackageQuery qBadBound;
+    qBadBound.m_nLimit = 100;
+    qBadBound.m_optFrom = "2026-01-01T00:00:00";
+    const EngineResult resBad = engine.listPackages(strProject, qBadBound);
+    check(resBad.m_nStatus == 400 &&
+              resBad.m_jsBody["error"].value("code", std::string()) == "invalid_request",
+          "采集时间筛选：非法 RFC 3339 边界 -> 400 invalid_request");
+    engine.stop();
+}
+
 int runEngineIndexUnitTests(const fs::path &pathRoot) {
     testProjectIdCannotBeUsedAsPackageId(pathRoot);
     // 项目记录与包记录的键空间分离。
@@ -750,6 +836,7 @@ int runEngineIndexUnitTests(const fs::path &pathRoot) {
     testPkgIndexBatchAtomicity(pathRoot);
     testPkgIndexPurgeComplexity(pathRoot);
     testPkgIndexPagination(pathRoot);
+    testPkgListCaptureTimeUsesInstants(pathRoot);
     testConvIndexReadsAndAnnotationPrepare(pathRoot);
     testIdempotencySweepCursor(pathRoot);
     testPkgIndexSelfHeal(pathRoot);

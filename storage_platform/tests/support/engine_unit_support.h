@@ -140,6 +140,12 @@ inline uint64_t raftAppliedIndexForTest(DistributedEngine &engine) {
            return engine.m_raft != nullptr ? engine.m_raft->appliedIndex() : 0;
 }
 
+// 测试钩子：Raft 已提交索引（只读）。apply 失败时提交边界应前进而 applied 停在失败
+// 条目之前；用于断言"committed 但未施加"的窗口确实存在。
+inline uint64_t raftCommitIndexForTest(DistributedEngine &engine) {
+           return engine.m_raft != nullptr ? engine.m_raft->commitIndex() : 0;
+}
+
 // 测试钩子：本地领导身份（只读）。用于验证维护门控的非 Leader 早退。
 inline bool raftIsLeaderForTest(DistributedEngine &engine) {
            return engine.m_raft != nullptr && engine.m_raft->isLeader();

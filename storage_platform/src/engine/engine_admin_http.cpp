@@ -51,6 +51,9 @@ engine::EngineResult authError(int nStatus, const std::string &strCode,
     return {nStatus, {{"error", jsError}}};
 }
 
+// 管理结果码 → HTTP 状态（定义在在线管理入口一节，项目切换的 apply 失败也复用）。
+int adminErrorStatus(const std::string &strCode);
+
 // 专用 AI Worker 会话的最小 200 形状：
 //   - 固定 session_kind=ai_worker、scope=ai.execute；
 //   - 只带 pin 定的用户/项目，permissions 显式为空、projects 为空（无通用项目权限）；
@@ -247,18 +250,16 @@ EngineResult DistributedEngine::webLogin(const std::string &strUsername,
     // - 会话时间戳由 Leader 取值后写入命令；apply 只读取，不读本机时钟。
     //
     // - 期限按会话类别分开表达（docs/ui-username-password-auth-design.md §3.4）：
-    //   程序会话仍是"创建时刻 + WEB_PROGRAM_SESSION_SECONDS"的短期绝对期限；
-    //   浏览器会话不设闲置/绝对租约——登录后只要账号未禁用/撤销、会话未登出、
-    //   未被撤销水位覆盖就长期有效，失效只由 401 撤销判定给出。
-    // - 浏览器记录写 0 表示"无绝对期限"，不是"已过期"：webSession 的过期判断
-    //   只对程序会话成立，0 若被当成过去时刻会让每个浏览器会话在下次请求即失效。
-    // - WEB_SESSION_ABSOLUTE_SECONDS/WEB_SESSION_IDLE_SECONDS 仍写入 Cookie 的
-    //   Max-Age（见 ApiService::handleAuthLogin），本函数不再读取它们。
+    //   浏览器会话写"创建时刻 + WEB_SESSION_ABSOLUTE_SECONDS"的绝对期限，并同时受
+    //   WEB_SESSION_IDLE_SECONDS 闲置期限约束；程序会话写"创建时刻 +
+    //   WEB_PROGRAM_SESSION_SECONDS"。
+    // - 服务端以这里的记录为权威，Cookie 的 Max-Age 只是浏览器侧提示，两者不可互相替代。
     const int64_t i64CreatedAtMs = epochMsNow();
     const int64_t i64ExpiresAtMs =
-        strClient == "browser"
-            ? int64_t{0}
-            : i64CreatedAtMs + static_cast<int64_t>(m_config.m_nWebProgramSessionSeconds) * 1000;
+        i64CreatedAtMs +
+        static_cast<int64_t>(strClient == "browser" ? m_config.m_nWebSessionAbsoluteSeconds
+                                                    : m_config.m_nWebProgramSessionSeconds) *
+            1000;
     // - §8.3：清零失败计数必须在建立会话之前完成
     // 限流窗口记录与用户记录里的连续失败计数/锁定截止时间由一条原子命令（一个WriteBatch）清理
     // 清理未成功提交即返回 503
@@ -295,7 +296,7 @@ EngineResult DistributedEngine::webLogin(const std::string &strUsername,
     record.m_strUserId = optUser->m_strUserId;
     record.m_strKind = strClient;
     record.m_strScope = "metadata,transfer";
-    record.i64AbsoluteExpiresMs = i64ExpiresAtMs;  // 浏览器为 0：无绝对期限。
+    record.i64AbsoluteExpiresMs = i64ExpiresAtMs;
     Json jsSession = webSessionJson(record, *optUser);
     Json jsOut = {{"user",
                    {{"id", optUser->m_strUserId},
@@ -355,19 +356,16 @@ EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
     if (sessionCredentialRevoked(*optSession)) {
         return authError(401, "unauthorized", "会话无效");
     }
-    // - 闲置/绝对过期只对程序会话生效：浏览器会话不按时间租约过期（见 webLogin 的
-    //   期限说明），否则一次闲置或一个固定的绝对期限就会把"登录后长期有效"推翻。
-    // - 浏览器会话仍受上面的撤销判定（会话撤销、用户禁用/撤销、撤销水位）约束。
-    if (optSession->m_strKind != "browser") {
-        const bool bAbsoluteExpired = optSession->i64AbsoluteExpiresMs <= i64Now;
-        if (bAbsoluteExpired ||
-            i64Now - optSession->i64LastSeenAtMs >
-                static_cast<int64_t>(m_config.m_nWebSessionIdleSeconds) * 1000) {
-            // - 过期类型只进审计（§8.5）：客户端只需知道"请重新登录"。
-            return authError(401, "session_expired", "会话已过期，请重新登录",
-                             {{"reason", "session_expired"},
-                              {"expiry", bAbsoluteExpired ? "absolute" : "idle"}});
-        }
+    // - 浏览器与程序会话都受绝对/闲置期限约束（部署契约 30 分钟闲置、8 小时绝对）。
+    //   存量浏览器会话 absolute_expires_ms=0 时按 created_at + 配置租期补界；
+    //   缺创建时间等证据不足的情况一律按已过期处理（fail closed）。
+    // - 时间来自本次请求的 i64Now；apply 的 touch 只按命令携带的 now 推进 last_seen，
+    //   不读本机配置，因此这里不做跨节点配置相关的复制裁决。
+    std::string strExpiryReason;
+    if (webSessionExpired(*optSession, i64Now, strExpiryReason)) {
+        // - 过期类型只进审计（§8.5）：客户端只需知道"请重新登录"。
+        return authError(401, "session_expired", "会话已过期，请重新登录",
+                         {{"reason", "session_expired"}, {"expiry", strExpiryReason}});
     }
     const auto optUser = loadUserById(optSession->m_strUserId);
     if (!optUser.has_value() || optUser->m_bDisabled) {
@@ -428,6 +426,25 @@ EngineResult DistributedEngine::webSelectProject(const std::string &strSessionDi
     if (sessionCredentialRevoked(*optSession)) {
         return authError(401, "unauthorized", "会话无效");
     }
+    // - 切换项目也是会话鉴权入口：与 webSession 同一时间租期判定，过期会话不得续命。
+    std::string strExpiryReason;
+    if (webSessionExpired(*optSession, epochMsNow(), strExpiryReason)) {
+        return authError(401, "session_expired", "会话已过期，请重新登录",
+                         {{"reason", "session_expired"}, {"expiry", strExpiryReason}});
+    }
+    // - 项目必须真实存在：管理员没有逐项目授权键，只做授权检查会让不存在的项目被选中，
+    //   下一次读取时 project_id 又变回空（实测复现）。与无授权统一 404，不泄漏存在性。
+    // - 读取失败（本节点读不到）不是"不存在"：fail closed 返回可重试的 503，绝不把
+    //   I/O 故障当成项目缺失后放行或误报 404。
+    bool bProjectExists = false;
+    try {
+        bProjectExists = m_meta->getProjectRecord(strProjectId).has_value();
+    } catch (const std::exception &) {
+        return authError(503, "service_unavailable", "项目元数据读取失败，请重试");
+    }
+    if (!bProjectExists) {
+        return authError(404, "not_found", "对象不存在");
+    }
     const auto optGrant = m_meta->getGeneric(
         MetaState::cfMeta(), keyUserProject(optSession->m_strUserId, strProjectId));
     const auto optSelectingUser = loadUserById(optSession->m_strUserId);
@@ -436,9 +453,22 @@ EngineResult DistributedEngine::webSelectProject(const std::string &strSessionDi
         return authError(404, "not_found", "对象不存在");
     }
     const auto optProject = optGrant.has_value() ? decodeUserProject(*optGrant) : std::optional<WebUserProjectRecord>();
-    const auto optSelect = commit(cmd::encodeSelectWebProject(strSessionDigest, strProjectId));
+    const auto optSelect = commit(cmd::encodeSelectWebProjectV2(strSessionDigest, strProjectId));
     if (!optSelect.has_value()) {
         return authError(503, "service_unavailable", "切换项目未提交，请重试");
+    }
+    // - cv39 命令在 apply 内还会基于复制状态复核项目存在性；预检与 apply 之间项目被
+    //   删除时返回 not_found，必须映射为 404，不能被当成 200 静默接受。其它提交失败
+    //   同样按统一结果码映射。
+    try {
+        const Json jsSelect = parseJsonStrict(*optSelect, "select_web_project 结果");
+        if (!jsSelect.value("ok", false)) {
+            const std::string strCode = jsSelect.value("code", std::string("internal_error"));
+            return authError(adminErrorStatus(strCode), strCode,
+                             jsSelect.value("message", std::string("切换项目失败")));
+        }
+    } catch (const std::exception &) {
+        return authError(503, "service_unavailable", "切换项目结果不可解析，请重试");
     }
     const auto optUser = loadUserById(optSession->m_strUserId);
     Json jsProjects = Json::array();
