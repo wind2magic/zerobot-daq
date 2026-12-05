@@ -507,6 +507,35 @@ def test_token_issue_parser_error_does_not_echo_secret(
     assert "invalid arguments" in str_err
 
 
+def test_token_issue_commit_collision_preserves_private_stage(
+        monkeypatch, tmp_path, capsys):
+    """目标在签发期间被他人创建：不覆盖、不删私有 staged 令牌。"""
+
+    str_token = "1" * 64
+    path_secret = tmp_path / "token.txt"
+    monkeypatch.setattr(sp_admin_projects, "_require_project",
+                        lambda args, str_project: str_project)
+
+    def _issue(args, v_argv, opt_stdin=None):
+        # 模拟另一个进程在预留之后、发布之前占用了目标名。
+        path_secret.write_text("intruder\n", encoding="utf-8")
+        return ({"status": "QUEUED", "token": str_token}, {}, "")
+
+    monkeypatch.setattr(sp_admin_projects, "_parse_queued_result", _issue)
+    assert offline.run_offline([
+        "token", "issue", "--project", "a" * 32,
+        "--secret-output", str(path_secret),
+    ]) == 1
+    assert path_secret.read_text(encoding="utf-8") == "intruder\n"
+    v_stages = list(tmp_path.glob(".token.txt.*.tmp"))
+    assert len(v_stages) == 1
+    assert v_stages[0].read_text(encoding="utf-8") == str_token + "\n"
+    assert stat.S_IMODE(v_stages[0].stat().st_mode) == 0o600
+    str_err = capsys.readouterr().err
+    assert str_token not in str_err
+    assert "保留在" in str_err
+
+
 def test_token_issue_sanitizes_engine_stderr(monkeypatch, tmp_path, capsys):
     """成功回执里的引擎 stderr 也要先脱敏再输出。"""
 

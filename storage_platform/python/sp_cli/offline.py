@@ -20,9 +20,12 @@
 - 不提供 `sp offline native <任意子命令> ...` 之类的透传口；未知的原生命令名一律
   拒绝，不会被转发给 `storage-server`。
 - 不隐式启动服务；所有原生工具与写命令都遵循引擎自己的实例锁规则。
+- `collection publish-capture`、`feedback receive`、`feedback migrate-pins --apply`
+  在统一离线入口一律拒绝并指向顶层在线命令；`feedback migrate-pins` 仅保留 dry-run。
+  `--apply` 的 argparse 长选项缩写（如 `--ap`）也被识别并拒绝。
 - `repair-snapshot` 默认 dry-run（与原生一致），只有显式 `--apply`/`--confirm`
   才写回；本模块不会替操作者补上危险参数。
-- `sp offline token issue` 必须显式给出 `--secret-output`：先预留 0600 排他文件，
+- `sp offline token issue` 必须显式给出 `--secret-output`：先创建 0600 私有暂存文件，
   令牌只写该文件，stdout 只保留去掉 token 的 QUEUED 元数据；直接使用
   `sp-admin token issue` 仍保留历史的“明文打印一次”契约。
 """
