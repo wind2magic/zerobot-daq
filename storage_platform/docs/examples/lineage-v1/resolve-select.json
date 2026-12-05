@@ -1,0 +1,6 @@
+{
+  "expected_revision": 1,
+  "decision": "SELECT_DECLARATION",
+  "selected_record_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reason": "核对隔离机原始记录后选用此声明"
+}

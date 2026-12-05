@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "source": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "manifest_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "episodes": [
+    {
+      "episode_index": 0,
+      "decision": "REVIEW",
+      "score": 75,
+      "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+    }
+  ]
+}

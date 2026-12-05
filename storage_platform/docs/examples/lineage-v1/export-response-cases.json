@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "query_id": "66666666666666666666666666666666",
+      "as_of_registration_seq": 10,
+      "format": "json",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": "attachment; filename=\"lineage-66666666666666666666666666666666-10.json\"",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
+      },
+      "bom": false
+    },
+    {
+      "query_id": "66666666666666666666666666666666",
+      "as_of_registration_seq": 10,
+      "format": "csv",
+      "headers": {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": "attachment; filename=\"lineage-66666666666666666666666666666666-10.csv\"",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff"
+      },
+      "bom": false
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "lineage_watermark_out_of_range",
+    "message": "请求水位超过当前已提交水位"
+  },
+  "details": {
+    "requested_registration_seq": 11,
+    "current_registration_seq": 10
+  }
+}

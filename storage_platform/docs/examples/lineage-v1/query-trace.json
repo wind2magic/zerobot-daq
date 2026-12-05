@@ -1,0 +1,12 @@
+{
+  "root": {
+    "kind": "release",
+    "id": "release-fixture-001"
+  },
+  "purposes": [
+    "source",
+    "snapshot",
+    "declared",
+    "train"
+  ]
+}

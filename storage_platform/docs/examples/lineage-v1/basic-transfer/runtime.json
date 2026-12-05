@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "runtime_id": "runtime-fixture-001",
+  "files_index": {
+    "file": "runtime-files.json",
+    "sha256": "a2bdaf2bce923e150b444099dfeaffb9f77d0386421ee5143baadd1f12d6182d"
+  }
+}

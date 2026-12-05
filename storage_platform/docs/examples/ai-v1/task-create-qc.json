@@ -1,0 +1,27 @@
+{
+  "task_kind": "QC_ADVISORY",
+  "source_package_id": "55555555555555555555555555555555",
+  "source_version": 3,
+  "source_manifest_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "model_profile_id": "33333333333333333333333333333333",
+  "model_profile_revision": 1,
+  "episode_selection": [
+    {
+      "episode_id": "0",
+      "start_us": 0,
+      "end_us": 25000000,
+      "target": {
+        "submission_id": "dddddddddddddddddddddddddddddddd",
+        "annotation_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "round": 2,
+        "qc_ref": {
+          "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "version": 1,
+          "annotation_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "qc_rule_version": "qc_v2.0"
+        }
+      }
+    }
+  ],
+  "outbound_consent_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}

@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "record_type": "platform_qc",
+  "native_id": "platform_qc/ffffffffffffffffffffffffffffffff/v1/episode/0/completed",
+  "subject": {
+    "kind": "qc",
+    "id": "ffffffffffffffffffffffffffffffff",
+    "version": 1,
+    "episode_index": 0,
+    "digest": "27506fbe3ed3dd304d8500b240c45b14f4d4ec359fe3ee210ec70a5cfd2c714e"
+  },
+  "source_ref": {
+    "package_id": "ffffffffffffffffffffffffffffffff",
+    "version": 1,
+    "manifest_digest": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "native_ref": null,
+  "source": {
+    "path": "qc/episodes/000000.json",
+    "sha256": "fd8fe52061b972a06b4ddf5f290dbb870c656b303340963551be6f276e8830cc",
+    "locator": {
+      "kind": "json_pointer",
+      "value": ""
+    }
+  },
+  "links": [
+    {
+      "type": "checked_by",
+      "from": {
+        "kind": "annotation",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+      },
+      "to": {
+        "kind": "qc",
+        "id": "ffffffffffffffffffffffffffffffff",
+        "version": 1,
+        "episode_index": 0,
+        "digest": "27506fbe3ed3dd304d8500b240c45b14f4d4ec359fe3ee210ec70a5cfd2c714e"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    }
+  ],
+  "gaps": []
+}

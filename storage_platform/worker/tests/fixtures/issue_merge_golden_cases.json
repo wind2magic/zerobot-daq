@@ -1,0 +1,283 @@
+{
+ "schema_version": 1,
+ "kind": "issue_merge_golden",
+ "shared_by": ["worker/tests/test_issue_merge.py", "tests/engine_workflow_unit.cpp"],
+ "rule_source": "docs/ai-annotation-qc-issues-chunking.md §3–§4.1",
+ "contract": {
+  "group_fields": ["rule", "stream", "event_id", "severity", "category",
+                   "hard_reject", "must_handle", "training_impact",
+                   "acceptable_limitation"],
+  "group_key_normalization": {
+   "missing_text_equals_null": ["rule", "severity", "category", "stream"],
+   "missing_text_becomes": "",
+   "event_id": "缺失与 null 同为缺失态；空串是独立组",
+   "boolean_three_state": ["hard_reject", "must_handle", "acceptable_limitation",
+                           "training_impact"],
+   "explicit_values_kept": true
+  },
+  "window_domain": {
+   "unit": "us",
+   "min": 0,
+   "max": 9223372036854775807,
+   "integers": "直接取值，不经 float（超过 2^53 也不丢低位）",
+   "floats": "有限且非负，按半到偶数取整（round-half-even）",
+   "reject": ["bool", "string", "null", "object", "NaN", "Infinity",
+              "负值（含 -0.4 与 -0.0 之外的负小数）", "取整后超出 [min, max]",
+              "起大于止"],
+   "max_gap_us": 1000000
+  },
+  "connectivity": "组内按 (start, end, 原 ordinal) 排序，next.start - 已见最大 end <= max_gap_us 即连通",
+  "projection": {
+   "anchor": "组内原 ordinal 最小成员的位置；其余成员吸收、不占位",
+   "template": "组内时间排序首成员（窗口最早）；乱序输入下与 anchor 可以不同",
+   "window_us": "[组内最小 start, 组内最大 end]",
+   "merged_count": "组内审核项条数（明细未投影时等于成员数）",
+   "reason": "模板 reason + \"（共 N 处）\"",
+   "carried_fields": "除 window_us/merged_count/reason/evidence_ids 外沿用模板取值",
+   "evidence_ids": "按原 ordinal 顺序、成员内原序的稳定并集；全组都没有该键时不写"
+  },
+  "counts": {
+   "P": "len(内联 issues)，服务端 issue_summary.count",
+   "M": "P 中 must_handle != false 的条数（缺失按需处理）",
+   "R": "len(details) = Σ part.count；不参与 5000 门限",
+   "absorbed": "Σ(merged_count - 1)"
+  },
+  "server_scope": "C++ 侧只校验投影与 receipts 的一致性；issue_id 由服务端生成，fixture 不含"
+ },
+ "cases": [
+  {
+   "case_id": "half_even_points",
+   "note": "0.5/1.5/2.5/3.5 四点半到偶数取整成 [0,2]/[2,4]，首三条连通成一组；非半点单条放远（间隔超阈值）不参与合并",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "半偶 0.5", "stream": "arm/left",
+     "must_handle": true, "window_us": [0.5, 1.5]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "半偶 1.5", "stream": "arm/left",
+     "must_handle": true, "window_us": [1.5, 2.5]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "半偶 2.5", "stream": "arm/left",
+     "must_handle": true, "window_us": [2.5, 3.5]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "非半点", "stream": "arm/left",
+     "must_handle": true, "window_us": [8000000.51, 8001500.51]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "半偶 0.5（共 3 处）",
+      "stream": "arm/left", "must_handle": true,
+      "window_us": [0, 4], "merged_count": 3},
+     {"rule": "MM-J02", "severity": "P2", "reason": "非半点", "stream": "arm/left",
+      "must_handle": true, "window_us": [8000000.51, 8001500.51]}
+    ],
+    "counts": {"P": 2, "M": 2, "R": 4, "absorbed": 2}
+   }
+  },
+  {
+   "case_id": "negative_decimal_rejected",
+   "note": "-0.4 是非法端点（取整后为 0 也不接受）；该条不合并，其余照常",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "负小数", "stream": "arm/left",
+     "must_handle": true, "window_us": [-0.4, 1000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "合法", "stream": "arm/left",
+     "must_handle": true, "window_us": [0, 1000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "负小数", "stream": "arm/left",
+      "must_handle": true, "window_us": [-0.4, 1000]},
+     {"rule": "MM-J02", "severity": "P2", "reason": "合法", "stream": "arm/left",
+      "must_handle": true, "window_us": [0, 1000]}
+    ],
+    "counts": {"P": 2, "M": 2, "R": 2, "absorbed": 0}
+   }
+  },
+  {
+   "case_id": "big_integers_2e53",
+   "note": "超过 2^53 的整数端点精确保留，不能被 float 抹平",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "2^53", "stream": "arm/left",
+     "must_handle": true, "window_us": [9007199254740992, 9007199254741002]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "2^53+1", "stream": "arm/left",
+     "must_handle": true, "window_us": [9007199254741003, 9007199254741013]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "2^53（共 2 处）",
+      "stream": "arm/left", "must_handle": true,
+      "window_us": [9007199254740992, 9007199254741013], "merged_count": 2}
+    ],
+    "counts": {"P": 1, "M": 1, "R": 2, "absorbed": 1}
+   }
+  },
+  {
+   "case_id": "int64_bounds",
+   "note": "上界 2^63-1 合法，2^63 越界；起大于止非法：三者都不合并",
+   "details": [
+    {"rule": "MM-J03", "severity": "P2", "reason": "上界", "stream": "arm/right",
+     "must_handle": true, "window_us": [0, 9223372036854775807]},
+    {"rule": "MM-J03", "severity": "P2", "reason": "越界", "stream": "arm/right",
+     "must_handle": true, "window_us": [0, 9223372036854775808]},
+    {"rule": "MM-J03", "severity": "P2", "reason": "倒序", "stream": "arm/right",
+     "must_handle": true, "window_us": [9000, 8999]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J03", "severity": "P2", "reason": "上界", "stream": "arm/right",
+      "must_handle": true, "window_us": [0, 9223372036854775807]},
+     {"rule": "MM-J03", "severity": "P2", "reason": "越界", "stream": "arm/right",
+      "must_handle": true, "window_us": [0, 9223372036854775808]},
+     {"rule": "MM-J03", "severity": "P2", "reason": "倒序", "stream": "arm/right",
+      "must_handle": true, "window_us": [9000, 8999]}
+    ],
+    "counts": {"P": 3, "M": 3, "R": 3, "absorbed": 0}
+   }
+  },
+  {
+   "case_id": "bool_and_nan_endpoints_rejected",
+   "note": "布尔与 NaN 端点都是非法窗口，整条不参与合并",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "布尔", "stream": "arm/left",
+     "must_handle": true, "window_us": [true, 2000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "NaN", "stream": "arm/left",
+     "must_handle": true, "window_us": ["@nan", 3000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "正常", "stream": "arm/left",
+     "must_handle": true, "window_us": [0, 1000]}
+   ],
+   "decode": {"@nan": "NaN"},
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "布尔", "stream": "arm/left",
+      "must_handle": true, "window_us": [true, 2000]},
+     {"rule": "MM-J02", "severity": "P2", "reason": "NaN", "stream": "arm/left",
+      "must_handle": true, "window_us": ["@nan", 3000]},
+     {"rule": "MM-J02", "severity": "P2", "reason": "正常", "stream": "arm/left",
+      "must_handle": true, "window_us": [0, 1000]}
+    ],
+    "counts": {"P": 3, "M": 3, "R": 3, "absorbed": 0}
+   }
+  },
+  {
+   "case_id": "out_of_order_anchor_vs_template",
+   "note": "原序最早的成员时间居中；模板取时间最早成员（下标 1），anchor 取原序最早（下标 0）",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "中者", "stream": "arm/left",
+     "must_handle": true, "window_us": [5000, 6000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "早者", "stream": "arm/left",
+     "must_handle": true, "window_us": [0, 1000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "晚者", "stream": "arm/left",
+     "must_handle": true, "window_us": [10000, 11000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "早者（共 3 处）",
+      "stream": "arm/left", "must_handle": true,
+      "window_us": [0, 11000], "merged_count": 3}
+    ],
+    "counts": {"P": 1, "M": 1, "R": 3, "absorbed": 2}
+   }
+  },
+  {
+   "case_id": "template_carries_measure_threshold_unknown",
+   "note": "measure/threshold/unknown_facts 沿用模板（时间最早成员），不取 anchor 的取值",
+   "details": [
+    {"rule": "MM-J04", "severity": "P1", "reason": "anchor 测量", "stream": "arm/left",
+     "must_handle": true, "measure": {"value": 9.0, "unit": "1"},
+     "threshold": {"value": 8.0, "unit": "1"},
+     "unknown_facts": ["anchor_fact"], "window_us": [5000, 6000]},
+    {"rule": "MM-J04", "severity": "P1", "reason": "模板测量", "stream": "arm/left",
+     "must_handle": true, "measure": {"value": 1.5, "unit": "rad"},
+     "threshold": {"value": 1.0, "unit": "rad"},
+     "unknown_facts": ["template_fact"], "window_us": [0, 1000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J04", "severity": "P1", "reason": "模板测量（共 2 处）",
+      "stream": "arm/left", "must_handle": true,
+      "measure": {"value": 1.5, "unit": "rad"},
+      "threshold": {"value": 1.0, "unit": "rad"},
+      "unknown_facts": ["template_fact"],
+      "window_us": [0, 6000], "merged_count": 2}
+    ],
+    "counts": {"P": 1, "M": 1, "R": 2, "absorbed": 1}
+   }
+  },
+  {
+   "case_id": "evidence_union_by_original_order",
+   "note": "evidence_ids 按原 ordinal 顺序、成员内原序取并集；模板是下标 1，其 ID 排在下标 0 之后",
+   "details": [
+    {"rule": "MM-G03", "severity": "P2", "reason": "原序先", "stream": "gripper/left",
+     "must_handle": true, "window_us": [3000, 4000],
+     "evidence_ids": ["e3", "e1"]},
+    {"rule": "MM-G03", "severity": "P2", "reason": "模板", "stream": "gripper/left",
+     "must_handle": true, "window_us": [0, 1000],
+     "evidence_ids": ["e2", "e1"]},
+    {"rule": "MM-G03", "severity": "P2", "reason": "无证据", "stream": "gripper/left",
+     "must_handle": true, "window_us": [5000, 6000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-G03", "severity": "P2", "reason": "模板（共 3 处）",
+      "stream": "gripper/left", "must_handle": true, "window_us": [0, 6000],
+      "merged_count": 3, "evidence_ids": ["e3", "e1", "e2"]}
+    ],
+    "counts": {"P": 1, "M": 1, "R": 3, "absorbed": 2}
+   }
+  },
+  {
+   "case_id": "nested_window_running_max_end",
+   "note": "长窗口包住后续短窗口：running max end 不误拆",
+   "details": [
+    {"rule": "MM-J02", "severity": "P2", "reason": "长窗", "stream": "arm/left",
+     "must_handle": true, "window_us": [0, 10000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "内嵌", "stream": "arm/left",
+     "must_handle": true, "window_us": [1000, 2000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "续接", "stream": "arm/left",
+     "must_handle": true, "window_us": [9500, 30000]},
+    {"rule": "MM-J02", "severity": "P2", "reason": "远点", "stream": "arm/left",
+     "must_handle": true, "window_us": [2000000, 2001000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-J02", "severity": "P2", "reason": "长窗（共 3 处）",
+      "stream": "arm/left", "must_handle": true,
+      "window_us": [0, 30000], "merged_count": 3},
+     {"rule": "MM-J02", "severity": "P2", "reason": "远点", "stream": "arm/left",
+      "must_handle": true, "window_us": [2000000, 2001000]}
+    ],
+    "counts": {"P": 2, "M": 2, "R": 4, "absorbed": 2}
+   }
+  },
+  {
+   "case_id": "group_key_gaps_do_not_merge",
+   "note": "硬拒绝/训练影响/可接受限制任一不同即不合并；缺失与 null 同组",
+   "details": [
+    {"rule": "MM-T02", "severity": "P2", "reason": "需处理", "stream": "time_axis",
+     "must_handle": true, "hard_reject": false, "training_impact": "none",
+     "acceptable_limitation": true, "window_us": [0, 1000]},
+    {"rule": "MM-T02", "severity": "P2", "reason": "阻断", "stream": "time_axis",
+     "must_handle": true, "hard_reject": false, "training_impact": "blocks",
+     "acceptable_limitation": true, "window_us": [2000, 3000]},
+    {"rule": "MM-T02", "severity": "P2", "reason": "硬拒绝", "stream": "time_axis",
+     "must_handle": true, "hard_reject": true, "training_impact": "none",
+     "acceptable_limitation": true, "window_us": [4000, 5000]},
+    {"rule": "MM-T02", "severity": "P2", "reason": "缺失态", "stream": "time_axis",
+     "window_us": [6000, 7000]},
+    {"rule": "MM-T02", "severity": "P2", "reason": "null 态", "stream": "time_axis",
+     "must_handle": null, "window_us": [8000, 9000]}
+   ],
+   "expected": {
+    "issues": [
+     {"rule": "MM-T02", "severity": "P2", "reason": "需处理", "stream": "time_axis",
+      "must_handle": true, "hard_reject": false, "training_impact": "none",
+      "acceptable_limitation": true, "window_us": [0, 1000]},
+     {"rule": "MM-T02", "severity": "P2", "reason": "阻断", "stream": "time_axis",
+      "must_handle": true, "hard_reject": false, "training_impact": "blocks",
+      "acceptable_limitation": true, "window_us": [2000, 3000]},
+     {"rule": "MM-T02", "severity": "P2", "reason": "硬拒绝", "stream": "time_axis",
+      "must_handle": true, "hard_reject": true, "training_impact": "none",
+      "acceptable_limitation": true, "window_us": [4000, 5000]},
+     {"rule": "MM-T02", "severity": "P2", "reason": "缺失态（共 2 处）",
+      "stream": "time_axis", "window_us": [6000, 9000], "merged_count": 2}
+    ],
+    "counts": {"P": 4, "M": 4, "R": 5, "absorbed": 1}
+   }
+  }
+ ]
+}

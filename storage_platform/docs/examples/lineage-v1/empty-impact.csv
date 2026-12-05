@@ -1,0 +1,2 @@
+row_type,query_id,as_of_registration_seq,observed_at,entity_json,classification,training_basis,runtime_basis,is_inherited,path_json,evidence_ids_json,gap_codes_json,truncated,truncation_reasons_json
+REPORT,55555555555555555555555555555555,9,2026-11-10T00:00:00Z,null,,UNKNOWN,UNKNOWN,false,[],[],"[""USAGE_UNKNOWN""]",false,[]

@@ -1,0 +1,17 @@
+{
+  "type": "snapshot_uses_evidence",
+  "from": {
+    "kind": "snapshot",
+    "id": "snapshot-native-adapters-001",
+    "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+  },
+  "to": {
+    "kind": "annotation",
+    "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "episode_index": 0,
+    "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+  },
+  "scope": "RECORD",
+  "input_roles": []
+}

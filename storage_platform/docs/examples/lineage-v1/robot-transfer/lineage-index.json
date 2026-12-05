@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "transfer_id": "transfer-robot-001",
+  "created_at": "2026-11-10T00:00:00Z",
+  "records": [
+    {
+      "record_type": "deployment_event",
+      "payload_schema_version": 1,
+      "record_id": "deployment-fixture-001/start/1",
+      "producer": {
+        "component": "robot-fixture/runtime",
+        "version": "synthetic-001"
+      },
+      "occurred_at": "2026-11-10T00:00:00Z",
+      "event_seq": 1,
+      "source": {
+        "path": "deployment.json",
+        "sha256": "01366944d70e8d0505102659fac1e1aade68b88c4612e5ca8ea95655d48a35d6",
+        "locator": {
+          "kind": "json_pointer",
+          "value": ""
+        }
+      },
+      "correction": null
+    },
+    {
+      "record_type": "runtime_loaded",
+      "payload_schema_version": 1,
+      "record_id": "service-fixture-001/loaded/2",
+      "producer": {
+        "component": "robot-fixture/runtime",
+        "version": "synthetic-001"
+      },
+      "occurred_at": "2026-11-10T00:00:00Z",
+      "event_seq": 2,
+      "source": {
+        "path": "startup.json",
+        "sha256": "e4eaf6ed9a336bdee993b3123fad359bafabda8460a3efcd44c74423c7422196",
+        "locator": {
+          "kind": "json_pointer",
+          "value": ""
+        }
+      },
+      "correction": null
+    },
+    {
+      "record_type": "episode_summary",
+      "payload_schema_version": 1,
+      "record_id": "robot-fixture/online/attempt-001/summary/r1",
+      "producer": {
+        "component": "robot-fixture/collector",
+        "version": "synthetic-001"
+      },
+      "occurred_at": "2026-11-10T00:00:00Z",
+      "event_seq": null,
+      "source": {
+        "path": "episode.json",
+        "sha256": "6aa3d51d050ba4e48871a7fc33b3d49fcb5fa3e59f98c103a2ee884a9bf1c4fd",
+        "locator": {
+          "kind": "json_pointer",
+          "value": ""
+        }
+      },
+      "correction": null
+    }
+  ]
+}

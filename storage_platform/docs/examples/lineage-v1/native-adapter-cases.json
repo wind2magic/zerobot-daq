@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "project_id": "11111111111111111111111111111111",
+  "context_file": "native-adapters/source-context.json",
+  "cases": [
+    {
+      "record_type": "platform_package",
+      "file": "native-adapters/platform_package.json",
+      "source_directory": "native-adapters/sources/package",
+      "expected_record_sha256": "d3b9188bdb6735228077b0f66fb86f04ce141de2287d4e8fc14df623c7860b9c",
+      "expected_evidence_id": "e014d0d650725c6da00f013aafbf566e",
+      "expected_subject_node_id": "5067f50b3bbda3a4a4b8bd8323926afa"
+    },
+    {
+      "record_type": "platform_conversion",
+      "file": "native-adapters/platform_conversion.json",
+      "source_directory": "native-adapters/sources/conversion",
+      "expected_record_sha256": "8dc0d64d9c6406c38644703a80ae81fdf5b3534c44b8564d2d115503d5353c13",
+      "expected_evidence_id": "84dbe66dfe13ff1216058190b9e5cb68",
+      "expected_subject_node_id": "11a67be91863e7b1634b37bfcbc9dabb"
+    },
+    {
+      "record_type": "platform_annotation",
+      "file": "native-adapters/platform_annotation.json",
+      "source_directory": "native-adapters/sources/annotation",
+      "expected_record_sha256": "22259e613e37a2de6e6808d7235acb6340355dc2ce9303865458cf27f4376eb2",
+      "expected_evidence_id": "67f4db2ac040878e822c7dd3d211c30c",
+      "expected_subject_node_id": "e837fae1d42bc8967297fd3f69b98d86"
+    },
+    {
+      "record_type": "platform_qc",
+      "file": "native-adapters/platform_qc.json",
+      "source_directory": "native-adapters/sources/qc",
+      "expected_record_sha256": "e4a197b037f6b55439a30733f3eee567c25a9d28ed00590cd95cd6615ab2c71d",
+      "expected_evidence_id": "6af919caef2c4c7bfefa96ab47bb6349",
+      "expected_subject_node_id": "449f51a4d596cb1291b59ac76f1194c3"
+    },
+    {
+      "record_type": "platform_review",
+      "file": "native-adapters/platform_review.json",
+      "source_directory": "native-adapters/sources/review",
+      "expected_record_sha256": "82ecd0a8d8fc75fa1b322a19c933f56a87991e1781d0ac0da97187514f0ab981",
+      "expected_evidence_id": "eb4b43a2fd573c8bf3c7f85b338a9f53",
+      "expected_subject_node_id": "0907908e35994fe0bb9f628e7c838583"
+    },
+    {
+      "record_type": "platform_snapshot",
+      "file": "native-adapters/platform_snapshot.json",
+      "source_directory": "native-adapters/sources/snapshot",
+      "expected_record_sha256": "175d76316d2b16c39415fa4a58cd7c000cecfea99cfe83af12ebfd79714bbff4",
+      "expected_evidence_id": "6ec34ef3c7dbaee001fabd9ff43972f4",
+      "expected_subject_node_id": "e0b274c1bbaf77a302c90be59b955300"
+    }
+  ]
+}

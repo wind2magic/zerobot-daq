@@ -1,0 +1,11 @@
+import { strict as assert } from 'node:assert';
+import { mergeLayoutBaselineStates } from './visual_baseline.mjs';
+const previous = { 'packages@390': { width: 358 }, 'review@390': { width: 350 } };
+const current = { 'review@390': { width: 358 } };
+const partial = mergeLayoutBaselineStates(previous, current, true);
+assert.deepEqual(partial, { 'packages@390': { width: 358 }, 'review@390': { width: 358 } });
+assert.equal(previous['review@390'].width, 350);
+assert.deepEqual(mergeLayoutBaselineStates(previous, current, false), current);
+assert.deepEqual(mergeLayoutBaselineStates(previous, {}, true), previous);
+assert.deepEqual(mergeLayoutBaselineStates({}, current, true), current);
+console.log('ok 局部重录保留未选择状态，完整重录替换全表，源基线不变');

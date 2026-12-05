@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "episode_id": "robot-native/batch-001/attempt-001",
+  "lerobot": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "episode_index": 0,
+    "manifest_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "annotation": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "package_version": 6,
+    "file": "annotation/events.jsonl",
+    "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+  },
+  "qc": {
+    "package_id": "ffffffffffffffffffffffffffffffff",
+    "version": 1,
+    "source_package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "source_version": 6,
+    "episode_index": 0,
+    "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b",
+    "report_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "report_sha256": "fd8fe52061b972a06b4ddf5f290dbb870c656b303340963551be6f276e8830cc",
+    "versions": {
+      "qc_rule_version": "synthetic-1"
+    }
+  },
+  "review": {
+    "schema_version": 2,
+    "review_id": "77777777777777777777777777777777",
+    "review_seq": 1,
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "episode_index": 0,
+    "qc_ref": {
+      "package_id": "ffffffffffffffffffffffffffffffff",
+      "version": 1,
+      "source_package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "source_version": 6,
+      "episode_index": 0,
+      "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b",
+      "report_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "report_sha256": "fd8fe52061b972a06b4ddf5f290dbb870c656b303340963551be6f276e8830cc",
+      "versions": {
+        "qc_rule_version": "synthetic-1"
+      }
+    },
+    "decision": "ACCEPT",
+    "reviewer_id": "synthetic-reviewer",
+    "created_at": "2026-11-11T00:00:00Z",
+    "issue_resolutions": [
+      {
+        "issue_id": "addbaaec833aeaa89b742c97",
+        "status": "verified",
+        "reason": "synthetic review resolution"
+      }
+    ]
+  }
+}

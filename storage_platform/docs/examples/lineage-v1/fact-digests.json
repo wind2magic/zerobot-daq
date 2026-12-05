@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "project_id": "11111111111111111111111111111111",
+  "records": [
+    {
+      "record_type": "training_run",
+      "record_id": "run-fixture-001/source/r1",
+      "record_sha256": "f49cafe417be8b8113c0b5210273f23439c913dc13479903723bb8d44d7d452d",
+      "evidence_id": "749735d26c38f115e1fcb4046a2af0ba",
+      "seq": 2
+    },
+    {
+      "record_type": "checkpoint",
+      "record_id": "run-fixture-001/attempt-001/checkpoint/1000",
+      "record_sha256": "b2f998ddd21e24b9e032315c833be77c10b1208d1e40729ebab09d9d43fb5ce7",
+      "evidence_id": "03f18e36a505ede523fc3900988ec39f",
+      "seq": 3
+    },
+    {
+      "record_type": "model_release",
+      "record_id": "release-fixture-001/source/r1",
+      "record_sha256": "4fecba54a40593c950febb5c278a3a6836ccd19c1bce4ed2e221f92f6d410246",
+      "evidence_id": "0bd912e5368184e6d34fca06e9acab17",
+      "seq": 4
+    },
+    {
+      "record_type": "runtime_manifest",
+      "record_id": "runtime-fixture-001/manifest",
+      "record_sha256": "f2bd9af65c8dc46227a8dc8a1a37d87b8cef2f3ea64c84d343597909d8da0e46",
+      "evidence_id": "b495a813d2bedea443e61fc4988580e3",
+      "seq": 5
+    },
+    {
+      "record_type": "model_adaptation",
+      "record_id": "release-fixture-001/adaptation/r1",
+      "record_sha256": "84ecc1b14d53aa4e5197d678b954536f4963d4c0d86c7f2c006c6604c546f66f",
+      "evidence_id": "906cd40f36d98c9f39fc606b2549af17",
+      "seq": 6
+    },
+    {
+      "record_type": "deployment_event",
+      "record_id": "deployment-fixture-001/start/1",
+      "record_sha256": "3803397b1684f0aed20338c57bc05bcf5b09eb016b2e39deca0ec0f111eea7a5",
+      "evidence_id": "d42e848e249826d89ad34363e869e06d",
+      "seq": 7
+    },
+    {
+      "record_type": "runtime_loaded",
+      "record_id": "service-fixture-001/loaded/2",
+      "record_sha256": "ebbf8a34c657585dbd4f860bc53b35f1ab625581bd8e11c908bd33bd12c2a995",
+      "evidence_id": "005ca3609fc530d60c6b0bb66d60b733",
+      "seq": 8
+    },
+    {
+      "record_type": "episode_summary",
+      "record_id": "robot-fixture/online/attempt-001/summary/r1",
+      "record_sha256": "5859525e145d0258db173f37bf3759fa2919afba962294c01f353175e85fc204",
+      "evidence_id": "a1c74633daab19955548e1e5041fc333",
+      "seq": 9
+    },
+    {
+      "record_type": "data_usage",
+      "record_id": "run-fixture-001/attempt-001/usage/through-1000",
+      "record_sha256": "84dfd3c580075aaed75288e83d98d394a9e8758d9ae7af9cae805bc44242584a",
+      "evidence_id": "0060644830c43b0943bddd689cd22b2e",
+      "seq": 10
+    }
+  ]
+}

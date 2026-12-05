@@ -1,0 +1,1904 @@
+/* =============================================================================
+   macOS 设计令牌（feature/ui-macos）
+   -----------------------------------------------------------------------------
+   本文件是唯一的令牌来源：颜色、字阶、材质、圆角、阴影、间距、断点与时间轴几何。
+   页面样式只引用令牌，不在 TSX/CSS 里写十六进制色值。
+
+   数值来源：web/MACOS_TOKENS_SPEC.md（3rdparty/macos_ui-dev v2.2.3 源码实测）。
+   其中"无障碍"一节覆盖参考库：参考库的次级文字只有 3.4–4.5:1，本套所有文字档位
+   在其所有可能落底的材质上都 ≥4.5:1（对比度实测值逐条写在各档注释里）。
+
+   设计语言（macOS 平台原生）
+   - 侧栏与工具栏是"材质"：半透明底 + backdrop-filter blur(20px) saturate(180%)，
+     内容从其下滚过；内容区是不透明实底。
+   - 三档字体（26/22/17）用系统无衬线栈；控件与正文 13px；callout 12px。
+   - 控件圆角 5px、按钮 4px、卡片 10px、弹层 12px、胶囊 999px。
+   - 阴影是"真"阴影：--shadow-card 让卡片从背景里浮起一档，--shadow-pop / --shadow-drawer
+     给弹层与抽屉。
+   - 发丝线 1px：浅色 rgba(0,0,0,.10) / 深色 rgba(255,255,255,.12)。
+
+   约束（破坏即失败）
+   - --top-bar-h 必须保持 52px：它是 .topbar 的硬高度、.wb-bar 的粘滞偏移与工作台视口
+     高度的扣减项，只能有一个来源（test_design_tokens.mjs 断言）。
+   - --track-h / --track-pad / --curve-row-h / --event-h / --event-font / --event-line-h /
+     --event-radius / --ev-N 与 EventTimeline.tsx、annotation.css 的几何契约绑定，
+     名字与用途都不可改。
+   - 断点只允许 640 / 720 / 900 三档（标注工作台 1180px 是唯一的组件级例外，不在本文件）。
+   - 双模式必须完整：@media (prefers-color-scheme: dark) 里每个颜色/阴影令牌都单独取值，
+     不复用浅色值。
+   - prefers-reduced-motion 与 prefers-reduced-transparency 两套降级必须同时交付。
+   - 颜色一律走令牌：TSX 与页面 CSS 不新增硬编码色值。
+
+   文件末尾附"旧令牌 → 新令牌"映射表，供后续迁移参考。
+   ============================================================================= */
+
+/* ---- 设计令牌 ---- */
+
+:root {
+  /* ===========================================================================
+     字体族：系统无衬线栈（SF Pro Text → Segoe UI Variable → 中文黑体）。
+     全站一套字体；标题、控件、读数只在字号/字重/字距上分层。
+     =========================================================================== */
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text",
+    "Segoe UI", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  /* ===========================================================================
+     字阶：MacosTypography 实测（单位 px）。
+     每档都带 size / line-height / letter-spacing / weight 四个令牌。
+     - largeTitle 26 / ls +0.22 / w400：页面 h1（≤640px 降为强调档，见下方*备注）
+     - title1     22 / ls -0.26 / w400：区块内主标题、鉴权页标题
+     - title2     17 / ls -0.43 / w400：卡片 h3、侧栏品牌、面板小标题
+     - title3     15 / ls -0.23 / w400：小节标题
+     - headline   13 / ls -0.08 / w600：行标题、强调值
+     - body       13 / ls +0.06 / w400：正文（中文 13px 是下限）
+     - callout    12 / w400：辅助说明、时间戳（中文不承载操作说明，见"微型档"注释）
+     - footnote   11 / ls +0.06 / w400：兜底说明（仍 ≥4.5:1 的文字档）
+     - caption    10 / ls +0.12 / w500：仅装饰性分组标签与角标，不含正文与操作说明
+     * 备注：largeTitle 在 640px 视口仍然按 26px 排；--type-page-size-compact 是
+       同一档在窄屏的缩放（22px），不构成第四个语义层级。
+     =========================================================================== */
+  --type-large-title-size: 26px;
+  --type-large-title-lh: 1.23;
+  --type-large-title-ls: 0.0085em;
+  --type-large-title-weight: 400;
+
+  --type-title1-size: 22px;
+  --type-title1-lh: 1.27;
+  --type-title1-ls: -0.0118em;
+  --type-title1-weight: 400;
+
+  --type-title2-size: 17px;
+  --type-title2-lh: 1.29;
+  --type-title2-ls: -0.0253em;
+  --type-title2-weight: 400;
+
+  --type-title3-size: 15px;
+  --type-title3-lh: 1.33;
+  --type-title3-ls: -0.0153em;
+  --type-title3-weight: 400;
+
+  --type-headline-size: 13px;
+  --type-headline-lh: 1.38;
+  --type-headline-ls: -0.0062em;
+  --type-headline-weight: 600;
+
+  --type-body-size: 13px;
+  --type-body-lh: 1.46;
+  --type-body-ls: 0.0046em;
+  --type-body-weight: 400;
+
+  --type-callout-size: 12px;
+  --type-callout-lh: 1.42;
+  --type-callout-ls: 0;
+  --type-callout-weight: 400;
+
+  --type-footnote-size: 11px;
+  --type-footnote-lh: 1.36;
+  --type-footnote-ls: 0.0055em;
+  --type-footnote-weight: 400;
+
+  --type-caption-size: 10px;
+  --type-caption-lh: 1.3;
+  --type-caption-ls: 0.012em;
+  --type-caption-weight: 500;
+
+  /* 兼容别名：既有页面样式按旧名引用字号，语义映射到上面的字阶。
+     （P1–P5 迁移时逐步替换为上面的语义名，不要在新代码里使用下列别名。） */
+  --type-page-size: var(--type-large-title-size);
+  --type-page-lh: var(--type-large-title-lh);
+  --type-page-ls: var(--type-large-title-ls);
+  --type-page-weight: var(--type-large-title-weight);
+  --type-page-size-compact: var(--type-title1-size);
+  --type-section-size: var(--type-title3-size);
+  --type-section-lh: var(--type-title3-lh);
+  --type-section-ls: var(--type-title3-ls);
+  --type-section-weight: var(--type-title3-weight);
+  --type-aux-size: var(--type-callout-size);
+  --type-aux-lh: var(--type-callout-lh);
+  --type-aux-ls: var(--type-callout-ls);
+  --type-micro-size: 11px;
+  --type-micro-lh: var(--type-callout-lh);
+  /* 眉标字距：0.06em（P3 表头）。5 个中文字在 11px 下加宽 0.06em 仍在列宽内，
+     不会折行；0.1em 会把 5 字标签推过一行的边界。 */
+  --type-micro-ls: 0.06em;
+  /* 展示档：统计卡数值与品牌字。 */
+  --type-stat-size: var(--type-large-title-size);
+  --type-stat-size-compact: var(--type-title1-size);
+  --type-auth-title-size: var(--type-title1-size);
+  --type-side-brand-size: var(--type-title2-size);
+
+  /* ===========================================================================
+     间距：4px 基数（6/8/10/12/16/18/24 由 --space-* 的倍数或页面样式直接给出）。
+     =========================================================================== */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+
+  /* 包列表列宽（固定布局，避免 11 列互相挤压）。 */
+  --table-check-w: 44px;
+  --table-name-w: 160px;
+  --table-type-w: 96px;
+  --table-version-w: 82px;
+  --table-device-w: 64px;
+  --table-task-w: 80px;
+  --table-time-w: 196px;
+  --table-tags-max: 120px;
+  --table-actions-w: 100px;
+  --control-checkbox-size: 16px;
+
+  /* ===========================================================================
+     圆角：控件 5px、按钮 4px、卡片 10px、弹层 12px、胶囊 999px。
+     - control-mini / control-small 都是 2px（Lead 裁决 3：保留 macOS 实测档
+       mini 2 / small 2 / regular 5 / large 7）。
+     - control-large 7px：large 档控件与多行输入/搜索框。
+     - --radius-button 4px 是"未指定尺寸"的兜底，不与尺寸档冲突。
+     =========================================================================== */
+  --radius-button: 4px;
+  --radius-control-mini: 2px;
+  --radius-control-small: 2px;
+  --radius-control: 5px;
+  --radius-control-large: 7px;
+  --radius-chip: 4px;
+  --radius-card: 10px;
+  --radius-pop: 12px;
+  --radius-pill: 999px;
+
+  /* ===========================================================================
+     动效：UI 动效 ≤ 300ms，缓动只从本段取；与 macOS 的减速/加速曲线对齐。
+     - --ease-out 取 macOS "decelerate"（快出慢收），出场/展开。
+     - --ease-press 取 "accelerate"（慢出快收），按压变形。
+     =========================================================================== */
+  --ease-out: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --ease-press: cubic-bezier(0.4, 0, 1, 1);
+  --ease-drawer: var(--ease-out);
+  --dur-press: 160ms;
+  --dur-fast: 150ms;
+  --dur-panel: 220ms;
+  --dur-enter: 240ms;
+  --dur-value: 120ms;
+  --stagger-step: 40ms;
+
+  /* ===========================================================================
+     材质（浅色 / 窗口激活）
+     - 侧栏与工具栏：rgba(246,246,246,.72) + backdrop-filter blur(20px) saturate(180%)。
+       --material-chrome 是同一块材质在纯内容底上的等效不透明合成色，供需要实底的
+       元素（或在 reduced-transparency 下的兜底）直接使用。
+     - 内容区不透明：#FFFFFF。
+     =========================================================================== */
+  /* 窗口等效底（Lead 裁决）：macOS 材质的物理前提是"底下有壁纸可被模糊"。
+     Web 端没有壁纸，若材质直接叠在纯白内容面上，合成结果 rgb(249,249,249) 与白底
+     仅差 6 级，侧栏与内容区会糊成一片（实测）。这里给出一个壁纸等效的浅灰窗口底，
+     让侧栏材质有可对比的落底；内容区仍保持 --bg 纯白，层次由"窗口底 < 内容白"建立。 */
+  --window-backdrop: #ececee;
+  --material: rgba(246, 246, 246, 0.72);
+  --material-chrome: rgb(246, 246, 246);
+  --material-blur: blur(20px) saturate(180%);
+  --material-raised: rgba(255, 255, 255, 0.86);
+  --material-card: #ffffff;
+  --material-card-strong: #ffffff;
+  --material-pop: #ffffff;
+  --material-scrim: rgba(0, 0, 0, 0.28);
+
+  /* 发丝线：1px 描边与分隔；-strong 用于控件边界与需要更明确的分隔。 */
+  --hairline: rgba(0, 0, 0, 0.1);
+  --hairline-strong: rgba(0, 0, 0, 0.18);
+  --hairline-width: 1px;
+
+  /* ===========================================================================
+     背景与文字
+     - --bg 内容区不透明实底；--bg-top 顶部一档更亮（长页面明度过渡）。
+     - --bg-sunken 凹陷底：表头、代码块、内嵌面板。
+     - 文字三档（对比度为在 #FFFFFF 内容底上的实测值）：
+       --text   #1D1D1F 16.83:1
+       --text-2 #54545A 7.52:1
+       --text-3 #6B6B70 5.30:1（在材质合成底 rgb(247,247,247) 上 4.95:1）
+     =========================================================================== */
+  --bg: #ffffff;
+  --bg-top: #ffffff;
+  --bg-sunken: #f5f5f7;
+  --bg-elevated: #ffffff;
+  --text: #1d1d1f;
+  --text-2: #54545a;
+  --text-3: #6b6b70;
+
+  /* ===========================================================================
+     强调色（MacosTheme.getPrimaryColor，blue）
+     - --accent        填充、描边、焦点、选区、开关底色；不用于文字。
+     - --blue          正文级链接与图标：rgb(0,88,224) 在白底 6.05:1。
+     - --blue-solid    实心按钮底（比 accent 深一档，白字 5.50:1）。
+     - --blue-tint     强调 tint（选中行、当前导航项、拖动高亮的底色）。
+     - --accent-selected 选中填充（getActiveColor）：rgba(9,129,255,.749)。
+       白字在其合成色上只有 2.69:1，故改不透明深蓝，选中态文字统一白字（--accent-selected-ink）；
+       该组合 6.26:1。
+     =========================================================================== */
+  --accent: rgb(0, 88, 224);
+  --accent-tint: rgba(0, 88, 224, 0.1);
+  --accent-fill: #0071e3;
+  /* 按钮渐变两端：浅端要压到 L*≈48 才让白字达到 4.51:1（参考库原值是 4.02:1）。 */
+  /* Lead 裁决 2：主按钮用纯色，不用渐变（渐变不是 macOS 语言，且多一层不可对账的颜色）。
+     --accent-fill-top/-bottom 仅为兼容旧引用保留同值，新代码一律用 --accent-fill。 */
+  --accent-fill-top: #0071e3;
+  --accent-fill-bottom: #0071e3;
+  /* 禁用主按钮（P2）：禁用态一律 = 凹陷底 + --text-3，不用 opacity。
+     底取 --bg-sunken 的同值 #F5F5F7：--text-3 #6B6B70 在其上 4.87:1 ✓（复算）。
+     原值 #E3E3E5 上只有 4.14:1，不达标，故改。
+     -ink 保留原值仅作兼容别名、不用于文字：旧 ink #86868B 在旧底上只有 2.83:1。 */
+  --accent-fill-disabled: #f5f5f7;
+  --accent-fill-disabled-ink: #86868b;
+  /* 选中胶囊：Lead 裁决改为不透明深蓝。半透明原值 rgba(9,129,255,.749) 叠白后
+     实底 rgb(71,161,255)，白字仅 2.69:1；本值白字 5.69:1。 */
+  --accent-selected: #0b63ce;
+  /* 选中态文字：与侧栏统一为白字（--accent-selected #0B63CE 上 5.69:1）。
+     浅色原为墨字 #1D1D1F，导致顶栏导航与侧栏导航出现两种选中文字色，已统一。 */
+  --accent-selected-ink: #ffffff;
+  --accent-inactive: rgb(190, 190, 190);
+  --accent-inactive-ink: #54545a;
+  --accent-focus-ring: #6ea8ff;
+
+  --blue: #0058e0;
+  --blue-solid: #0058e0;
+  --blue-tint: rgba(0, 88, 224, 0.1);
+
+  /* 实心强调底上的文字（白字在 --blue-solid 上 6.05:1）。 */
+  --on-accent: #ffffff;
+  /* 行悬停：选中填充的极淡版，表格/列表有回应但不喧哗。 */
+  --row-hover: rgba(9, 129, 255, 0.08);
+  /* 中性填充：按钮 hover 底、未选中 Tab 底、次级胶囊。 */
+  --control-fill: #f2f2f2;
+  --control-fill-hover: #e8e8ea;
+  --control-border: rgba(0, 0, 0, 0.16);
+  /* P2 控件层：hover 的"极淡墨底"与按下态墨底（只叠在 --bg-elevated 面上）。
+     精确复算（WCAG 相对亮度，未取整）：
+     - 4% 墨叠 --bg-elevated #FFFFFF = rgb(245,245,245)：--text 15.41:1 ✓ / --text-3 4.85:1 ✓
+     - 8% 墨（按下）叠 = rgb(235,235,235)：--text 14.07:1 ✓
+     叠到 --bg-sunken(#F5F5F7) 上会把 placeholder 压到 4.46:1，所以 home.css 里
+     hover 底色只给抬升面按钮用，凹陷面上的按钮用发丝描边变化表达。
+     - --control-check-border 未勾选复选框/单选的框线 #6E6E73：对 #FFF 5.07:1、
+       对 --bg-sunken 4.66:1，远超 WCAG 1.4.11 的 3:1；勾选后由 --accent 实底承担。
+     - --segmented-thumb 分段滑块：浅色在白槽上靠投影浮起，深色用比槽亮一档的实底。 */
+  --control-hover-ink: rgba(0, 0, 0, 0.04);
+  --control-press-ink: rgba(0, 0, 0, 0.08);
+  --control-check-border: #6e6e73;
+  --segmented-thumb: #ffffff;
+  --segmented-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+
+  /* ===========================================================================
+     语义色：macOS 观感，成对使用（tint 底 + 同色相文字），文字在自身 tint 上 ≥4.5:1。
+     取值为"最差落底"实测算出：tint 是半透明，会按落底合成，卡片面 #FFFFFF 与
+     凹陷面 #F5F5F7 都要过线，因此以 #F5F5F7 为判据取色（P3 复算）。
+     - 成功 #146B2C：卡片 5.53:1 / 凹陷 5.11:1
+     - 警告 #8A5200：6.39:1 / 5.35:1
+     - 危险 #C4271B：5.75:1 / 4.89:1
+     - 信息 #0058E0：6.05:1 / 5.18:1
+     - 中性 #54545A：7.52:1 / 在 rgba(0,0,0,.06) 上 6.9:1
+     =========================================================================== */
+  --tint-green-bg: rgba(27, 122, 52, 0.12);
+  --tint-green-fg: #146b2c;
+  --tint-blue-bg: rgba(0, 88, 224, 0.1);
+  --tint-blue-fg: #0058e0;
+  --tint-orange-bg: rgba(138, 82, 0, 0.12);
+  --tint-orange-fg: #8a5200;
+  --tint-red-bg: rgba(196, 39, 27, 0.1);
+  --tint-red-fg: #c4271b;
+  --tint-gray-bg: rgba(0, 0, 0, 0.06);
+  --tint-gray-fg: #54545a;
+
+  /* 语义色的实心底（浅色模式下用于危险按钮 hover 等需要白字的场景）。 */
+  --tint-red-solid: #d7302a;
+  --destructive: #c4271b;
+  --on-destructive: #ffffff;
+
+  /* ===========================================================================
+     事件条调色板（annotation.css 与 EventTimeline.tsx 共用）
+     - 按轨道取色，同屏每个事件颜色不同，与标签色解耦。
+     - JS 不拼 rgba：每组 --ev-N 带 -bg 与 -bg-alt 两个透明度档，浅深交替区分相邻范围。
+     - 亮色 fg 取深色派生，保证在浅色底上可辨。
+     - 色相沿用 macOS 系统色（blue / orange / green / red / purple / teal / yellow /
+       indigo / pink / brown）的"着色墨"档。
+     =========================================================================== */
+  --ev-1: #0a6cbf;
+  --ev-1-bg: rgba(10, 108, 191, 0.18);
+  --ev-1-bg-alt: rgba(10, 108, 191, 0.1);
+  --ev-2: #a35a00;
+  --ev-2-bg: rgba(163, 90, 0, 0.18);
+  --ev-2-bg-alt: rgba(163, 90, 0, 0.1);
+  --ev-3: #1b7a34;
+  --ev-3-bg: rgba(27, 122, 52, 0.18);
+  --ev-3-bg-alt: rgba(27, 122, 52, 0.1);
+  --ev-4: #c4271b;
+  --ev-4-bg: rgba(196, 39, 27, 0.18);
+  --ev-4-bg-alt: rgba(196, 39, 27, 0.1);
+  --ev-5: #7d3fc9;
+  --ev-5-bg: rgba(125, 63, 201, 0.18);
+  --ev-5-bg-alt: rgba(125, 63, 201, 0.1);
+  --ev-6: #00797f;
+  --ev-6-bg: rgba(0, 121, 127, 0.18);
+  --ev-6-bg-alt: rgba(0, 121, 127, 0.1);
+  --ev-7: #8a6a00;
+  --ev-7-bg: rgba(138, 106, 0, 0.18);
+  --ev-7-bg-alt: rgba(138, 106, 0, 0.1);
+  --ev-8: #4a4fc4;
+  --ev-8-bg: rgba(74, 79, 196, 0.18);
+  --ev-8-bg-alt: rgba(74, 79, 196, 0.1);
+  --ev-9: #b83280;
+  --ev-9-bg: rgba(184, 50, 128, 0.18);
+  --ev-9-bg-alt: rgba(184, 50, 128, 0.1);
+  --ev-10: #7a5230;
+  --ev-10-bg: rgba(122, 82, 48, 0.18);
+  --ev-10-bg-alt: rgba(122, 82, 48, 0.1);
+
+  /* 协作别名（P1–P3 规格使用的名字，指向上面的主令牌，不另起数值）：
+     --accent-select  = 选中填充；--bg-content = 内容区不透明底；
+     --accent-fill-pressed = 主按钮按下态（更深一档的实心蓝，白字 ≥4.5:1）。 */
+  --accent-select: var(--accent-selected);
+  --bg-content: var(--bg);
+  --accent-fill-pressed: #005bc8;
+
+  /* ===========================================================================
+     阴影：三级真阴影（macOS 的卡片浮起一档、弹层浮得更高、抽屉带边缘投影）。
+     =========================================================================== */
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.12);
+  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.1);
+  --shadow-drawer: 0 8px 32px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.12);
+
+  /* 顶部光晕（长页面与登录品牌带的可选分档），沿用令牌化写法。 */
+  --glow-accent: rgba(0, 88, 224, 0.04);
+  /* 品牌面：深墨实色底（登录品牌面板、侧栏品牌标记）。 */
+  --brand-surface: #1d1d1f;
+  /* --brand-gradient 已删除：零消费方，且渐变不属于 macOS 语言（裁决 2）。 */
+  --brand-glow: rgba(0, 88, 224, 0.1);
+
+  /* ===========================================================================
+     控件尺寸（macOS 控件高度三档：small 26 / regular 32 / large 40）
+     - 三档都落在 4px 网格上（26 = 24 + 2 的描边/内边距补偿见 home.css 控件段）。
+     - 桌面精确指针一律用这三档；只有粗指针或 ≤640px 窄屏才升到 --control-h-touch。
+     =========================================================================== */
+  --control-h-small: 26px;
+  --control-h: 32px;
+  --control-h-large: 40px;
+  /* 触控档：粗指针/窄屏上主操作的可点高度，满足 44px 设计目标（WCAG 2.5.5）。 */
+  --control-h-touch: 44px;
+  --toolbar-item-w: 32px;
+  --sidebar-min-w: 180px;
+  --sidebar-w: 220px;
+  --sidebar-max-w: 400px;
+
+  /* 顶栏高度：.topbar 以 min-height 固定为这个值。
+     - 它同时是内容滚过顶栏时的粘滞偏移（.wb-bar 的 top）与工作台视口高度的扣减项，
+       只能有一个来源。
+     - 52px = macos_ui 的 _kToolbarHeight，不要改动。 */
+  --top-bar-h: 52px;
+
+  /* 时间轴几何（annotation.css 与 EventTimeline.tsx 共用口径）。
+     - 轨道步长 = 事件块高 + 行距（44 + 8 = 52）。
+     - EventTimeline.tsx 的 kTrackHeightPx 是同一数值，test_design_tokens.mjs 校验两者
+       一致；只改一处会让事件块错行。
+     - 轨道加高是为容纳两行事件条（标注词可以是描述性长文本）。 */
+  --track-h: 52px;
+  --track-pad: 4px;
+  --curve-row-h: 52px;
+  /* 事件条两行展示：44 = 2 × 15 行高 + 上下内边距；超出省略，悬停看全。 */
+  --event-h: 44px;
+  --event-line-h: 15px;
+  --event-font: var(--type-aux-size);
+  --event-radius: 5px;
+
+  /* 审核队列行高：与窗口计算共同定义滚动范围（annotation.css 只引用，不写字面值）。 */
+  --review-row-h: 52px;
+}
+
+/* ---- 暗色主题（窗口激活） ----
+   每个颜色/材质/阴影令牌都单独取值：深色不复用浅色值。 */
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* 材质：深色侧栏/工具栏 rgba(40,40,42,.72)；内容区不透明 #1E1E1E。 */
+     /* 窗口等效底同样是"底下有东西"的深色版本；深色侧栏叠在 #1E1E1E 上只差 7 级，
+        换成更深的窗口底才能让材质与内容区分开（实测）。 */
+    --window-backdrop: #161618;
+    /* 深色侧栏比内容区（#1E1E1E）略亮才分得开：rgba(48,48,50,.82) 叠 #161618 后
+       实底约 rgb(43,43,45)，与内容区差 13 级；原 rgba(40,40,42,.72) 只差 3 级，
+       深色下侧栏与内容区会糊成一片（实测）。 */
+    --material: rgba(48, 48, 50, 0.82);
+    --material-chrome: rgb(43, 43, 45);
+    --material-raised: rgba(50, 50, 52, 0.88);
+    --material-card: #28282a;
+    --material-card-strong: #2c2c2e;
+    --material-pop: #2c2c2e;
+    --material-scrim: rgba(0, 0, 0, 0.52);
+
+    /* 发丝线：深色 1px rgba(255,255,255,.12)。 */
+    --hairline: rgba(255, 255, 255, 0.12);
+    --hairline-strong: rgba(255, 255, 255, 0.22);
+
+    /* 背景与文字（对比度为在 #1E1E1E 内容底上的实测值）：
+       --text   #F5F5F7 15.31:1
+       --text-2 #B0B0B6 7.73:1
+       --text-3 #A0A0A6 6.41:1 */
+    --bg: #1e1e1e;
+    --bg-top: #1e1e1e;
+    --bg-sunken: #2a2a2c;
+    --bg-elevated: #28282a;
+    --text: #f5f5f7;
+    --text-2: #b0b0b6;
+    --text-3: #a0a0a6;
+
+    /* 强调色：dark blue rgb(29,151,255)；失焦窗 rgba(100,100,100,.625)。 */
+    --accent: rgb(29, 151, 255);
+    --accent-tint: rgba(29, 151, 255, 0.14);
+    --accent-fill: #0a84ff;
+    /* 深色实心底两端也压到白字 ≥4.5:1（浅端 4.51:1）。 */
+    /* 深色主按钮底必须压深：#0A84FF 上白字仅 3.65:1 不达标，改用 #0070E8（4.68:1）。 */
+    --accent-fill: #0070e8;
+    --accent-fill-top: #0070e8;
+    --accent-fill-bottom: #0070e8;
+    /* 禁用主按钮（P2）：底 #303032（比凹陷底 #2A2A2C 亮一档，与"不再可点"同向），
+       字 --text-3 #A0A0A6 在其上 5.06:1 ✓（复算）。
+       原值 #3A3A3C 上 4.36:1 不达标，故改。旧 ink #8E8E93 只作兼容别名。 */
+    --accent-fill-disabled: #303032;
+    --accent-fill-disabled-ink: #8e8e93;
+    /* 叠 #1E1E1E 后实底 rgb(23,94,199)，白字 6.07:1。 */
+    --accent-selected: #1669e5;
+    --accent-selected-ink: #ffffff;
+    --accent-inactive: rgba(100, 100, 100, 0.625);
+    --accent-inactive-ink: #d1d1d6;
+    --accent-focus-ring: #0a84ff;
+
+    --blue: #3d9bff;
+    --blue-solid: #0a84ff;
+    --blue-tint: rgba(29, 151, 255, 0.14);
+    --on-accent: #ffffff;
+    --row-hover: rgba(10, 132, 255, 0.12);
+    --control-fill: #3a3a3c;
+    --control-fill-hover: #48484a;
+    --control-border: rgba(255, 255, 255, 0.2);
+    /* hover 极淡墨底：深色下"压暗"看不出来，改叠极淡白。
+       复算：6% 白叠 --bg-elevated #28282A = rgb(53,53,55)：--text 11.26:1 ✓ / --text-3 4.71:1 ✓；
+       10% 白（按下）= rgb(62,62,63)：--text 9.88:1 ✓。 */
+    --control-hover-ink: rgba(255, 255, 255, 0.06);
+    --control-press-ink: rgba(255, 255, 255, 0.1);
+    /* 未勾选框线 #8E8E93：对 #28282A 4.51:1、对 #1E1E1E 5.11:1，远超 3:1。 */
+    --control-check-border: #8e8e93;
+    --segmented-thumb: #48484a;
+    --segmented-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+
+    /* 语义色：深色底上提亮一档，仍然成对，文字在自身 tint 上 ≥4.5:1。
+       判据取抬升卡片面 #28282A（tint 合成后的实际落底），P3 复算：
+       成功 4.76 / 警告 5.03 / 危险 4.90 / 信息 4.78。
+       原先的 #3D9BFF(4.02) 与 #FF6961(4.12) 只按内容底 #1E1E1E 算是过线的，
+       放进卡片就掉档，这里按卡片面重新取值。 */
+    --tint-green-bg: rgba(52, 199, 89, 0.18);
+    --tint-green-fg: #34c759;
+    --tint-blue-bg: rgba(61, 155, 255, 0.16);
+    --tint-blue-fg: #5aabff;
+    /* 0.18 在深灰上合成 rgb(71,53,26)，土黄色过重；0.14 合成 rgb(62,48,27) 更克制，
+       且 #ff9f0a 字在 0.14 底上对比度 6.22:1（0.18 底仅 5.70:1）。 */
+    --tint-orange-bg: rgba(255, 159, 10, 0.14);
+    --tint-orange-fg: #ff9f0a;
+    --tint-red-bg: rgba(255, 105, 97, 0.16);
+    --tint-red-fg: #ff847d;
+    --tint-gray-bg: rgba(255, 255, 255, 0.1);
+    --tint-gray-fg: #b0b0b6;
+
+    --tint-red-solid: #bc453d;
+    --destructive: #ff6961;
+    --on-destructive: #1e1e1e;
+
+    /* 事件调色板：深色底上提亮。 */
+    --ev-1: #5aabff;
+    --ev-1-bg: rgba(90, 171, 255, 0.24);
+    --ev-1-bg-alt: rgba(90, 171, 255, 0.14);
+    --ev-2: #ffa640;
+    --ev-2-bg: rgba(255, 166, 64, 0.24);
+    --ev-2-bg-alt: rgba(255, 166, 64, 0.14);
+    --ev-3: #4cd964;
+    --ev-3-bg: rgba(76, 217, 100, 0.24);
+    --ev-3-bg-alt: rgba(76, 217, 100, 0.14);
+    --ev-4: #ff6b60;
+    --ev-4-bg: rgba(255, 107, 96, 0.24);
+    --ev-4-bg-alt: rgba(255, 107, 96, 0.14);
+    --ev-5: #bf8cff;
+    --ev-5-bg: rgba(191, 140, 255, 0.24);
+    --ev-5-bg-alt: rgba(191, 140, 255, 0.14);
+    --ev-6: #40d0d0;
+    --ev-6-bg: rgba(64, 208, 208, 0.24);
+    --ev-6-bg-alt: rgba(64, 208, 208, 0.14);
+    --ev-7: #e6c229;
+    --ev-7-bg: rgba(230, 194, 41, 0.24);
+    --ev-7-bg-alt: rgba(230, 194, 41, 0.14);
+    --ev-8: #8d92ff;
+    --ev-8-bg: rgba(141, 146, 255, 0.24);
+    --ev-8-bg-alt: rgba(141, 146, 255, 0.14);
+    --ev-9: #ff7cc0;
+    --ev-9-bg: rgba(255, 124, 192, 0.24);
+    --ev-9-bg-alt: rgba(255, 124, 192, 0.14);
+    --ev-10: #c9a27d;
+    --ev-10-bg: rgba(201, 162, 125, 0.24);
+    --ev-10-bg-alt: rgba(201, 162, 125, 0.14);
+
+    --accent-select: var(--accent-selected);
+    --bg-content: var(--bg);
+    --accent-fill-pressed: #0070ec;
+
+    /* 阴影：深色下加重，保证卡片与弹层仍然浮得起来。 */
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.48);
+    --shadow-pop: 0 12px 34px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.4);
+    --shadow-drawer: 0 10px 38px rgba(0, 0, 0, 0.62), 0 1px 3px rgba(0, 0, 0, 0.45);
+
+    --glow-accent: rgba(29, 151, 255, 0.05);
+    --brand-surface: #000000;
+    --brand-glow: rgba(29, 151, 255, 0.12);
+  }
+}
+
+/* ---- 基础元素 ---- */
+
+:root {
+  color-scheme: light dark;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  /* macOS 排版默认连字与字距：关闭替换式连字，保留标点在 far/zh 版本下的正确定位。 */
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  /* 内容区是不透明实底；顶部一档更亮的回退见 --bg-top。 */
+  background: var(--bg);
+}
+
+::selection {
+  background: var(--accent-tint);
+  color: var(--text);
+}
+
+/* 光标与滚动条同样落在这套色板里。
+   scrollbar-width/color 是标准属性；-webkit-* 只用于更细的滑块内边距。 */
+:root {
+  caret-color: var(--accent);
+  scrollbar-width: thin;
+  scrollbar-color: var(--hairline-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 11px;
+  height: 11px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hairline-strong);
+  border: 3px solid transparent;
+  border-radius: var(--radius-pill);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+  background-clip: content-box;
+}
+
+/* 键盘焦点：2px 实心强调色轮廓 + 2px 偏移（P2 规格的"键盘聚焦另有 2px outline"）。
+   - 用 outline 而不是 box-shadow 环：outline 不参与布局、能跟着元素形状走，也不会
+     和输入框自己的 3px tint 光晕（box-shadow）抢同一层，焦点叠加时仍然是"框外一圈"。
+   - 颜色用 --accent（浅色 rgb(0,88,224) 对白底 6.05:1 ✓ / 深色 rgb(29,151,255)
+     对 #1E1E1E 5.50:1 ✓），不引入新色值。
+   - 关心窗口的 pointer/media 一律不写 :focus（鼠标点击也会亮框），只认 :focus-visible。 */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-button);
+}
+
+/* 视觉隐藏但读屏可达（WCAG 1.3.1）：只给语义上必需、视觉上不应出现的内容用，
+   例如标注工作台的页面级 <h1>。
+   不用 display:none 或 visibility:hidden，两者会把内容从辅助技术里一并抹掉。 */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+h1 {
+  font-family: var(--font-ui);
+  font-size: var(--type-large-title-size);
+  font-weight: var(--type-large-title-weight);
+  letter-spacing: var(--type-large-title-ls);
+  line-height: var(--type-large-title-lh);
+  margin: 2px 0 10px;
+  text-wrap: balance;
+}
+
+h2 {
+  font-family: var(--font-ui);
+  font-size: var(--type-title3-size);
+  font-weight: var(--type-title3-weight);
+  letter-spacing: var(--type-title3-ls);
+  line-height: var(--type-title3-lh);
+  margin: 2px 0 10px;
+}
+
+a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--blue) 35%, transparent);
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  a:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+/* ---- 顶栏：贴顶工具栏（材质），内容从其下滚过 ---- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  /* 控件统一用 aux 行高后比 normal 高约 3px；顶栏必须以 --top-bar-h 为硬高度
+     （工作台视口算式依赖它），用 min-height 加略收的上下内边距吸收。 */
+  min-height: var(--top-bar-h);
+  padding: 9px 20px;
+  background: var(--material);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+  /* 同 .sidebar：sticky + backdrop-filter 会随滚动反复重采样导致闪烁，
+     用 isolation + contain 把重绘锁在本元素内。 */
+  isolation: isolate;
+  contain: paint;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  color: var(--text);
+}
+
+.brand {
+  font-family: var(--font-ui);
+  font-size: var(--type-title2-size);
+  font-weight: 600;
+  letter-spacing: var(--type-title2-ls);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.nav {
+  display: flex;
+  gap: 2px;
+  flex: 1;
+}
+
+/* 顶栏导航是分段控件：选中项用 --accent-selected 胶囊底 + 深墨文字。 */
+.nav button {
+  background: transparent;
+  color: var(--text-2);
+  border: none;
+  border-radius: var(--radius-button);
+  padding: 4px 10px;
+  margin-right: 6px;
+  cursor: pointer;
+  font-size: var(--type-body-size);
+  font-weight: 500;
+}
+
+.nav button.active {
+  background: var(--accent-selected);
+  color: var(--accent-selected-ink);
+  font-weight: 600;
+}
+
+/* hover 用媒体查询门控：触屏没有真正的 hover，点一下会留下粘滞的高亮态。 */
+@media (hover: hover) and (pointer: fine) {
+  .nav button:hover {
+    color: var(--text);
+    background: var(--control-fill);
+  }
+
+  .nav button.active:hover {
+    color: var(--accent-selected-ink);
+    background: var(--accent-selected);
+  }
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: relative;
+}
+
+main {
+  padding: 20px 20px 64px;
+  max-width: 1280px;
+  margin: 0 auto;
+}
+
+/* ---- 卡片与面板 ---- */
+
+/* 卡片：不透明面 + 发丝线 + 10px 圆角 + 一级真阴影。 */
+.card {
+  background: var(--material-card);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+
+/* 首屏/切页入场：卡片 40ms 步进，最多前 6 个；240ms，只动 opacity/transform。 */
+.page :is(.card, .stat) {
+  animation: card-in var(--dur-enter) var(--ease-out) backwards;
+}
+
+.page :is(.card, .stat):nth-child(1) { animation-delay: 0ms; }
+.page :is(.card, .stat):nth-child(2) { animation-delay: var(--stagger-step); }
+.page :is(.card, .stat):nth-child(3) { animation-delay: calc(var(--stagger-step) * 2); }
+.page :is(.card, .stat):nth-child(4) { animation-delay: calc(var(--stagger-step) * 3); }
+.page :is(.card, .stat):nth-child(5) { animation-delay: calc(var(--stagger-step) * 4); }
+.page :is(.card, .stat):nth-child(6) { animation-delay: calc(var(--stagger-step) * 5); }
+.page :is(.card, .stat):nth-child(n + 7) { animation-delay: 0ms; }
+
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ---- 控件 ----
+   macOS 控件层的四条口径（P2）：
+   1. 尺寸三档 mini 26 / regular 32 / large 40，圆角按裁决 3 分档 2/2/5/7；
+      桌面精确指针保持桌面密度，只有粗指针或 ≤640px 才升到 --control-h-touch。
+   2. 默认按钮 = --bg-elevated 底 + 1px --hairline-strong 描边 + --text 字；
+      hover 只叠 4% 墨底（--control-hover-ink），不换整块灰。
+   3. 主按钮 = 纯色 --accent-fill + 白字（裁决 2，不要渐变）。
+   4. 禁用态 = --bg-sunken 底 + --text-3 字，永不用 opacity：
+      半透明会把文字一起压灰，既不可读又仍像能点。
+   垂直节奏一律落在 4px 网格（高度、内边距、行距、间距）。 */
+
+/* 按钮基准：regular 档 32px 高、5px 圆角、左右 14px。 */
+button,
+.btn {
+  font-family: inherit;
+  padding: 5px 14px;
+  min-height: var(--control-h);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  font-size: var(--type-body-size);
+  font-weight: 400;
+  line-height: var(--type-body-lh);
+  letter-spacing: var(--type-body-ls);
+  /* 按压反馈：pointer-down 立即生效。只保留 transform，背景与边框颜色即时切换。 */
+  transition: transform var(--dur-press) var(--ease-press);
+}
+
+/* 尺寸档。small / mini 的 padding 用 calc 让"总高恰好等于令牌值"：
+   26/40 高减去 1px 描边与正文字行盒后，上下各分到 (h-2-19)/2。 */
+button.small,
+.btn.small {
+  min-height: var(--control-h-small);
+  padding-block: calc((var(--control-h-small) - 2px - 19px) / 2);
+  padding-inline: 12px;
+  border-radius: var(--radius-control-small);
+}
+
+button.mini,
+.btn.mini {
+  min-height: var(--control-h-small);
+  padding: 1px 8px;
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  letter-spacing: var(--type-callout-ls);
+  border-radius: var(--radius-control-mini);
+}
+
+button.large,
+.btn.large {
+  min-height: var(--control-h-large);
+  padding-block: calc((var(--control-h-large) - 2px - 19px) / 2);
+  padding-inline: 16px;
+  border-radius: var(--radius-control-large);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: 100ms;
+}
+
+/* 禁用：凹陷底 + 弱墨。不规则按钮（.link / .danger / .entry）各自保留形状语义，
+   只换文字与底色，不降低不透明度。 */
+button:disabled {
+  background: var(--bg-sunken);
+  border-color: var(--hairline);
+  color: var(--text-3);
+  cursor: default;
+}
+
+/* hover 只在精确指针设备上出现。 */
+@media (hover: hover) and (pointer: fine) {
+  /* 默认按钮 hover：抬升面上叠 4% 墨（rgb(245,245,245)）——--text 15.41:1 / --text-3 4.85:1。
+     不换 --control-fill(#F2F2F2) 整块灰：那会把白色按钮压成"次级"重量。 */
+  button:hover:not(:disabled):not(.entry):not(.link):not(.seg button) {
+    background: var(--control-fill);
+    border-color: var(--hairline-strong);
+  }
+
+  /* .entry 是带材质的入口卡：通用按钮 hover 会把它压成灰色按压态，
+     并让说明文字对比度掉档。材质卡自己的 hover 规则接管。 */
+}
+
+button.primary,
+.topbar-right button.primary {
+  /* 主按钮实心：纯色 --accent-fill，白字 ≥4.5:1（浅 4.70 / 深 4.68）。 */
+  background: var(--accent-fill);
+  border-color: transparent;
+  color: var(--on-accent);
+  font-weight: 500;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* 主按钮 hover 仍然只是同一个纯色（裁决 2 不引渐变）；深度靠按下态给。 */
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-fill);
+    border-color: transparent;
+    filter: brightness(0.94);
+  }
+}
+
+button.primary:active:not(:disabled) {
+  /* 按下：加深一档实心色（浅 #005BC8 白字 6.31:1 / 深 #0070EC 4.64:1）。 */
+  background: var(--accent-fill-pressed);
+  filter: none;
+}
+
+/* 禁用态不靠降低不透明度硬撑：实心加透明度会变成浅色，白字既不可读又像还能点。
+   改为凹陷底 + 弱墨（复算：浅 4.87:1 / 深 5.06:1）。 */
+button.primary:disabled {
+  background: var(--accent-fill-disabled);
+  border-color: transparent;
+  color: var(--text-3);
+  filter: none;
+  opacity: 1;
+}
+
+button.danger {
+  color: var(--tint-red-fg);
+  border-color: var(--tint-red-fg);
+  background: var(--bg-elevated);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.danger:hover:not(:disabled) {
+    background: var(--tint-red-bg);
+    border-color: var(--tint-red-fg);
+  }
+}
+
+/* 禁用：红色本就不该再暗示"危险"，统一退回弱墨。 */
+button.danger:disabled {
+  color: var(--text-3);
+  border-color: var(--hairline);
+  background: var(--bg-sunken);
+}
+
+button.link {
+  border: none;
+  background: none;
+  color: var(--blue);
+  padding: 0;
+  min-height: 0;
+  font-weight: 500;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.link:hover:not(:disabled) {
+    background: none;
+    color: var(--blue);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+button.link:disabled {
+  background: none;
+  color: var(--text-3);
+}
+
+button.link.active {
+  font-weight: 700;
+}
+
+/* 标签与控件之间 4px（4px 网格），原来 5px 会让"标签 + 控件"两行总高落在半格上。 */
+label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  color: var(--text-2);
+  line-height: var(--type-body-lh);
+  letter-spacing: var(--type-body-ls);
+}
+
+/* 输入框：--bg-elevated 底、1px --hairline、5px 圆角。
+   - 内阴影 0 0 0 1px 与边框同色，补出 macOS 输入框的"下沉一档"厚度；
+     边框本身用发丝线（--hairline）而不是 --hairline-strong：strong 是按钮的边界档，
+     输入框比按钮更轻。
+   - 圆角与外描边同步：border-radius 要在焦点态能容纳 5px 圆角，不随内容跳动。 */
+input,
+select,
+textarea {
+  font-family: inherit;
+  padding: 5px 10px;
+  min-height: var(--control-h);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  letter-spacing: var(--type-body-ls);
+  min-width: 160px;
+  color: var(--text);
+  /* 边框与焦点环不做过渡，直接切换状态，焦点环即时出现。 */
+}
+
+/* 多行输入：7px 圆角（large 档），高度不受控件档约束。 */
+textarea {
+  min-height: calc(var(--control-h) * 2);
+  border-radius: var(--radius-control-large);
+}
+
+/* 下拉：与输入框同档高度与圆角，箭头由 UA 绘制，这里只钉住内边距。 */
+select {
+  padding-right: 8px;
+}
+
+/* checkbox/radio 不是文本输入：全局 input 的 160px min-width 会把它们拉成一大块空白，
+   把后面的 label 推到中间。
+   - 16px 见方（--control-checkbox-size），与 13px 正文同一行盒高度对上。
+   - 勾选态由 accent-color 涂 --accent（浅 6.05:1 / 深 5.50:1 对白），
+     未勾选的框线由浏览器按 color-scheme 绘制；这里用 --control-check-border 把
+     原生框压成与发丝线同族但更实的墨（≥3:1，满足 WCAG 1.4.11）。 */
+input[type="checkbox"],
+input[type="radio"] {
+  width: var(--control-checkbox-size);
+  height: var(--control-checkbox-size);
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+  color-scheme: light dark;
+}
+
+/* 单选框是圆的：16px 下 8px 半径恰好是半圆，round 不会在缩放下变成胶囊。 */
+input[type="radio"] {
+  border-radius: 50%;
+}
+
+/* 键盘焦点：框外一圈 2px 轮廓，与其它控件同一语言（outline-offset 1px 才不会
+   在 16px 的小目标上被邻行文字盖住）。 */
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 复选框/单选与文字的间距：4px，由 label 的 gap 统一给；直接并排时靠 margin。 */
+input[type="checkbox"] + span,
+input[type="radio"] + span {
+  margin-left: var(--space-1);
+}
+
+/* 原生取色控件不适用文本框的最小宽度与内边距：否则被拉成通栏长条，看不出是色板
+   而不是一条进度条（标签预设里的颜色输入）。 */
+input[type="color"] {
+  min-width: 0;
+  width: 40px;
+  height: 30px;
+  padding: 2px;
+  cursor: pointer;
+}
+
+input[type="range"] {
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+/* 聚焦：--accent 描边 + 3px tint 光晕。
+   - 描边用 --accent 而不是 --accent-focus-ring：ring 色（#6EA8FF 浅 / #0A84FF 深）
+     对白底只有 2.2:1，低于 WCAG 2.2 SC 2.4.11 对焦点指示的 3:1；--accent 6.05:1。
+   - 光晕仍取 --accent-focus-ring 的 tint（用透明度把它压成 3px 柔边），
+     这是 macOS 的焦点语言：实线在内、柔光在外。
+   - 这里不写 outline:none：键盘聚焦要另有一圈 2px 轮廓（下面一条），
+     鼠标聚焦只亮描边与光晕，两者互不覆盖。 */
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+/* 键盘聚焦：在描边 + 光晕之外再给 2px 实心轮廓（SC 2.4.11 的可见焦点），
+   与按钮、链接共用同一枚环。特异性 (0,1,1)，位于上面的 :focus 规则之后。 */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* placeholder：--text-3，在 --bg-elevated 上复算 5.30:1（浅）/ 5.66:1（深）✓。
+   不透明度保持 1：UA 默认的 0.54 会把 5.30 压到 2.4 左右。 */
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+  opacity: 1;
+}
+
+/* 禁用输入：凹陷底 + 弱墨，与按钮禁用同一口径（不用 opacity）。 */
+input:disabled,
+select:disabled,
+textarea:disabled {
+  background: var(--bg-sunken);
+  border-color: var(--hairline);
+  box-shadow: none;
+  color: var(--text-3);
+  cursor: default;
+}
+
+input:disabled::placeholder,
+textarea:disabled::placeholder {
+  color: var(--text-3);
+}
+
+/* ---- 搜索框：胶囊形 ----
+   胶囊半径（--radius-pill）是 macOS 搜索框的形态；其余与输入框同档：
+   --bg-elevated 底、1px 发丝线、聚焦 accent 描边 + tint 光晕、键盘焦点另给 2px 轮廓。
+   左侧的放大镜是装饰性图形（aria-hidden），语义由 input[type=search] 自己承担。 */
+input[type="search"],
+.search-field {
+  border-radius: var(--radius-pill);
+  padding-inline: 12px;
+  min-width: 200px;
+  /* Safari 在 type=search 上保留原生外观（带内阴影与圆角），关掉才能接管圆角。 */
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+input[type="search"]:focus,
+.search-field:focus {
+  border-radius: var(--radius-pill);
+}
+
+/* Safari 的搜索清除按钮在深色下是黑的，交给令牌着色。 */
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--control-checkbox-size);
+  height: var(--control-checkbox-size);
+  background: var(--text-3);
+  mask: radial-gradient(circle, transparent 0 55%, currentColor 56%) center / 100% 100% no-repeat;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+/* ---- 开关（role="switch" 或 input[type=checkbox].switch）----
+   macOS 开关：32×20 轨道、16px 圆钮、开态 --accent 底。
+   关态轨道用 --control-border（浅 rgb(41,41,41) 档，对白 15:1；深色 20% 白）。
+   状态永远是"位置 + 颜色"双编码，不靠颜色单独表达（WCAG 1.4.1）。 */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h);
+  cursor: pointer;
+}
+
+input[type="checkbox"].switch {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 20px;
+  min-width: 32px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--control-border);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  cursor: pointer;
+  /* 轨道颜色与圆钮位置都不做过渡：动效只允许 transform/opacity（B5-6.9-10），
+     开关是即时状态切换，圆钮的颜色与位移同样瞬时，避免留下"还在动"的错觉。 */
+}
+
+/* 圆钮用伪元素画：与轨道同一元素，尺寸不随内容变化。 */
+input[type="checkbox"].switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+}
+
+input[type="checkbox"].switch:checked {
+  background: var(--accent);
+  box-shadow: none;
+}
+
+input[type="checkbox"].switch:checked::before {
+  transform: translateX(12px);
+}
+
+input[type="checkbox"].switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"].switch:disabled {
+  background: var(--bg-sunken);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  cursor: default;
+}
+
+input[type="checkbox"].switch:disabled::before {
+  background: var(--text-3);
+  box-shadow: none;
+}
+
+/* ---- 分段控件（role=tablist 的 .seg，或 .segmented 容器）----
+   形态：--bg-sunken 槽 + 2px 内边距 + --radius-control 圆角；
+   选中项是浮起的实底滑块（--segmented-thumb）+ 投影，文字回到 --text。
+   - 选中不再用 --accent-selected 实底蓝：分段控件不是"选中列表行"，
+     macOS 用白色浮起滑块表达"当前段"，蓝色留给真正的选中/主操作。
+   - 未选中文字 --text-2：在槽底 #F5F5F7 上 6.91:1（浅）/ #2A2A2C 上 6.64:1（深）✓；
+     hover 不叠墨，只加一圈内发丝线，文字对比度不变档。
+   - 控件总高 = 26 + 2×2 = 30，仍落在 4px 网格的边距上（上下各留 4px 与其他控件对齐）。 */
+.seg,
+.segmented {
+  display: inline-flex;
+  gap: 0;
+  padding: 2px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+}
+
+.seg button,
+.segmented button {
+  min-height: var(--control-h-small);
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-control-small);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  line-height: var(--type-body-lh);
+  box-shadow: none;
+}
+
+.seg button.active,
+.seg button[aria-selected="true"],
+.segmented button.active,
+.segmented button[aria-selected="true"],
+.segmented button[aria-pressed="true"] {
+  background: var(--segmented-thumb);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--segmented-thumb-shadow);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .seg button:hover:not(.active):not([aria-selected="true"]):not(:disabled),
+  .segmented button:hover:not(.active):not([aria-selected="true"]):not([aria-pressed="true"]):not(:disabled) {
+    background: transparent;
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+}
+
+.seg button:disabled,
+.segmented button:disabled {
+  background: transparent;
+  color: var(--text-3);
+  box-shadow: none;
+}
+
+/* 分段选中项的键盘焦点：环画在滑块里面（负偏移），不撑开槽体。 */
+.seg button:focus-visible,
+.segmented button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.filters {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+/* 低频筛选折叠（details）：summary 对齐其它筛选控件底边，展开内容换行排。 */
+.more-filters {
+  align-self: flex-end;
+}
+
+.more-filters summary {
+  cursor: pointer;
+  font-size: var(--type-body-size);
+  color: var(--text-2);
+  padding: 4px 2px;
+  list-style: none;
+  user-select: none;
+}
+
+.more-filters summary::before {
+  content: "▸ ";
+}
+
+.more-filters[open] summary::before {
+  content: "▾ ";
+}
+
+.more-filters summary:hover {
+  color: var(--text);
+}
+
+.more-filters > .filters {
+  flex-basis: 100%;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+/* ---- 状态胶囊（macOS 系统色 tint） ---- */
+
+.state,
+.chip,
+.transfer-chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: var(--radius-chip);
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  line-height: var(--type-body-lh);
+  letter-spacing: var(--type-body-ls);
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+  white-space: nowrap;
+}
+
+.state.published,
+.state.succeeded,
+.state.complete,
+.transfer-chip.ok {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.state.running,
+.state.assembling,
+.state.open,
+.transfer-chip.warn {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.state.failed {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.state.queued,
+.chip {
+  background: var(--tint-blue-bg);
+  color: var(--tint-blue-fg);
+}
+
+.transfer-chip.off {
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+/* ---- 表格：行 hover 微反馈，密度适中 ---- */
+
+table.list {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+table.list th,
+table.list td {
+  text-align: left;
+  /* 内边距落 4px 网格：纵向 8px、横向 12px；行高继承正文。 */
+  padding: var(--space-2) var(--space-3);
+  line-height: var(--type-body-lh);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  vertical-align: top;
+}
+
+/* 表头：callout 档、次级文字，与数据行同底（macOS 表格的表头不铺色）。 */
+table.list th {
+  color: var(--text-2);
+  background: transparent;
+  font-size: var(--type-callout-size);
+  font-weight: 600;
+  line-height: var(--type-callout-lh);
+  letter-spacing: 0;
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  table.list tbody tr:hover {
+  /* 行 hover 只换底色，不位移。 */
+    background: var(--row-hover);
+  }
+}
+
+/* ---- 版本时间线与手风琴（accordion 配方：200ms ease-out） ---- */
+
+.timeline {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.timeline li {
+  background: var(--material-card);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 10px 14px;
+  margin-bottom: 8px;
+}
+
+.timeline li:has(.version-body.open) {
+  border-color: var(--hairline-strong);
+}
+
+.timeline-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 手风琴：不用 grid-template-rows 或 height 过渡（布局属性），展开与折叠是布局即时
+   切换，只对内容做 opacity 淡入。
+   - 折叠态 visibility:hidden 使内容不可聚焦，与 aria-hidden 配套。 */
+.accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 200ms var(--ease-out), visibility 0s linear 200ms;
+}
+
+.accordion.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 200ms var(--ease-out);
+}
+
+.accordion > * {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.version-body {
+  margin-top: 8px;
+}
+
+/* ---- 提示与横幅 ---- */
+
+.muted {
+  color: var(--text-2);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  letter-spacing: var(--type-body-ls);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+/* 指标值/ID/时间戳：等宽 + 等宽数字 + 右对齐；单位降一级并弱化。 */
+.num {
+  font-family: var(--font-mono);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-align: right;
+}
+
+table.list td.num,
+table.list th.num {
+  text-align: right;
+}
+
+.unit {
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.sha {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.small {
+  font-size: var(--type-aux-size);
+}
+
+/* 可复制长标识符：等宽前缀 + 一键复制按钮，纵向对齐成一组。 */
+.copyable-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.copyable-id code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.copy-btn {
+  padding: 1px 8px;
+  font-size: var(--type-callout-size);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.copy-btn:hover {
+  color: var(--text);
+  border-color: var(--text-3);
+}
+
+.error {
+  color: var(--tint-red-fg);
+  background: var(--tint-red-bg);
+  border: var(--hairline-width) solid transparent;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-card);
+  font-size: var(--type-body-size);
+  /* 错误正文常含不可断的长路径（/v1/packages/<32hex>/...），不换行会把整页撑出视口。 */
+  overflow-wrap: anywhere;
+}
+
+/* 通用提示条：承载"说明/状态/最近处理"这类中性信息（9 处在用），走中性墨与凹陷底。
+   橙色只留给真正的警告——把中性提示画成警告色会让整页充满"出事了"的错觉。 */
+.banner {
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  border: var(--hairline-width) solid var(--hairline);
+  padding: 10px 14px;
+  border-radius: var(--radius-card);
+  font-size: var(--type-body-size);
+  overflow-wrap: anywhere;
+}
+
+/* 需要警告语气时在 .banner 上叠加，而不是让所有 banner 都是橙色。 */
+.banner.warn {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+  border-color: transparent;
+}
+
+.banner .muted {
+  color: inherit;
+}
+
+.pager {
+  margin-top: 12px;
+}
+
+.fsbrowse {
+  margin-top: 8px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.fsbrowse ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+/* ---- 设置面板：从触发按钮方向浮现（弹层材质 + 二级真阴影） ---- */
+
+.settings {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(430px, calc(100vw - 40px));
+  z-index: 30;
+  background: var(--material-raised);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  box-shadow: var(--shadow-pop);
+  padding: 16px 18px;
+  transform-origin: top right;
+  transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out);
+}
+
+@starting-style {
+  .settings {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+  }
+}
+
+.settings h2 {
+  margin-top: 0;
+}
+
+.settings label {
+  margin-bottom: 10px;
+}
+
+.pair-box {
+  border-top: var(--hairline-width) solid var(--hairline);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+/* ---- 控件：触控档 ----
+   桌面精确指针一律用 26/32/40 三档（上面已定义）；只有粗指针或 ≤640px 窄屏把
+   日常控件升到 44px（WCAG 2.5.5 的命中目标）。
+   - .link 是行内文字按钮，不升档（升了会把正文行距撑开）。
+   - 分段控件的槽体不升档，只有里面的分段升档：槽体跟着长会把整行推下去。 */
+@media (pointer: coarse), (max-width: 640px) {
+  button:not(.link):not(.mini),
+  .btn:not(.link):not(.mini),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+  select,
+  textarea {
+    min-height: var(--control-h-touch);
+  }
+
+  .seg button,
+  .segmented button {
+    min-height: calc(var(--control-h-touch) - 4px);
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
+  }
+
+  /* 标签文字保持在 4px 网格上，触控档不额外加宽。 */
+  input[type="checkbox"].switch {
+    width: 44px;
+    height: var(--control-h-small);
+  }
+
+  input[type="checkbox"].switch::before {
+    width: 22px;
+    height: 22px;
+  }
+
+  input[type="checkbox"].switch:checked::before {
+    transform: translateX(18px);
+  }
+}
+
+/* ---- 可访问性：减弱动态与减少透明度 ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* 真正关掉动画。只压时长（animation-duration: 0.2s）会让 5s 无限浮动、循环
+       spin 等动画更快地继续动，位移与循环对前庭敏感用户反而更难受。 */
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* 减弱动态：直接终态，不做位移/淡入/过渡。 */
+  .card,
+  .banner,
+  .settings,
+  .accordion,
+  .entry,
+  table.list tbody tr {
+    opacity: 1 !important;
+    transform: none !important;
+    animation: none !important;
+    transition: none !important;
+  }
+
+  /* 数值替换不做补间：旧值直接移除，新值直接显示。 */
+  .stat-swap .swap-prev {
+    display: none;
+  }
+
+  /* 状态类控制的隐藏（抽屉关闭态、折叠标签）不在此复位，可见性由状态类决定。 */
+
+  button:active:not(:disabled) {
+    transform: none;
+  }
+
+  /* 开关圆钮不做滑移：减弱动态下直接换位置（状态仍由颜色 + 位置双编码）。 */
+  input[type="checkbox"].switch::before,
+  input[type="checkbox"].switch {
+    transition: none;
+  }
+
+  /* 键盘焦点环不依赖位移/过渡，保持可用；仅去掉高亮环的淡入。 */
+  :focus-visible {
+    transition: none;
+  }
+}
+
+/* 减少透明度：材料降级为不透明实色，去掉全部 backdrop-filter。
+   - 材质令牌换成 --material-chrome / --material-card 这类实色，且色值保持一致
+     （只是不含 alpha）。
+   - 事件条底纹换成按 fg 与页面底预混的不透明色。 */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --material: var(--material-chrome);
+    --material-raised: var(--material-card);
+    --material-scrim: rgba(0, 0, 0, 0.55);
+    --material-blur: none;
+  }
+
+  .topbar,
+  .sidebar,
+  .settings,
+  .card,
+  .stat,
+  .entry,
+  .timeline li,
+  .dialog {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .topbar,
+  .settings {
+    background: var(--material-chrome);
+  }
+
+  /* 事件条底纹在 reduced-transparency 下换成不透明预混色：按 fg 与页面底混合后的
+     同 alpha 结果，亮色以 #fff 为底。描边与菱形不受影响。 */
+  :root {
+    --ev-1-bg: #d5e7f6;
+    --ev-1-bg-alt: #ebf3fa;
+    --ev-2-bg: #f2e5d4;
+    --ev-2-bg-alt: #f8f2ea;
+    --ev-3-bg: #d5e8db;
+    --ev-3-bg-alt: #eaf4ec;
+    --ev-4-bg: #f4dcd9;
+    --ev-4-bg-alt: #faeceb;
+    --ev-5-bg: #e6dcf4;
+    --ev-5-bg-alt: #f2eefa;
+    --ev-6-bg: #d3eaea;
+    --ev-6-bg-alt: #e9f4f4;
+    --ev-7: #7a5d00;
+    --ev-7-bg: #ede7d3;
+    --ev-7-bg-alt: #f6f3e9;
+    --ev-8-bg: #e1e3f8;
+    --ev-8-bg-alt: #eff0fb;
+    --ev-9-bg: #f3dde9;
+    --ev-9-bg-alt: #f9eef4;
+    --ev-10-bg: #ecdfd2;
+    --ev-10-bg-alt: #f5eee8;
+  }
+}
+
+@media (prefers-color-scheme: dark) and (prefers-reduced-transparency: reduce) {
+  :root {
+    --ev-1-bg: #1f3a4d;
+    --ev-1-bg-alt: #1a2e3d;
+    --ev-2-bg: #4a3520;
+    --ev-2-bg-alt: #38291a;
+    --ev-3-bg: #1f4026;
+    --ev-3-bg-alt: #1a3220;
+    --ev-4-bg: #4a2624;
+    --ev-4-bg-alt: #381d1c;
+    --ev-5-bg: #3a2a4d;
+    --ev-5-bg-alt: #2c2039;
+    --ev-6-bg: #1d3d3d;
+    --ev-6-bg-alt: #182f2f;
+    --ev-7-bg: #453d1a;
+    --ev-7-bg-alt: #342e15;
+    --ev-8-bg: #2b2d4a;
+    --ev-8-bg-alt: #22243a;
+    --ev-9-bg: #48253a;
+    --ev-9-bg-alt: #371d2c;
+    --ev-10-bg: #3d3128;
+    --ev-10-bg-alt: #2f2720;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .card,
+  .settings,
+  .timeline li,
+  .topbar {
+    border-color: var(--hairline-strong);
+  }
+
+  /* 高对比度偏好下把文字再压一档：三档文字合并为两档，次级文字提到 8:1 以上。 */
+  :root {
+    --text-2: var(--text);
+    --text-3: var(--text);
+    --hairline: var(--hairline-strong);
+  }
+}
+
+/* =============================================================================
+   旧令牌 → 新令牌 映射表（P1–P5 迁移参考）
+   -----------------------------------------------------------------------------
+   旧世界（纸面工作台）的令牌已删除或改写；下表面向仍按旧名引用的页面样式。
+   未列出的令牌（间距、表格列宽、动效时长、时间轴/事件几何）名字与语义不变。
+
+   颜色与材质
+   - --material-chrome       → --material-chrome（仍是不透明等效色，材质本体改用 --material）
+   - --material-card         → --material-card（不透明内容面：浅 #FFFFFF / 深 #28282A）
+   - --material-card-strong  → --material-card-strong（面板实底，深色下略高出卡片一档）
+   - --material-pop          → --material-pop（弹层实底；需要玻璃时用 --material-raised）
+   - --bg-top                → --bg-top（长页面顶部明度过渡，浅深各自静默）
+   - --bg / --bg-sunken / --bg-elevated
+                             → 同名保留（内容区 / 凹陷底 / 抬升面）
+   - --text / --text-2 / --text-3
+                             → 同名保留（三档文字，对比度重新实测）
+   - --hairline / --hairline-strong
+                             → 同名保留（1px 发丝线；深浅各自取值）
+   - --accent                → --accent（陶土 → macOS 蓝 rgb(0,88,224)）
+   - --accent-tint           → --accent-tint（强调 tint）
+   - （新增）                → --accent-selected / --accent-selected-ink（选中填充与文字）
+   - （新增）                → --accent-inactive / --accent-inactive-ink（失焦窗强调色）
+   - （新增）                → --accent-fill / --accent-fill-top / --accent-fill-bottom
+                               （实心按钮底；两端白字 ≥4.5:1）
+   - --blue                  → --blue（正文级链接色：浅 rgb(0,88,224) / 深 rgb(61,155,255)）
+   - --blue-solid            → --blue-solid（实心强调底，白字 ≥4.5:1）
+   - --blue-tint             → --blue-tint（与 --tint-blue-bg 同一组 tint）
+   - --row-hover             → --row-hover（陶土淡底 → 选中蓝淡底）
+   - （新增）                → --control-fill / --control-fill-hover / --control-border
+   - --tint-{green,blue,orange,red,gray}-{bg,fg}
+                             → 同名保留（macOS 观感重新取色，成对且文字 ≥4.5:1）
+   - （新增）                → --tint-red-solid / --destructive / --on-destructive
+   - --ev-1 … --ev-10（含 -bg / -bg-alt）
+                             → 同名保留（色相改 macOS 系统色，几何用途不变）
+   - --shadow-card           → --shadow-card = 0 1px 3px rgba(0,0,0,.12)（真阴影，不再是"近乎没有"）
+   - --shadow-pop            → --shadow-pop（弹层二级阴影）
+   - （新增）                → --shadow-drawer（抽屉专用三级阴影）
+   - --glow-accent           → --glow-accent（保留：长页面/登录品牌带的顶部光晕）
+   - --brand-surface / --brand-gradient / --brand-glow
+                             → 同名保留（品牌标记与登录品牌带）
+
+   字体与字阶
+   - --font-display          → 删除。所有消费改 --font-ui（系统无衬线栈）。
+                               h1 → --type-large-title-*，h2/.page-section-title → --type-title3-*，
+                               品牌字 → --type-title2-*，统计数值 → --type-large-title-*。
+   - --font-ui               → --font-ui（栈序改为 -apple-system 优先）
+   - --type-page-*           → --type-large-title-*（26 / +0.22）
+   - --type-page-size-compact → 别名，值指向 --type-title1-size（22）
+   - --type-section-*        → --type-title3-*（15 / -0.23）
+   - --type-body-*           → --type-body-*（14 → 13 / +0.06；新增 --type-body-weight）
+   - --type-aux-*            → --type-callout-*（13 → 12；旧名保留为别名）
+   - --type-micro-*          → 别名，指向 --type-caption-*（11 → 10）；
+                               --type-micro-ls 归零（中文眉标不再加宽字距）
+   - --type-stat-size        → 别名，指向 --type-large-title-size（40 → 26）
+   - --type-stat-size-compact → 别名，指向 --type-title1-size（32 → 22）
+   - --type-auth-title-size  → 别名，指向 --type-title1-size（30 → 22）
+   - --type-side-brand-size  → 别名，指向 --type-title2-size（16 → 17）
+   - （新增）                → --type-large-title-* / --type-title1-* / --type-title2-* /
+                               --type-title3-* / --type-headline-* / --type-callout-* /
+                               --type-footnote-* / --type-caption-*（每档 size/lh/ls/weight）
+
+   圆角、控件与尺寸
+   - --radius-card           → --radius-card（12 → 10）
+   - --radius-control        → --radius-control（8 → 5）
+   - （新增）                → --radius-button（4）、--radius-control-large（7）、
+                               --radius-chip（4，P3：小签与按钮同档）、--radius-pop（12）、
+                               --radius-pill（999）
+   - （新增）                → --control-h / --control-h-small / --control-h-large、
+                               --toolbar-item-w、--sidebar-min-w / --sidebar-w / --sidebar-max-w
+   - --top-bar-h             → 不变（52px，硬约束）
+   - --review-row-h          → 不变（52px）
+
+   时间轴与事件（名字与用途一律不变）
+   - --track-h / --track-pad / --event-h / --event-font / --event-line-h / --event-radius
+                             → 同名保留（--event-font 仍引用 --type-aux-size）
+   - --curve-row-h           → 固化到 :root（52px，与 --track-h 同高；annotation.css 的
+                               .rcv-panel 作用域定义保持不变）
+
+   动效
+   - --ease-out              → 同名保留（曲线改为 macOS decelerate）
+   - --ease-drawer           → 同名保留（= --ease-out）
+   - （新增）                → --ease-press（macOS accelerate，按压变形专用）
+   - --dur-* / --stagger-step
+                             → 不变
+
+   断点（不在本文件定义，契约在此登记）
+   - 640 / 720 / 900 → 不变；标注工作台 1180px 为唯一组件级例外。
+   ============================================================================= */

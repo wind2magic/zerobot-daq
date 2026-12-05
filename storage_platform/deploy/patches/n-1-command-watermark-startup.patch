@@ -1,0 +1,46 @@
+--- a/src/engine/distributed_engine.cpp
++++ b/src/engine/distributed_engine.cpp
+@@ -55,6 +55,27 @@
+     m_meta = m_components.m_fnMetaState(m_config);
+     if (m_meta == nullptr) throw std::invalid_argument("MetaState 工厂返回空对象");
+     m_meta->open();
++    // 已应用命令不一定会在启动时重放（lastApplied 已落盘）。因此仅靠 apply
++    // 的 cv 检查不能阻止把旧二进制直接放回已升级的数据目录。须在恢复/启动 RPC
++    // 之前检查持久化水位，避免不支持的状态机参与选举或对外服务。
++    const auto fnIncompatibleState = [this]() {
++        const uint64_t u64RequiredVersion = m_meta->maxCommandVersion();
++        if (u64RequiredVersion <= cmd::kCurrentCommandVersion) {
++            return false;
++        }
++        logError("engine.command_version_rejected",
++                 {{"node_id", m_config.m_strNodeId},
++                  {"required_command_version", u64RequiredVersion},
++                  {"supported_command_version", cmd::kCurrentCommandVersion},
++                  {"phase", "startup"}});
++        return true;
++    };
++    if (fnIncompatibleState()) {
++        m_meta->close();
++        m_meta.reset();
++        m_store.reset();
++        return false;
++    }
+     m_placement->setNodeProvider([this] {
+         const Json jsState = placementState();
+         return jsState.value("nodes", m_config.m_vClusterNodes);
+@@ -145,6 +166,15 @@
+     // 当前描述符的根持有，此后的在线回收才有一个权威的"谁在用这个文件"视图。
+     m_raft->setSnapshotFileRegistry(&m_meta->snapshotFileRegistry());
+     m_raft->start();
++    // 快照恢复可能把水位提高；此时 ticker/RPC 尚未启动，同样禁止服务该状态。
++    if (fnIncompatibleState()) {
++        m_raft->stop();
++        m_raft.reset();
++        m_meta->close();
++        m_meta.reset();
++        m_store.reset();
++        return false;
++    }
+     // P3-1 W1：启动即发布成员配置观测值，不依赖对端 Membership 轮询。
+     {
+         const RaftConfState conf = m_raft->confState();

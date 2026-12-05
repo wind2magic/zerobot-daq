@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "checkpoint_ref": {
+    "kind": "checkpoint",
+    "run_id": "run-fixture-001",
+    "attempt_id": "attempt-001",
+    "step": 1000,
+    "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+  },
+  "release_id": "release-fixture-001",
+  "model_inventory_sha256": "0351b56c77bb0407eb3d89f6adb5982f00ec585a685a30dd7c88ba6cc99236c0",
+  "program_version": "synthetic-adapter-001",
+  "config_sha256": "49471b8df6f41cabd6ed7d9dafff5fec07e64001271263a123e8b9bc9de7c280"
+}

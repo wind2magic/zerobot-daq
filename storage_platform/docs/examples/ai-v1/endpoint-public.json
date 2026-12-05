@@ -1,0 +1,17 @@
+{
+  "name": "批准的合成公网服务",
+  "base_url": "https://model.example.invalid/v1",
+  "network_class": "PUBLIC",
+  "allowed_projects": [
+    "11111111111111111111111111111111"
+  ],
+  "allowed_modalities": [
+    "TEXT",
+    "IMAGE",
+    "STATE",
+    "ANNOTATION"
+  ],
+  "allowed_cidrs": [],
+  "enabled": true,
+  "approval_reason": "合成示例；不代表实际批准"
+}

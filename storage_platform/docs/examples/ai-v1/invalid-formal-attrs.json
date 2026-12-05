@@ -1,0 +1,11 @@
+{
+  "kind": "interval",
+  "label_id": "99999999999999999999999999999999",
+  "start_us": 1250000,
+  "end_us": 2680000,
+  "attrs": {
+    "arm": "left",
+    "object_id": null
+  },
+  "note": ""
+}

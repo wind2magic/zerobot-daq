@@ -1,0 +1,37 @@
+/* 采集数据存储平台 Web UI 样式入口。
+ *
+ * 约束：
+ * - 断点只有三档：640px 紧凑手机（main 留白、表格密度、顶栏收纳）；
+ *   720px 功能单列（登录卡、标注工作台手机布局）；900px 中宽（侧栏转抽屉、
+ *   统计卡 2 列、工作台底栏单列）。不再新增近似值。
+ * - 动效只改 transform / opacity，UI 动效 ≤ 300ms，缓动取统一令牌。
+ * - 按压反馈挂在 :active；hover 用媒体查询门控，触屏不残留悬停态。
+ * - prefers-reduced-motion 与 reduced-transparency 与动效同批交付。
+ * - 半透明材质用 backdrop-filter，明暗两套令牌自适应。
+ */
+
+/* ---- 分层导入 ---- */
+/* 顺序即层叠顺序：tokens 在前、页面样式在后，调整顺序会改变覆盖关系。 */
+@import "./styles/tokens.css";
+@import "./styles/home.css";
+@import "./styles/users.css";
+@import "./styles/quality.css";
+@import "./styles/training.css";
+@import "./styles/login.css";
+@import "./styles/shell.css";
+@import "./styles/annotation.css";
+@import "./styles/dialog.css";
+
+/* ---- 质检面板 ---- */
+/* compare 两栏在 900px 以下折成一列：并排会把证据文本压到不可读。 */
+.quality-panel { min-width: 0; }
+/* 字段竖向节奏落 4px 网格（P2）：标签与控件 8px，字段之间 12px。 */
+.quality-panel .field { display: grid; gap: var(--space-2); margin-block: var(--space-3); }
+.quality-panel input, .quality-panel textarea, .quality-panel select { max-width: 100%; min-width: 0; }
+.quality-panel textarea { min-height: 4rem; }
+.quality-issue { padding-block: .75rem; border-bottom: 1px solid var(--border, #d8dce4); }
+.quality-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .75rem; }
+.quality-compare pre { overflow: auto; max-height: 20rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quality-panel details { margin-block: var(--space-3); }
+.quality-panel button { margin: .2rem; }
+@media (max-width: 900px) { .quality-compare { grid-template-columns: minmax(0, 1fr); } }

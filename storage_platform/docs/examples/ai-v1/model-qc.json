@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "task_kind": "QC_ADVISORY",
+  "episode_id": "0",
+  "window_id": "77777777777777777777777777777777",
+  "items": [
+    {
+      "category": "ANNOTATION_BOUNDARY",
+      "severity": "P2",
+      "rule_id": "AI:ANNOTATION_BOUNDARY",
+      "start_us": 1250000,
+      "end_us": 2680000,
+      "evidence_ids": [
+        "88888888888888888888888888888888"
+      ],
+      "message": "合成边界疑点",
+      "recommendation": "逐帧复核标注边界",
+      "confidence": null
+    }
+  ],
+  "limitations": [
+    "SPARSE_FRAMES"
+  ]
+}

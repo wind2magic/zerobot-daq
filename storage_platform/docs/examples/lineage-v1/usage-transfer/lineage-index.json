@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "transfer_id": "transfer-usage-001",
+  "created_at": "2026-11-10T00:00:00Z",
+  "records": [
+    {
+      "record_type": "data_usage",
+      "payload_schema_version": 1,
+      "record_id": "run-fixture-001/attempt-001/usage/through-1000",
+      "producer": {
+        "component": "training-fixture/export",
+        "version": "synthetic-001"
+      },
+      "occurred_at": "2026-11-10T00:00:00Z",
+      "event_seq": null,
+      "source": {
+        "path": "data-usage.json",
+        "sha256": "13acf4103fa5bd489d33aa01bdf1791b967d5fdefb56106770451b16ff024ae8",
+        "locator": {
+          "kind": "json_pointer",
+          "value": ""
+        }
+      },
+      "correction": null
+    }
+  ]
+}

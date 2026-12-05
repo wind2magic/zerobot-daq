@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "episode_id": "robot-fixture/online/attempt-001",
+  "robot_id": "robot-fixture",
+  "recording_status": "summary_only",
+  "deployment_ref": {
+    "identity_status": "verified",
+    "identity_source": "bound_runtime_session",
+    "service_run_id": "service-fixture-001",
+    "release_id": "release-fixture-001",
+    "release_sha256": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156"
+  }
+}

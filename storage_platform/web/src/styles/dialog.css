@@ -1,0 +1,286 @@
+/*
+ * 阻断式确认对话框与宽表滚动容器。
+ *
+ * 世界：macOS 平台原生。
+ * - 确认框是"弹层"：--radius-pop（12px）圆角 + --shadow-pop 真阴影 +
+ *   --material-raised 材质（与设置面板同一配方），不再是平贴在遮罩上的一块实色。
+ * - 遮罩取 --material-scrim（浅 0.28 / 深 0.52，深色单独取值）。
+ * - reduced-transparency 下弹层换成不透明卡片色并去掉 backdrop-filter。
+ *
+ * 断点契约：
+ * - 视口无断点；表格列集按容器宽度收敛（容器名 package-table），
+ *   阈值 1139px / 819px / 639px，只在对应列被隐藏时把信息移入二级行。
+ * - 触屏（pointer: coarse）最小触控目标 44px；减少动效时只关掉弹层入场动画。
+ */
+
+/* ---- 对话框 ---- */
+
+/* 层级高于顶栏与抽屉；键盘行为（焦点圈定、Esc）见 useModalA11y。 */
+.confirm-scene {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  overflow: auto;
+}
+
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--material-scrim);
+}
+
+/* 弹层：材质 + 12px 圆角 + 二级真阴影；入场 240ms 内只做 opacity/transform。 */
+.confirm-card {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: min(86vh, 720px);
+  overflow: auto;
+  padding: 20px 22px 18px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  background: var(--material-raised);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  animation: confirm-pop var(--dur-enter) var(--ease-out);
+  transform-origin: center;
+}
+
+@keyframes confirm-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.confirm-card h2 {
+  margin: 0 0 8px;
+  font-size: var(--type-title3-size);
+  font-weight: var(--type-title3-weight);
+  letter-spacing: var(--type-title3-ls);
+  line-height: var(--type-title3-lh);
+}
+
+.confirm-message {
+  color: var(--text-2);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+}
+
+.confirm-message p {
+  margin: 0 0 8px;
+}
+
+/* 详情：凹陷底的内嵌表（--bg-sunken），行间用发丝线而不是 1px 网格缝。 */
+.confirm-details {
+  display: grid;
+  gap: 0;
+  margin: 14px 0 4px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  background: var(--bg-sunken);
+}
+
+.confirm-details > div {
+  display: grid;
+  grid-template-columns: minmax(88px, 0.4fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--bg-sunken);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.confirm-details > div:first-child {
+  border-top: 0;
+}
+
+.confirm-details dt {
+  color: var(--text-3);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+
+.confirm-details dd {
+  margin: 0;
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* 动作行右对齐；按钮沿用 tokens.css 的 5px 控件圆角。 */
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.confirm-actions .danger {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+  border-color: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .confirm-actions .danger:hover:not(:disabled) {
+    background: var(--tint-red-solid);
+    color: var(--on-destructive);
+  }
+}
+
+/* ---- 宽表滚动 ---- */
+
+/* 宽表只在自身容器内横向滚动，不把整页撑出视口。 */
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  /* 表体会宽于滚动容器；Chrome 在 inline-size 查询容器内会把这份溢出算进文档宽度
+     （窄屏整页被横向撑开）。paint containment 把溢出限制在滚动容器内。 */
+  contain: paint;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  /* 数据包表的列集按表格自身可用宽度收敛（组件级容器查询），
+     不新增 viewport 断点，也不依赖整表横滚。 */
+  container-type: inline-size;
+  container-name: package-table;
+}
+
+.table-scroll > table {
+  margin: 0;
+}
+
+/* 全量列（容器 ≥1100px）：不需要最小宽度，由 fixed 布局在可用宽度内分配。 */
+
+@media (min-width: 641px) {
+  /* 极端窄容器下仍可能出现少量横向滚动时，固定选择列与操作列。
+     底色取内容面（--material-card），与表格底一致。 */
+  .table-scroll > table.package-table th.col-check,
+  .table-scroll > table.package-table td.col-check {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--material-card);
+  }
+
+  .table-scroll > table.package-table th.col-actions,
+  .table-scroll > table.package-table td.col-actions {
+    position: sticky;
+    right: 0;
+    z-index: 2;
+    background: var(--material-card);
+    box-shadow: -8px 0 12px -10px var(--hairline-strong);
+  }
+}
+
+/* ---- 数据包表列集（容器查询） ---- */
+
+/* 按容器宽度收敛列集；隐藏列的信息进入 .package-sub 二级行，读屏与视觉用户都不丢字段。
+   三段各自只在对应列被隐藏时出现，避免重复朗读。 */
+.package-sub-mid,
+.package-sub-narrow,
+.package-sub-tight { display: none; }
+@container package-table (max-width: 1139px) {
+  table.package-table .col-ver-latest,
+  table.package-table .col-device,
+  table.package-table .col-tags,
+  table.package-table .col-published {
+    display: none;
+  }
+
+  table.package-table .package-sub { display: block; }
+  table.package-table .package-sub-mid { display: inline; }
+  table.package-table th.col-name { width: auto; }
+  table.package-table th.col-ver-match,
+  table.package-table th.col-ver-latest { white-space: nowrap; }
+}
+
+@container package-table (max-width: 819px) {
+  table.package-table .col-type,
+  table.package-table .col-task {
+    display: none;
+  }
+  table.package-table .package-sub-narrow { display: inline; }
+}
+
+@container package-table (max-width: 639px) {
+  /* 手机：名称 + 匹配版本 + 操作；采集时间进二级行。 */
+  table.package-table .col-time { display: none; }
+  table.package-table th.col-check { width: 36px; }
+  table.package-table th.col-name { width: auto; }
+  table.package-table th.col-ver-match { width: 82px; }
+  table.package-table th.col-actions { width: 84px; }
+  table.package-table th,
+  table.package-table td { padding: var(--space-2); }
+  table.package-table td.col-name .mono { display: none; }
+  table.package-table .package-sub-tight { display: inline; }
+}
+
+/* ---- 触屏目标 ---- */
+
+/* 触屏设备最小触控目标 44px，桌面保持紧凑的行高密度。 */
+@media (pointer: coarse) {
+  .nav-burger { min-width: 44px; }
+  table.package-table th.col-check { width: 60px; }
+  table.package-table .col-check { padding: 0 8px; }
+  .package-select-target {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: middle;
+    width: 44px;
+    height: 44px;
+  }
+
+  button,
+  input:not([type="checkbox"]):not([type="radio"]):not([type="color"]),
+  select,
+  textarea {
+    min-height: 44px;
+  }
+
+  button.link,
+  .copy-btn {
+    min-height: 44px;
+    padding-block: 8px;
+  }
+
+  .nav-burger {
+    width: 44px;
+    height: 44px;
+  }
+
+  .nav-item,
+  .quality-tab,
+  .seg button {
+    min-height: 44px;
+  }
+}
+
+/* ---- 减少动效 ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  .confirm-card {
+    animation: none;
+  }
+}
+
+/* ---- 减少透明度 ---- */
+
+/* 弹层材质换成不透明卡片色，遮罩保持 --material-scrim 的深色档。 */
+@media (prefers-reduced-transparency: reduce) {
+  .confirm-card {
+    background: var(--material-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

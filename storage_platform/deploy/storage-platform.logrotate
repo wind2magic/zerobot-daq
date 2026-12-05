@@ -1,0 +1,23 @@
+# storage-platform 日志轮转样例（deploy/README.md 部署步骤）。
+# 业务日志保留 90 天；审计日志按合规要求保留 180 天。
+# 安装：cp deploy/storage-platform.logrotate /etc/logrotate.d/storage-platform
+
+/var/log/storage-platform/*.log {
+    daily
+    rotate 90
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 sp-storage sp-storage
+}
+
+/var/log/storage-platform/audit*.jsonl {
+    daily
+    rotate 180
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 sp-storage sp-storage
+}

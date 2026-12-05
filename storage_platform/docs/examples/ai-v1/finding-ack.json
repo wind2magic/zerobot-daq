@@ -1,0 +1,8 @@
+{
+  "lease_token": "synthetic-review-lease-token-00000001",
+  "expected_revision": 8,
+  "round": 2,
+  "ack_expected_revision": 0,
+  "decision": "CONFIRMED",
+  "reason": "已结合合成证据核对。"
+}

@@ -1,0 +1,391 @@
+/* 血缘页面的局部样式（CSS Module，类名按文件哈希隔离）。
+ *
+ * 约束：
+ * - 复用 tokens.css 的令牌：颜色只用 --text/--tint-*，间距取 4px 网格；
+ * - 状态永远有文字（.mark 内必须有文本），颜色与线型只作辅助；
+ * - 窄屏只折列，不隐藏关键列（血缘表格列多，用横向滚动而不是裁掉证据列）；
+ * - 动效不新增：沿用全局按压与卡片入场。
+ */
+
+.page {
+  min-width: 0;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-2);
+}
+
+.sectionHead h2,
+.sectionHead h3 {
+  margin: 0;
+}
+
+.formGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  align-items: start;
+}
+
+.formGridTight {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.field > span:first-child {
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  color: var(--text-2);
+}
+
+.field input,
+.field select,
+.field textarea {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.field textarea {
+  min-height: 4.5rem;
+}
+
+.fieldHint {
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  overflow-wrap: anywhere;
+}
+
+.fieldError {
+  color: var(--tint-red-fg);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.checkRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  align-items: center;
+}
+
+.checkItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-aux-size);
+  color: var(--text-2);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-3);
+}
+
+.hint {
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  margin-top: var(--space-3);
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  overflow-wrap: anywhere;
+}
+
+.noticeInfo {
+  background: var(--tint-blue-bg);
+  color: var(--tint-blue-fg);
+}
+
+.noticeDanger {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.noticeOk {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.summaryGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.summaryItem {
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-sunken);
+  min-width: 0;
+}
+
+.summaryLabel {
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.summaryValue {
+  font-family: var(--font-mono);
+  font-size: var(--type-body-size);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.summaryNote {
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.usageLine {
+  margin-top: var(--space-2);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  overflow-wrap: anywhere;
+}
+
+.chipRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.purposeChip {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+  font-size: var(--type-aux-size);
+  white-space: nowrap;
+}
+
+/* ---- 文字状态标记：先有字，再谈颜色 ---- */
+
+.mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--hairline-strong);
+  font-size: var(--type-aux-size);
+  font-weight: 500;
+  line-height: var(--type-aux-lh);
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.markGlyph {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+}
+
+.mark_known {
+  border-style: solid;
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.mark_pending {
+  border-style: dashed;
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.mark_conflict {
+  border-style: dotted;
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.mark_unknown {
+  border-style: dashed;
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+.mark_declared {
+  border-style: dashed;
+  background: var(--tint-blue-bg);
+  color: var(--tint-blue-fg);
+}
+
+.mark_confirmed {
+  border-style: solid;
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.mark_evaluation,
+.mark_snapshot,
+.mark_source,
+.markRunUsage {
+  border-style: dotted;
+  background: var(--tint-blue-bg);
+  color: var(--tint-blue-fg);
+}
+
+.mark_excluded {
+  border-style: dashed;
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+.mark_target,
+.mark_environment {
+  border-style: dotted;
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.markRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+/* ---- 表格 ---- */
+
+.tableWrap {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+}
+
+.tableWrap table {
+  min-width: 720px;
+}
+
+/* 表格本身用全局 table.list；这里只调整列密度（.list 不能被模块哈希，故不写它）。 */
+.tableWrap table th,
+.tableWrap table td {
+  font-size: var(--type-aux-size);
+}
+
+.idCell {
+  font-family: var(--font-mono);
+  font-size: var(--type-aux-size);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.pathCell {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  overflow-wrap: anywhere;
+  max-width: 26rem;
+}
+
+.linkList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.linkList a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-size: var(--type-aux-size);
+}
+
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-3);
+}
+
+.variantList {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.variantItem {
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: var(--space-2) var(--space-3);
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.variantSelected {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.historyList {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: var(--space-1);
+}
+
+.codeLine {
+  font-family: var(--font-mono);
+  font-size: var(--type-aux-size);
+  overflow-wrap: anywhere;
+}
+
+.subtle {
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+@media (max-width: 900px) {
+  .formGrid,
+  .formGridTight,
+  .summaryGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .summaryGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .summaryGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

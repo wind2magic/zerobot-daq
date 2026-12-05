@@ -1,0 +1,2 @@
+GET /v1/a%2Fb HTTP/1.1
+

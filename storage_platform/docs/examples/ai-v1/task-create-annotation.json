@@ -1,0 +1,21 @@
+{
+  "task_kind": "ANNOTATION_CANDIDATE",
+  "source_package_id": "55555555555555555555555555555555",
+  "source_version": 3,
+  "source_manifest_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "model_profile_id": "33333333333333333333333333333333",
+  "model_profile_revision": 1,
+  "episode_selection": [
+    {
+      "episode_id": "0",
+      "start_us": 0,
+      "end_us": 25000000,
+      "target": {
+        "base_submission_id": null,
+        "base_annotation_digest": null,
+        "label_revision": 1
+      }
+    }
+  ],
+  "outbound_consent_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}

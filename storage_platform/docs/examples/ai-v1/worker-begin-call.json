@@ -1,0 +1,8 @@
+{
+  "attempt": 1,
+  "lease_token": "synthetic-only-lease-token-0000000001",
+  "request_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "materialization_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "call_key": "cccccccccccccccccccccccccccccccc",
+  "previous_call": null
+}

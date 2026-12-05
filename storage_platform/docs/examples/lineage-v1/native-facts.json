@@ -1,0 +1,1632 @@
+{
+  "schema_version": 1,
+  "facts": [
+    {
+      "schema_version": 1,
+      "record_type": "platform_snapshot",
+      "native_id": "snapshot-freeze/snapshot-fixture-001",
+      "subject": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "source_ref": null,
+      "native_ref": {
+        "kind": "SNAPSHOT_EXPORT",
+        "snapshot_id": "snapshot-fixture-001",
+        "sha256": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "source": {
+        "path": "snapshot-projection.json",
+        "sha256": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b",
+        "locator": {
+          "kind": "json_pointer",
+          "value": ""
+        }
+      },
+      "links": [
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000001",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000002",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000003",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000004",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000005",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000006",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000007",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000008",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000009",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000000f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000010",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000011",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000012",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000013",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000014",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000015",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000016",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000017",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000018",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000019",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000001f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000020",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000021",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000022",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000023",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000024",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000025",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000026",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000027",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000028",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000029",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000002f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000030",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000031",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000032",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000033",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000034",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000035",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000036",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000037",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000038",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000039",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000003f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000040",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000041",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000042",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000043",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000044",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000045",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000046",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000047",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000048",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000049",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000004f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000050",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000051",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000052",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000053",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000054",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000055",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000056",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000057",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000058",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000059",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005a",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005b",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005c",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005d",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005e",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "0000000000000000000000000000005f",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000060",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000061",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000062",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000063",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        },
+        {
+          "type": "snapshot_contains",
+          "from": {
+            "kind": "snapshot",
+            "id": "snapshot-fixture-001",
+            "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+          },
+          "to": {
+            "kind": "derived_episode",
+            "id": "00000000000000000000000000000064",
+            "version": 6,
+            "episode_index": 0
+          },
+          "scope": "RECORD",
+          "input_roles": []
+        }
+      ],
+      "gaps": []
+    }
+  ]
+}

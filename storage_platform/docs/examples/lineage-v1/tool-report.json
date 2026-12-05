@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "valid": true,
+  "transfer_id": "transfer-basic-001",
+  "files_checked": 11,
+  "records_checked": 5,
+  "issues": [],
+  "gaps": [
+    {
+      "path": null,
+      "record_id": null,
+      "code": "EXTERNAL_REFERENCE_NOT_CARRIED",
+      "message": "权重保留在隔离机，平台未独立核验其字节"
+    }
+  ]
+}

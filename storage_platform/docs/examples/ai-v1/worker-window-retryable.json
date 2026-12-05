@@ -1,0 +1,10 @@
+{
+  "attempt": 1,
+  "lease_token": "synthetic-only-lease-token-0000000001",
+  "outcome": "RETRYABLE",
+  "call_id": "dddddddddddddddddddddddddddddddd",
+  "materialization_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "output_blob_id": null,
+  "response_metadata": null,
+  "error_code": "model_timeout"
+}

@@ -1,0 +1,61 @@
+# storage-server systemd 单元（部署样例，按需调整路径与用户）
+# 安装：cp deploy/storage-server.service /etc/systemd/system/ && systemctl daemon-reload
+
+[Unit]
+Description=Storage Platform API Server (storage-server)
+Documentation=file:/opt/storage-platform/README.md
+# 唯一后端为分布式引擎（Raft + RocksDB + ChunkStore），只依赖网络；
+# 三节点集群的节点间 RPC 见 docs/distributed-operations.md。
+After=network-online.target
+Wants=network-online.target
+# 崩溃循环保护：连续 5 次启动失败后进入 failed，避免 systemd 无限重启。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sp-storage
+Group=sp-storage
+EnvironmentFile=/etc/sp/storage-server.env
+ExecStart=/usr/local/bin/storage-server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# 服务端启动时对数据目录加进程级独占锁（架构文档 §8.3）；
+# Restart 由 systemd 保证崩溃后自动拉起。
+LimitNOFILE=65536
+# 内存/进程/文件模式上限（docs/distributed-operations.md 峰值推算 ≈5.3 GiB）。
+MemoryHigh=6G
+MemoryMax=8G
+TasksMax=4096
+UMask=0027
+
+# 加固（§8）：只可写数据目录与日志目录，私有 /tmp，禁止提权与新特权。
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/storage-platform /var/log/storage-platform
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RestrictNamespaces=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+
+# 日志目录须在启动前存在且属主正确：LOG_PATH/AUDIT_LOG_PATH 落盘依赖它，
+# 目录缺失时服务端会回退到 stderr（journald 可见），部署文档宣称的日志文件为空。
+ExecStartPre=/usr/bin/install -d -o sp-storage -g sp-storage -m 0750 /var/log/storage-platform
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+{
+  "synthetic_fixture": true,
+  "snapshot_id": "snapshot-fixture-001",
+  "seed": 42,
+  "max_steps": 1000
+}

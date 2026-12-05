@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "transfer_id": "transfer-robot-001",
+  "created_at": "2026-11-10T00:00:00Z",
+  "files": [
+    {
+      "path": "deployment.json",
+      "size_bytes": 284,
+      "sha256": "01366944d70e8d0505102659fac1e1aade68b88c4612e5ca8ea95655d48a35d6"
+    },
+    {
+      "path": "episode.json",
+      "size_bytes": 432,
+      "sha256": "6aa3d51d050ba4e48871a7fc33b3d49fcb5fa3e59f98c103a2ee884a9bf1c4fd"
+    },
+    {
+      "path": "lineage-index.json",
+      "size_bytes": 1868,
+      "sha256": "d5de655dcadeee39bbb2e02c0060375fe5ce3a8a0317fa18e344dae6e5b1ee69"
+    },
+    {
+      "path": "startup.json",
+      "size_bytes": 686,
+      "sha256": "e4eaf6ed9a336bdee993b3123fad359bafabda8460a3efcd44c74423c7422196"
+    }
+  ],
+  "external_refs": [
+    {
+      "entity": {
+        "kind": "release",
+        "id": "release-fixture-001"
+      },
+      "purpose": "loaded_release",
+      "digest_scope": "other_file",
+      "sha256": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156",
+      "retained_at": "隔离发布机",
+      "reason": "NOT_CARRIED"
+    }
+  ]
+}

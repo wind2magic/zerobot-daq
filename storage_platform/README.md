@@ -1,4 +1,4 @@
-# 数据闭环系统
+# 采集数据存储平台
 
 面向 MCAP、HDF5、MP4 等原始采集文件，以及包含 JSONL 标注的 chunk 数据包，提供可靠上传、元数据检索、文件读取和不可变版本管理。
 
@@ -26,19 +26,28 @@ Token 仅在 `AUTH_LEGACY_TOKEN_MODE=shadow` 的切换窗口内可用，窗口�
 
 ## 构建与测试
 
-依赖：CMake ≥ 3.20、支持 C++20 的 GCC/Clang、OpenSSL，**ICU（必需）与 RocksDB（必需）**——
-缺任一项 CMake 直接配置失败（`CMakeLists.txt` 的 `find_package(ICU REQUIRED COMPONENTS uc)`、
-`pkg_check_modules(ROCKSDB REQUIRED rocksdb)`）。无系统 RocksDB 时可用
-`-DSP_USE_BUNDLED_ROCKSDB=ON` 从 `third_party/rocksdb` 构建；系统库检测需 pkg-config，
-两者都缺则报 `FATAL_ERROR`（“系统 RocksDB 检测需要 pkg-config，或设置
-SP_USE_BUNDLED_ROCKSDB=ON”）。gRPC/Protobuf 为可选（缺 gRPC 时节点 RPC 关闭、引擎退化为
-单节点）。libargon2 可选：缺失时账号登录在运行期拒绝启用，不降级为弱哈希。
+需要 CMake ≥ 3.20、支持 C++20 的 GCC/Clang、OpenSSL 和 ICU 的开发包，以及 pkg-config
+可找到的 RocksDB 8.9.1。仓库中的 RocksDB 11.12.0 与当前服务的数据库打开接口不兼容，
+请使用已安装的 8.9.1，不要启用 `SP_USE_BUNDLED_ROCKSDB`。如果依赖装在自定义目录，
+请将其中的 `lib/pkgconfig` 加入 `PKG_CONFIG_PATH`。未安装 gRPC/Protobuf 及代码生成工具时
+只构建单节点模式；未安装 libargon2 开发包时不支持账号登录。多节点构建见 [第三方依赖](third_party/README.md)。
+
+从仓库根目录执行：
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cd storage_platform
+cmake -S . -B build
+cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure   # C++ 单元测试
-python3 -m pytest python/tests/ worker/tests/ -q   # SDK/Worker 测试（需要 requests、pytest）
-SP_TEST_SERVER_BIN=$PWD/build/storage-server ./scripts/run_pytest_parallel.sh -q  # 同上，并行（≈100s vs ≈7min）
+```
+
+在 `storage_platform/` 中使用 Python ≥ 3.10 执行 SDK/Worker 测试（建议在虚拟环境内安装）：
+
+```bash
+python3 -m pip install -e '.[dev]' -e ./worker
+SP_REQUIRE_SERVER_BIN=1 python3 -m pytest python/tests/ worker/tests/ -q -rs
+# 或并行执行：
+SP_TEST_SERVER_BIN="$PWD/build/storage-server" ./scripts/run_pytest_parallel.sh -q -rs
 ```
 
 ## 运行
@@ -82,8 +91,10 @@ python3 -m sp_admin user disable --username alice      # 禁用并撤销其全�
 python3 -m sp_admin user revoke-sessions --username alice
 ```
 
-有 **project / token / user / feature / queue / gc / cluster / placement / repair** 九组子命令；改状态子命令（含 `feature enable-*`）在约定节点
-停机入队（`admin_queue/<seq>`），启动后由消费器按序经 Raft 生效——**成功退出只表示已入队**。
+子命令组包括 **project / token / user / feature / queue / gc / cluster / placement / repair**
+以及 `lineage`（离线血缘校验与打包）、`collection`（采集交接、导出与发布）和 `feedback`（反馈打包与接收）。
+引擎管理类的改状态命令（含 `feature enable-*`）在约定节点停机入队（`admin_queue/<seq>`），
+启动后由消费器按序经 Raft 生效——**成功退出只表示已入队**。
 另有 `backup` / `restore`（停机冷备份，见 [backup-restore-procedure.md](docs/backup-restore-procedure.md)）
 与 `export-training`（训练交付导出：须停机、只读输入与 ChunkStore、确定性输出，见
 [docs/distributed-operations.md](docs/distributed-operations.md) 的“训练交付导出”）。
@@ -121,13 +132,9 @@ python3 -m sp_admin user revoke-sessions --username alice
 - [分布式存储引擎软件详细设计](docs/store-design.md)：状态模型、块存储、RPC、流程、故障与验收。
 - [HTTP API 契约](docs/api.md)：SDK、测试与服务端共同依据的接口细化。
 - [分布式部署运维](docs/distributed-operations.md)：三节点集群、双向 TLS、故障转移与运维。
-- [一键 AI 标注（开发/试点快速通道）](docs/ai-quick-annotate.md)：标注工作台一键抽帧→模型建议→可编辑草稿；写死端点/模型、owner-only 密钥、与契约 AI 任务链路的边界。
 - [原型发布验收与范围](docs/release-acceptance.md)：发布范围、原型约束、已关闭问题、验收方式与明确延期项。
 
 `docs/` 只保留在用文档：契约、架构与详细设计、运维、验收、测试说明、未来能力设计与操作手册。
 历史整改方案、一次性验证报告与测试证据（原 `docs/test-evidence/`）已移除；需要追溯时请查 git 历史。
 
 仓库中的接口以文档为准；实现与文档不一致时按设计文档评审修正。
-# zerobot-daq
-# zerobot-daq
-# zerobot-daq

@@ -20,9 +20,24 @@ node_modules/
 # CMake / build outputs
 /storage_platform/build/
 /storage_platform/build-*/
+/storage_platform/dist-release/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
+
+# Local storage platform outputs and credentials
+/storage_platform/web/dist/
+/storage_platform/web/.vite/
+/storage_platform/web/.impeccable/
+/storage_platform/.local/
+/storage_platform/.remote-ssh.json
+/storage_platform/**/.env
+/storage_platform/**/*.env
+/storage_platform/**/.env.*.local
+/storage_platform/**/.env.local
+/storage_platform/**/*.crt
+/storage_platform/**/*.key
+/storage_platform/**/*.pem
 
 # Runtime data and large captures
 /storage_platform/data/

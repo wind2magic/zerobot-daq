@@ -1,0 +1,450 @@
+// 节点间 RPC 契约（docs/store-design.md §5）。
+// 长连接 RPC 使用 Protobuf；消息带 cluster_id、node_id、term、request_id 和 deadline。
+// 逻辑服务：RaftTransport、ChunkService、ControlService、RepairService。
+// 节点证书由集群 CA 签发，SAN 包含节点 ID；服务端校验证书、集群 ID 和权限。
+
+syntax = "proto3";
+
+package sp.rpc;
+
+// 每条 RPC 的公共头：用于集群/节点校验、任期与幂等重试。
+message RequestHeader {
+  string cluster_id = 1;
+  string node_id = 2;      // 发起方节点 ID（须与证书绑定）
+  uint64 term = 3;       // 发送方当前任期
+  string request_id = 4;   // 幂等键：写 RPC 断线重试不得重复生效
+  int64 deadline_ms = 5; // 绝对截止（Unix 毫秒），超时即放弃
+}
+
+// ---------------------------------------------------------------- RaftTransport
+
+message LogEntry {
+  uint64 term = 1;
+  uint64 index = 2;
+  bytes payload = 3;       // 状态机命令（JSON 序列化的命令对象）
+}
+
+message RequestVoteRequest {
+  RequestHeader header = 1;
+  string candidate_id = 2;
+  uint64 last_log_index = 3;
+  uint64 last_log_term = 4;
+}
+
+message RequestVoteResponse {
+  uint64 term = 1;
+  bool vote_granted = 2;
+}
+
+message AppendEntriesRequest {
+  RequestHeader header = 1;
+  string leader_id = 2;
+  uint64 prev_log_index = 3;
+  uint64 prev_log_term = 4;
+  repeated LogEntry entries = 5;
+  uint64 leader_commit = 6;
+}
+
+message AppendEntriesResponse {
+  uint64 term = 1;
+  bool success = 2;
+  uint64 conflict_index = 3;  // 冲突回退提示，避免逐条回退
+  // 冲突快速回退：冲突位置的本端任期（0=无信息，旧节点或日志过短），
+  // 以及本端日志中该任期的首个索引。Leader 据此一轮跳过整个冲突任期（Raft §5.3）。
+  // 字段号顺延：旧解析器跳过未知字段，旧 Follower 回 conflict_term=0 时 Leader 自动
+  // 退化现行 conflict_index 回退，无需版本探测。
+  uint64 conflict_term = 4;
+  uint64 conflict_first_index = 5;
+  // 可选的施加进度反馈，仅用于 Leader 的有界入口背压，不参与 quorum。
+  // 显式能力位使旧节点的默认零值不被解释为真实 applied=0。
+  bool has_applied_index = 6;
+  uint64 applied_index = 7;
+}
+
+message InstallSnapshotRequest {
+  RequestHeader header = 1;
+  string leader_id = 2;
+  uint64 snapshot_index = 3;
+  uint64 snapshot_term = 4;
+  bytes snapshot = 5;           // 状态机全量快照（JSON）
+}
+
+message InstallSnapshotResponse {
+  uint64 term = 1;
+  bool success = 2;
+}
+
+// 分块快照传输（2026-10-14 裁决）：**独立方法**，不在旧 InstallSnapshot
+// 消息上加字段——旧端会静默忽略未知字段，无法作为协议隔离；独立方法让旧端明确失败
+// （UNIMPLEMENTED），新端可据此回退旧方法。每块独立 RPC，接收端按
+// leader+term+索引+摘要标识唯一在途会话，要求后续块身份不变且 offset == received。
+// format 固定为 3（v2 仍走旧方法）。total_sha256 对整个快照文件计算。
+message InstallSnapshotChunkedRequest {
+  RequestHeader header = 1;
+  string leader_id = 2;
+  uint64 snapshot_index = 3;
+  uint64 snapshot_term = 4;
+  uint64 total_size = 5;
+  string total_sha256 = 6;
+  uint64 offset = 7;
+  bool done = 8;
+  bytes chunk_data = 9;
+  uint32 format = 10;
+  // P3-1 W2：快照携带的已提交成员配置（JSON）。每个块重复携带，接收端按会话身份
+  // 校验一致；旧端不填 = 旧快照。
+  bytes conf = 11;
+}
+
+// Raft 传输：AppendEntries / RequestVote / InstallSnapshot（§5）。
+service RaftTransport {
+  rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
+  // 分块快照安装：接收端无开关地兼容新旧两种请求形状；发送端仅在
+  // 全体成员确认支持后经能力门控启用。
+  rpc InstallSnapshotChunked(InstallSnapshotChunkedRequest) returns (InstallSnapshotResponse);
+}
+
+// ---------------------------------------------------------------- ChunkService
+
+// 块存放位置提示：主副本告知从副本块的内容寻址路径。
+message ChunkPayload {
+  string chunk_id = 1;       // 内容 ID（sha256 派生）
+  uint64 length = 2;
+  string sha256 = 3;
+  uint32 pg_id = 4;
+  uint64 generation = 5;   // 副本集合代数
+}
+
+message PrepareChunkRequest {
+  RequestHeader header = 1;
+  ChunkPayload chunk = 2;
+}
+
+// 从副本应答其可接受写入，主副本据此决定复制目标。
+message PrepareChunkResponse {
+  uint64 term = 1;
+  bool ready = 2;
+}
+
+message ReplicateChunkRequest {
+  RequestHeader header = 1;
+  ChunkPayload chunk = 2;
+  uint32 chunk_index = 3;  // 对象内序号
+  string object_id = 4;
+  bytes data = 5;            // 块内容（≤ 256 MiB，流式分帧由长连接承载）
+  // 字段 6 原为 last_chunk（布尔，无接收方使用）。B5-6.5-05 移除该
+  // 死参数对应的线上字段：**保留号与名**，绝不复用于其它字段，以免旧发送方仍填
+  // 该字段时被新接收方按新语义解释。protobuf 对未知字段天然忽略，旧消息可安全忽略。
+  reserved 6;
+  reserved "last_chunk";
+}
+
+message ReplicateChunkResponse {
+  uint64 term = 1;
+  bool durable = 2;          // 已 fsync 且原子改名完成
+  string detail = 3;
+  // 副本因容量不足拒绝写入时的兼容原因字段（B5-6.3-06 / B5-6.5-01）。
+  // 旧节点不填（默认 false），发送端对旧节点/未知失败保守按"暂不可达"处理（503），
+  // 不把容量不足误报成数据损坏。既有 detail 仍保留可读原因。
+  bool insufficient_storage = 4;
+}
+
+message CommitChunkRequest {
+  RequestHeader header = 1;
+  string chunk_id = 2;
+  string object_id = 3;
+  uint32 chunk_index = 4;
+  uint64 commit_index = 5; // Raft 提交索引；从副本据此把块标为 COMMITTED
+  repeated string replica_nodes = 6;
+}
+
+message CommitChunkResponse {
+  uint64 term = 1;
+  bool ok = 2;
+}
+
+message ReadChunkRequest {
+  RequestHeader header = 1;
+  string chunk_id = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+message ReadChunkResponse {
+  uint64 term = 1;
+  bool ok = 2;
+  bytes data = 3;
+  string detail = 4;
+}
+
+message DeleteChunkRequest {
+  RequestHeader header = 1;
+  string chunk_id = 2;
+  uint64 generation = 3;   // trash 分代
+  uint64 placement_epoch = 4; // 非零：独立 Placement 退休授权，不使用 chunkgc 墓碑
+}
+
+message DeleteChunkResponse {
+  uint64 term = 1;
+  bool ok = 2;
+  // 失败分类。retryable=true 表示"墓碑尚未在本节点 apply"（或本机
+  // IO 失败），发送侧必须保留删除意图、追平后重试；false 表示明确拒绝（无墓碑、
+  // 墓碑不可解析、代际冲突），同样保留意图但不代表可自愈。旧二进制不带该字段，
+  // 读取方按 false（明确拒绝）处理——仍是保守的"保留墓碑"语义。
+  bool retryable = 3;
+  // 内部诊断分类（缺墓碑 / 代际冲突 / IO 错误）。不含凭据。
+  string detail = 4;
+}
+
+// 逐代副本退役的**结果枚举**（D4「副本确认与完成」）。protobuf 的 0 必须是 UNKNOWN：
+// 未初始化/旧接收端/解析失败的默认值都落到"未确认"，绝不能变成"已删除"。
+// 数值与 engine::ChunkRetireOutcome **逐项对应**，线上只按数值解释。
+enum ChunkRetireResult {
+  CHUNK_RETIRE_RESULT_UNKNOWN = 0;
+  CHUNK_RETIRE_RESULT_DELETED = 1;           // 旧在线副本已移入 trash 并完成目录同步
+  CHUNK_RETIRE_RESULT_ALREADY_ABSENT = 2;    // 旧在线副本本就不在（已补做目录同步）
+  CHUNK_RETIRE_RESULT_NEWER_PRESERVED = 3;   // 文件属于更新代际：保留，不动文件与标记
+  CHUNK_RETIRE_RESULT_RETRY = 4;             // 未确认：任务尚未 apply / 状态冲突 / IO 失败
+}
+
+// 逐代退役请求：沿用请求头里的 cluster_id 与节点鉴权。task_digest 是接收端必须
+// **原样核对**的 pending 完整值摘要——请求者自称 Leader 不构成任何删除授权。
+message RetireChunkGenerationRequest {
+  RequestHeader header = 1;
+  string chunk_id = 2;
+  uint64 generation = 3;
+  string task_digest = 4;   // sha256(canonical pending 值)
+}
+
+message RetireChunkGenerationResponse {
+  uint64 term = 1;
+  string chunk_id = 2;      // 必须等于请求的 chunk_id，否则发送端按未确认处理
+  uint64 generation = 3;    // 必须等于请求的 generation
+  string task_digest = 4;   // 必须等于请求的 task_digest
+  string node_id = 5;       // 处理节点 ID：必须等于鉴权通过的对端节点 ID
+  ChunkRetireResult result = 6;
+  // 仅 RETRY 时可能携带的非敏感原因（not_applied/state_conflict/io_error/bad_marker/
+  // rpc_unavailable）；不含路径、凭据或节点之外的信息。
+  string reason = 7;
+}
+
+// 块数据面：校验、复制、持久化与读取（§5）。
+service ChunkService {
+  rpc PrepareChunk(PrepareChunkRequest) returns (PrepareChunkResponse);
+  rpc ReplicateChunk(ReplicateChunkRequest) returns (ReplicateChunkResponse);
+  rpc CommitChunk(CommitChunkRequest) returns (CommitChunkResponse);
+  rpc ReadChunk(ReadChunkRequest) returns (ReadChunkResponse);
+  rpc DeleteChunk(DeleteChunkRequest) returns (DeleteChunkResponse);
+  // D4 第二波：逐代副本退役。结果只有明确枚举；未知值/RPC 不支持/鉴权失败/传输错误
+  // 一律按**未确认**处理（发送侧保留任务、下一轮重试）。
+  rpc RetireChunkGeneration(RetireChunkGenerationRequest)
+      returns (RetireChunkGenerationResponse);
+}
+
+// ---------------------------------------------------------------- ControlService
+
+message ReadIndexRequest {
+  RequestHeader header = 1;
+}
+
+message ReadIndexResponse {
+  uint64 term = 1;
+  uint64 commit_index = 2;
+  bool ok = 3;
+  string leader_id = 4;      // 非 Leader 时告知真实 Leader，便于重定向
+}
+
+message NodeInfo {
+  string node_id = 1;
+  string endpoint = 2;
+  string state = 3;          // ACTIVE / LEAVING / SUSPECT
+  bool voter = 4;
+}
+
+message MembershipRequest {
+  RequestHeader header = 1;
+}
+
+message MembershipResponse {
+  uint64 term = 1;
+  repeated NodeInfo nodes = 2;
+  string leader_id = 3;
+  // 命令版本与滚动升级：本节点二进制支持的最高命令版本。
+  // Membership 已是现成的节点能力查询通道，Leader 据此对未上报版本的 peer
+  // fail-closed（按最低处理，拒绝提交旧版本不认识的命令）。
+  uint64 command_version = 4;
+  // 快照能力协商（2026-10-14 裁决）：**分别**上报三项，与命令版本 cv
+  // 相互独立——cv 只表示命令集，不能代替快照协议/文件格式/第六 CF 的能力协商。
+  // 未上报（字段为 0/false）按旧能力处理：发送端继续用旧格式与旧 InstallSnapshot，
+  // 全体成员确认支持前不切 v3。旧二进制不填这些字段 → proto3 默认值即旧能力。
+  uint32 max_snapshot_format = 5;      // 支持读取/接收的最高本地快照格式（3 = format:3）
+  bool supports_chunked_snapshot = 6;  // 是否实现 InstallSnapshotChunked
+  uint32 cf_schema_version = 7;        // CF schema 版本（含第六 CF chunkrefs 时 >= 6）
+  // 成员配置的显式上报（P3-1 W5，只增字段、不改号）。上面的 nodes/leader_id 语义不变：
+  // nodes 仍按节点逐个给出（未播种的旧库按 CLUSTER_NODES 回退），以下字段**只描述已提交
+  // 的成员配置**，不参与旧字段的语义。
+  //
+  // 未启用（节点没有成员配置：Raft 未启动 / 后端不提供视图）时全部保持 proto3 默认值
+  // 0 与空列表——不得用 CLUSTER_NODES 的配置表冒充已提交配置，否则"已启用但尚未变更"与
+  // "还没启用"在线上无法区分。旧接收方按未知字段忽略它们，不影响既有行为。
+  uint64 conf_index = 8;            // 当前生效（已持久化）的配置索引；0 = 尚未发生变更
+  uint64 committed_conf_index = 9;  // 已提交配置索引（config 条目提交时与 conf_index 一起落盘）
+  repeated string voters = 10;      // 已提交配置的投票成员（node_id）
+  repeated string learners = 11;    // 已提交配置的 learner（接收复制、不计 quorum）
+}
+
+message PlacementQueryRequest {
+  RequestHeader header = 1;
+  string object_id = 2;
+  uint32 pg_id = 3;        // 二选一：给 object_id 则按其归属 PG 返回
+}
+
+message PlacementQueryResponse {
+  uint64 term = 1;
+  uint32 pg_id = 2;
+  repeated string replica_nodes = 3;
+}
+
+// 写转发：客户端可能把写请求发给任意节点（LB 轮询）。非 Leader 收到写时经
+// 本 RPC 把命令转给 Leader 提交，避免要求客户端自行发现 Leader（§7 兼容层：
+// 客户端只认一个 endpoint）。
+message ProposeRequest {
+  RequestHeader header = 1;
+  bytes command = 2;         // 状态机命令（JSON）
+}
+
+message ProposeResponse {
+  uint64 term = 1;
+  bool committed = 2;        // false = 未达多数派或非 Leader
+  uint64 index = 3;          // 提交索引
+  string leader_id = 4;      // 非 Leader 时告知真实 Leader
+  bytes result = 5;          // 状态机确定性结果（JSON）
+}
+
+// 控制面：ReadIndex、成员变更、PG 查询、写转发（§5）。
+service ControlService {
+  rpc ReadIndex(ReadIndexRequest) returns (ReadIndexResponse);
+  rpc Membership(MembershipRequest) returns (MembershipResponse);
+  rpc QueryPlacement(PlacementQueryRequest) returns (PlacementQueryResponse);
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+}
+
+// ---------------------------------------------------------------- RepairService
+
+message ChunkDigest {
+  string chunk_id = 1;
+  uint64 length = 2;
+  string sha256 = 3;
+  uint64 generation = 4;
+}
+
+message ExchangeDigestRequest {
+  RequestHeader header = 1;
+  uint32 pg_id = 2;
+  repeated ChunkDigest digests = 3;  // 本节点持有的块摘要
+}
+
+message ExchangeDigestResponse {
+  uint64 term = 1;
+  repeated ChunkDigest missing = 2;  // 对端缺失或摘要不符的块
+}
+
+message RepairTaskRequest {
+  RequestHeader header = 1;
+  uint32 pg_id = 2;
+  string chunk_id = 3;
+  uint64 generation = 4;
+  string source_node = 5;    // 健康副本，供执行节点拉取
+  bool resumable = 6;
+}
+
+message RepairTaskResponse {
+  uint64 term = 1;
+  bool accepted = 2;         // 取得任务租约
+  string detail = 3;
+  // P3-3：领取成功时返回任务身份与租约，执行节点据此回报（旧二进制不填这些字段，
+  // 按空/零处理；新增字段保持线格式兼容）。
+  string task_id = 4;
+  string source_node = 5;
+  int64 lease_expires_ms = 6;
+  uint64 generation = 7;
+  uint64 completed_bytes = 8;
+  uint64 lease_epoch = 9;
+  bool supports_resume = 10;
+}
+
+message RepairProgressRequest {
+  RequestHeader header = 1;
+  string task_id = 2;
+  bool success = 3;
+  string detail = 4;
+  uint64 completed_bytes = 5;
+  uint64 lease_epoch = 6;
+  bool progress_only = 7;
+}
+
+message RepairProgressResponse {
+  uint64 term = 1;
+  bool recorded = 2;
+  // 失败回报后服务端给出的重试建议（毫秒；0 = 不再重试/已完成）。
+  int64 next_retry_ms = 3;
+}
+
+// 修复：摘要交换、修复任务领取、进度确认（§5、§6.3）。
+service RepairService {
+  rpc ExchangeDigest(ExchangeDigestRequest) returns (ExchangeDigestResponse);
+  rpc ClaimRepairTask(RepairTaskRequest) returns (RepairTaskResponse);
+  rpc ReportRepairProgress(RepairProgressRequest) returns (RepairProgressResponse);
+}
+
+// ---------------------------------------------------------------- LineageProbe
+
+// P4 B2.1：独立的只读探测契约（默认关闭；本切片只有 .proto，无服务端/客户端接线）。
+//
+// - 它是**固定 lineage_write_v2 探测/夹具契约**的一次显式应答通道，不是 Raft 准入、不是
+//   激活授权，也不代表任何命令版本或写路径可用性。
+// - 旧二进制对该 RPC 返回 UNIMPLEMENTED；那**不计**为肯定结论。
+// - 字段只按此处声明映射；不改动任何既有消息/服务，也不新增既有协议字段或 cv。
+
+// 发起探测的 Leader 一次采样得到的任期、代际和已提交成员配置；被探测成员不推断领导代际。
+message LineageProbeToken {
+  uint64 leader_term = 1;   // 发起方的领导任期
+  uint64 leader_epoch = 2;  // 领导代际；不透明 token，只做原样回带与相等比较
+  uint64 conf_index = 3;    // 已提交成员配置索引
+  // 角色集合：规范有序（字典序）、唯一、互不交叠，且必须是**已提交**配置。
+  repeated string voters = 4;
+  repeated string learners = 5;
+}
+
+message LineageProbeChallenge {
+  // 双方间一次性挑战值：**小写 32 位十六进制**（16 字节）。
+  string nonce = 1;
+  // 期望应答方节点 ID；须与对端叶证书 SAN 单独核对，线路上没有表示“已验 TLS 身份”的布尔位。
+  string expected_node_id = 2;
+  LineageProbeToken token = 3;
+}
+
+message LineageProbeRequest {
+  RequestHeader header = 1;
+  LineageProbeChallenge challenge = 2;
+}
+
+message LineageProbeResponse {
+  enum Verdict {
+    VERDICT_UNSPECIFIED = 0;  // 未给出结论
+    AFFIRMATIVE = 1;          // 对本次固定探测契约的显式肯定应答（非准入/非激活授权）
+    UNSUPPORTED = 2;          // 明确不支持该探测契约
+    INCONCLUSIVE = 3;         // 无法判定（含临时不可用）
+  }
+  Verdict verdict = 1;
+  // 原样回带收到的挑战（nonce 与 token 均需逐字一致）。
+  LineageProbeChallenge challenge = 2;
+  string responder_node_id = 3;
+  // 应答方实例标识：**小写 32 位十六进制**；用于区分同 ID 的不同实例/重启。
+  string responder_incarnation = 4;
+}
+
+service LineageProbeService {
+  rpc Probe(LineageProbeRequest) returns (LineageProbeResponse);
+}

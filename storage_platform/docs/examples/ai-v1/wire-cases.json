@@ -1,0 +1,66 @@
+[
+  {
+    "protocol": "responses",
+    "mode": "json_schema",
+    "definition": "model_annotation",
+    "request": "responses-annotation-json_schema-request.json",
+    "response": "responses-annotation-json_schema-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "responses",
+    "mode": "json_object",
+    "definition": "model_annotation",
+    "request": "responses-annotation-json_object-request.json",
+    "response": "responses-annotation-json_object-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "responses",
+    "mode": "prompt_json",
+    "definition": "model_annotation",
+    "request": "responses-annotation-prompt_json-request.json",
+    "response": "responses-annotation-prompt_json-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "chat_completions",
+    "mode": "json_schema",
+    "definition": "model_annotation",
+    "request": "chat_completions-annotation-json_schema-request.json",
+    "response": "chat_completions-annotation-json_schema-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "chat_completions",
+    "mode": "json_object",
+    "definition": "model_annotation",
+    "request": "chat_completions-annotation-json_object-request.json",
+    "response": "chat_completions-annotation-json_object-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "chat_completions",
+    "mode": "prompt_json",
+    "definition": "model_annotation",
+    "request": "chat_completions-annotation-prompt_json-request.json",
+    "response": "chat_completions-annotation-prompt_json-response.json",
+    "expected": "model-annotation.json"
+  },
+  {
+    "protocol": "responses",
+    "mode": "json_schema",
+    "definition": "model_qc",
+    "request": "responses-qc-json_schema-request.json",
+    "response": "responses-qc-json_schema-response.json",
+    "expected": "model-qc.json"
+  },
+  {
+    "protocol": "chat_completions",
+    "mode": "json_schema",
+    "definition": "model_qc",
+    "request": "chat_completions-qc-json_schema-request.json",
+    "response": "chat_completions-qc-json_schema-response.json",
+    "expected": "model-qc.json"
+  }
+]

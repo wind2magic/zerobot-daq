@@ -1,0 +1,27 @@
+{
+  "id": "fixture-response-001",
+  "object": "response",
+  "status": "completed",
+  "model": "example-vision-fixed-001",
+  "incomplete_details": null,
+  "output": [
+    {
+      "id": "fixture-message-001",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "{\"schema_version\": 1, \"task_kind\": \"ANNOTATION_CANDIDATE\", \"episode_id\": \"0\", \"window_id\": \"77777777777777777777777777777777\", \"items\": [{\"kind\": \"interval\", \"label_id\": \"99999999999999999999999999999999\", \"start_us\": 1250000, \"end_us\": 2680000, \"attrs\": {\"arm\": \"left\", \"object_id\": null}, \"evidence_ids\": [\"88888888888888888888888888888888\"], \"rationale\": \"合成片段中的抓取候选，需人工核对。\", \"confidence\": 0.71}], \"limitations\": [\"SPARSE_FRAMES\", \"STATE_UNKNOWN\"]}",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 80,
+    "total_tokens": 200
+  }
+}

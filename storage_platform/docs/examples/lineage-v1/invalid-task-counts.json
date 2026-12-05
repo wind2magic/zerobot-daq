@@ -1,0 +1,39 @@
+{
+  "import_id": "44444444444444444444444444444444",
+  "project_id": "11111111111111111111111111111111",
+  "revision": 1,
+  "state": "QUEUED",
+  "source_ref": {
+    "package_id": "22222222222222222222222222222222",
+    "version": 1,
+    "manifest_digest": "3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "transfer_id": "transfer-basic-001",
+  "processed": 1,
+  "total": 5,
+  "initial_counts": {
+    "accepted": 0,
+    "already_received": 0,
+    "pending_reference": 0,
+    "invalid": 0,
+    "conflict": 0,
+    "unsupported": 0,
+    "canceled": 0
+  },
+  "current_counts": {
+    "accepted": 0,
+    "already_received": 0,
+    "pending_reference": 0,
+    "invalid": 0,
+    "conflict": 0,
+    "unsupported": 0,
+    "canceled": 0
+  },
+  "attempt": 0,
+  "max_attempts": 3,
+  "cancel_requested": false,
+  "last_error_code": null,
+  "created_at": "2026-11-10T00:00:00Z",
+  "started_at": null,
+  "completed_at": null
+}

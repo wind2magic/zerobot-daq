@@ -1,0 +1,8 @@
+../etc/passwd
+/absolute/path
+a//b
+a/./b
+a/../b
+dir/
+a\b
+C:/x

@@ -1,0 +1,444 @@
+# Prometheus 告警规则：对应设计文档 §12「告警最小集合」。
+# 加载：prometheus.yml 中 rule_files 指向本文件。
+#
+# 指标口径（勿凭直觉改写表达式）：
+#   sp_disk_available_ratio                0..1 的浮点比率，直接与 0.15/0.10 比较
+#   sp_write_rejected_capacity_total       507 计数（容量拒绝新增写入）
+#   sp_blobs_unavailable_total             Blob 读取在本地与远端都无法满足（缺失/损坏）
+#   sp_blobs_inconsistent_total            巡检/读路径发现元数据与磁盘不一致（摘要不符）
+#   sp_db_unavailable_total                503 database_unavailable 计数（元数据后端不可用）
+#   sp_chunks_scrub_corrupt_total          巡检发现损坏副本
+#   sp_chunks_repaired_total               从健康副本重建的副本数
+#   sp_chunks_rebuild_failed_total         读路径从健康副本取回内容后重建本地坏副本失败
+#                                          （本次读取仍由远端内容满足，但该副本持续走远端回退）
+#   sp_file_queue_length / sp_file_queue_capacity  文件任务队列占用
+#   sp_request_duration_seconds_bucket     延迟直方图，按 route 标签分组
+#   sp_chunk_gc_pending_tasks              当前 pending 的逐代 GC 任务数（节点级，无 chunk/node 标签）
+#   sp_chunk_gc_pending_unknown_time_tasks 其中删除时刻未知（deleted_at_ms=0/坏值）的任务数
+#   sp_chunk_gc_oldest_pending_age_seconds 最老**已知时刻**任务的年龄（秒）；有积压但时刻
+#                                          全未知时为 NaN（不是 0），所以年龄告警不会误判
+#   sp_chunk_gc_pending_query_failures_total 读取 pending 失败次数；失败时上面的 gauge 置
+#                                          NaN（绝不报 0 积压），由本计数器单独告警
+#
+# 停机备份由 CLI 执行，没有在线 sp_backup_* / sp_last_backup_* 序列。
+
+groups:
+  - name: storage-platform-capacity
+    rules:
+      # 磁盘低于 15%（文档阈值与 WARN_FREE_RATIO 默认值一致）。
+      - alert: StorageDiskLow
+        expr: sp_disk_available_ratio < 0.15
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "数据盘可用空间低于 15%"
+          description: >-
+            当前可用率 {{ $value | humanizePercentage }}。低于 15% 即告警；
+            低于 MIN_FREE_RATIO(默认 10%) 后新增写入会被拒绝（507）。
+          runbook: docs/distributed-operations.md#容量与回收
+
+      # 已经因容量拒绝写入：不再等待，立即告警。
+      - alert: StorageWriteRejectedByCapacity
+        expr: increase(sp_write_rejected_capacity_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "写入被容量拒绝（507）"
+          description: >-
+            最近 10 分钟出现 {{ $value | humanize }} 次 insufficient_storage。
+            读取仍可用，但采集端会持续失败，需立即扩容或清理无引用 Blob。
+          runbook: docs/distributed-operations.md#容量与回收
+
+  - name: storage-platform-integrity
+    rules:
+      # 文件缺失或 hash 损坏（§12 明确要求单独告警）。
+      - alert: StorageBlobUnavailable
+        expr: increase(sp_blobs_unavailable_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "检测到 Blob 缺失或 hash 损坏"
+          description: >-
+            {{ $value | humanize }} 个 Blob 被标记 UNAVAILABLE。
+            这是数据完整性问题，需按 runbook 定位是硬件故障还是元数据不一致；
+            不要删除元数据来“消除告警”。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+      - alert: StorageInspectionInconsistent
+        expr: increase(sp_blobs_inconsistent_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "巡检发现元数据与磁盘不一致"
+          description: >-
+            引擎巡检发现 {{ $value | humanize }} 处元数据与块不一致，
+            修复服务会从健康副本重建；持续出现需排查磁盘健康。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+  - name: storage-platform-database
+    rules:
+      # 元数据后端不可用（分布式引擎：Raft 多数派不可达或状态机未跟上，§12）。
+      - alert: StorageDatabaseUnavailable
+        expr: increase(sp_db_unavailable_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "元数据后端不可用"
+          description: >-
+            最近 5 分钟 {{ $value | humanize }} 次请求因元数据后端不可用返回 503。
+            元数据由 Raft 状态机提供：检查多数派节点是否存活、节点间 RPC 是否连通
+            （NODE_RPC_* 与集群证书）；元数据不可用时不要重启服务端。
+          runbook: docs/distributed-operations.md
+
+  - name: storage-platform-replication
+    rules:
+      # 副本损坏与重建：块三副本的完整性由巡检修复负责（§4/§6.3）。
+      - alert: StorageChunkScrubCorrupt
+        expr: increase(sp_chunks_scrub_corrupt_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "巡检发现损坏的块副本"
+          description: >-
+            {{ $value | humanize }} 个块副本摘要不一致。修复服务会从健康副本重建，
+            但需排查磁盘故障或静默损坏；不要删除元数据来“消除告警”。
+          runbook: docs/distributed-operations.md
+
+      - alert: StorageChunkRepairActive
+        expr: increase(sp_chunks_repaired_total[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "正在从健康副本重建缺失/损坏副本"
+          description: >-
+            30 分钟内重建 {{ $value | humanize }} 个副本。少量属正常自愈；
+            持续增长说明某节点磁盘或进程反复故障，需检查节点健康与副本分布。
+          runbook: docs/distributed-operations.md
+
+      # 读路径已从健康副本拿到内容、但把本地坏副本写回失败（代际闸门/ENOSPC/只读）。
+      # 不影响本次读取，但该副本会持续远端回退，且说明本地写回路径有问题。
+      - alert: StorageChunkRebuildFailed
+        expr: increase(sp_chunks_rebuild_failed_total[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "读路径重建本地坏副本失败"
+          description: >-
+            30 分钟内 {{ $value | humanize }} 次重建失败；失败原因见日志
+            `engine.read_chunk_rebuild_failed`（代际写闸门拒绝 / ENOSPC / 只读挂载）。
+            读取仍由远端副本满足，但本地副本不会自愈，需检查节点磁盘与挂载状态。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+  - name: storage-platform-chunk-gc
+    rules:
+      # 跨节点 GC（D4）：pending 任务长期不降 = 有副本永久离线/确认失败，清理无法完成。
+      # 阈值取 100：正常回收在几轮内清空，长期停在高位说明积压（不是瞬时抖动）。
+      - alert: StorageChunkGcPendingBacklog
+        expr: sp_chunk_gc_pending_tasks > 100
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "跨节点 GC 的 pending 任务长期不降"
+          description: >-
+            当前积压 {{ $value | humanize }} 个逐代清理任务，且已持续 1 小时以上。
+            任务只在**全部**目标副本确认后才完成；长期不降通常意味着某副本节点离线
+            （离线不参与多数派完成，任务会一直保留）。检查节点存活与节点间 RPC。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+      # 最老任务年龄超阈值（24 小时）：说明清理链路卡住，而不是"正在慢慢清"。
+      - alert: StorageChunkGcOldestPendingAge
+        expr: sp_chunk_gc_oldest_pending_age_seconds > 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "跨节点 GC 最老 pending 任务超过 24 小时"
+          description: >-
+            最老的已知时刻任务已等待 {{ $value | humanizeDuration }}。
+            该指标只统计有已知删除时刻的任务；若已积压但全为未知时刻，本告警不会触发，
+            由 StorageChunkGcPendingUnknownTime 覆盖。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+      # 有积压但删除时刻未知（旧单块删除的 deleted_at_ms=0 或坏任务值）：无法用年龄告警，
+      # 用有界的"未知时间任务数"单独暴露。持续 1 小时 = 需要回填/审计处理。
+      - alert: StorageChunkGcPendingUnknownTime
+        expr: sp_chunk_gc_pending_unknown_time_tasks > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "跨节点 GC 有删除时刻未知的 pending 任务"
+          description: >-
+            有 {{ $value | humanize }} 个任务没有已知删除时刻（deleted_at_ms=0 或任务值
+            损坏），年龄统计无法覆盖它们。它们仍会正常重试清理；若长期存在，按
+            docs/distributed-operations.md 的巡检流程核对任务与墓碑。
+          runbook: docs/distributed-operations.md#巡检与修复
+
+      # 观测查询失败：pending gauge 被置为 NaN（不是 0），必须单独告警——否则积压会被
+      # 误读成"没有积压"。
+      - alert: StorageChunkGcPendingQueryFailing
+        expr: increase(sp_chunk_gc_pending_query_failures_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "跨节点 GC 的 pending 任务读取失败"
+          description: >-
+            最近 15 分钟有 {{ $value | humanize }} 次读取 pending 任务失败。
+            此时 sp_chunk_gc_pending_tasks / sp_chunk_gc_oldest_pending_age_seconds 为
+            NaN（不是 0），请先排查元数据后端（RocksDB/Raft 状态机）健康。
+          runbook: docs/distributed-operations.md
+
+  # 以下规则配合 v2.53 工作区实现；本轮未执行 promtool 或演练。
+  - name: storage-platform-topology-and-sampling
+    rules:
+      - alert: StorageRepairTransferFailing
+        expr: increase(sp_repair_tasks_failed_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "副本修复传输失败"
+          description: >-
+            最近15分钟有 {{ $value | humanize }} 次执行失败。该计数包含可重试失败，
+            不等于 FAILED 状态任务总数；停机用 sp-admin repair status 查询任务，
+            检查源副本、空间和租约。FAILED/CANCELLED 不会自动重领。
+          runbook: docs/distributed-operations.md#修复续传与人工处置
+
+      - alert: StoragePlacementMigrationStalled
+        expr: >-
+          sp_placement_migration_running == 1
+          and changes(sp_placement_migration_processed[30m]) == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "手动迁移长时间没有推进块游标"
+          description: >-
+            RUNNING/RETIRING 持续且30分钟没有游标进展。大块限速传输可能较慢；
+            退休阶段也不再增加 processed。停机查询 placement status 的 state 与
+            retire_pending_sample，核对旧节点可达性；不要删除授权键冒充完成。
+          runbook: docs/distributed-operations.md#扩容与缩容顺序
+
+      - alert: StorageMetricsSampleInvalid
+        expr: >-
+          sp_temporary_metrics_sample_valid == 0
+          or sp_staging_files_sample_valid == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "后台存储指标样本持续未知或过期"
+          description: >-
+            首次采样、采样失败或超过三倍 METRICS_REFRESH_SECONDS 时样本无效。
+            检查 sample_age_ms 与 sp_tmp_bytes_collection_errors_total；
+            NaN 和旧 staging gauge 不能作为当前容量事实。
+          runbook: docs/distributed-operations.md#指标新鲜度
+
+  - name: storage-platform-throughput
+    rules:
+      # 持续队列拥塞（§12）。
+      - alert: StorageFileQueueCongested
+        expr: >-
+          sp_file_queue_capacity > 0
+          and sp_file_queue_length / sp_file_queue_capacity > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "文件任务队列持续拥塞"
+          description: >-
+            队列占用持续 10 分钟超过 80%（{{ $value | humanizePercentage }}）。
+            合并与校验任务积压，上传完成会变慢并可能返回 503 queue_full。
+          runbook: docs/distributed-operations.md
+
+      # 服务可用性：5xx 比例过高。
+      - alert: StorageHighErrorRate
+        expr: >-
+          sum(rate(sp_requests_total{status=~"5.."}[5m]))
+          / sum(rate(sp_requests_total[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "5xx 比例超过 5%"
+          description: >-
+            最近 5 分钟 5xx 占比 {{ $value | humanizePercentage }}。
+            结合 sp_request_errors_total{route=...} 定位具体接口。
+          runbook: docs/distributed-operations.md
+
+      # 延迟：P99 超过 30 秒（分片上传/下载为长请求，阈值按接口区分）。
+      - alert: StorageLatencyHigh
+        expr: >-
+          histogram_quantile(0.99,
+            sum by (route, le) (rate(sp_request_duration_seconds_bucket[10m]))
+          ) > 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 P99 延迟超过 30 秒"
+          description: >-
+            路由 {{ $labels.route }} 的 P99 为 {{ $value | humanizeDuration }}。
+            长请求路由（分片上传/下载）阈值较宽，元数据路由超过该值通常意味着
+            数据库慢查询或磁盘 I/O 饱和。
+          runbook: docs/distributed-operations.md
+
+      # 回收失败：可能反复重试却删不掉，需人工介入。
+      - alert: StorageReclaimFailing
+        expr: increase(sp_blobs_reclaim_failed_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blob 回收失败"
+          description: >-
+            1 小时内 {{ $value | humanize }} 次回收失败。回收失败不会删除元数据，
+            但会持续占用磁盘；检查文件权限与文件系统错误。
+          runbook: docs/distributed-operations.md#容量与回收
+
+      # 转换任务失败或租约反复被回收。
+      - alert: StorageConversionFailing
+        expr: increase(sp_conversions_failed_total[30m]) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "转换任务持续失败"
+          description: >-
+            30 分钟内 {{ $value | humanize }} 个转换任务失败。
+            查看任务 error 字段与 Worker 日志；输入包未发布或转换器崩溃是常见原因。
+          runbook: docs/distributed-operations.md
+
+      - alert: StorageConversionLeaseRecovered
+        expr: increase(sp_conversions_lease_recovered_total[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "转换任务租约被回收（Worker 可能掉线）"
+          description: >-
+            30 分钟内 {{ $value | humanize }} 个任务因租约到期被重排。
+            检查 Worker 进程是否存活、是否被 OOM 杀死（MemoryMax）或心跳线程受阻。
+          runbook: docs/distributed-operations.md
+
+      # 故障注入构建绝不允许出现在生产：failpoint 会让进程按环境变量退出。
+      - alert: StorageFailpointsEnabledInProduction
+        expr: sp_failpoints_enabled > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "运行的是启用故障注入的构建"
+          description: >-
+            该构建在设置 STORAGE_FAILPOINT 环境变量时会主动崩溃（退出码 86），
+            仅用于测试。生产环境必须部署 SP_ENABLE_FAILPOINTS=OFF 的构建。
+          runbook: docs/distributed-operations.md
+
+  # 可用性与一致性（docs/prototype-observability-design.md §122）：
+  # 节点掉线、未就绪、Raft 无 Leader/apply 停滞、管理队列阻塞、Argon2 不可用
+  # 都必须能在平台侧发现，而不是等到业务请求失败。
+  - name: storage-platform-availability
+    rules:
+      - alert: StorageNodeDown
+        expr: up{job="storage-platform"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "存储节点 {{ $labels.instance }} 不可达"
+          description: "节点抓取失败超过 2 分钟"
+          runbook: docs/distributed-operations.md
+
+      - alert: StorageNotReady
+        expr: probe_http_status_code{job="storage-ready"} != 200
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "存储节点 {{ $labels.instance }} 未就绪"
+          description: "/health/ready 连续 5 分钟非 200；检查 Raft/存储就绪状态"
+          runbook: docs/distributed-operations.md
+
+      - alert: RaftNoLeader
+        expr: max(sp_raft_is_leader) by (cluster) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Raft 集群无 Leader"
+          description: "3 分钟内所有节点都报告非 Leader；写入将不可用"
+          runbook: docs/distributed-operations.md
+
+      - alert: RaftApplyHalted
+        expr: sp_apply_halted == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Raft 状态机 apply 停滞"
+          description: "apply 已 fail-stop；节点不会自动恢复，需按 runbook 处置"
+          runbook: docs/distributed-operations.md
+
+      # P0-2：滞后但未停滞的中间状态。RaftApplyHalted 只覆盖 fail-stop 终态，
+      # 而"apply 跟不上提交速率"会在写延迟劣化之后、fail-stop 之前长期存在。
+      - alert: RaftApplyLagGrowing
+        expr: deriv(sp_raft_apply_lag[10m]) > 0 and sp_raft_apply_lag > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Raft apply 持续滞后"
+          description: "apply_lag 10 分钟内单调增长且已超 100；写路径 apply 跟不上提交速率，需检查 sp_raft_apply_duration_seconds 与 sp_raft_last_applied_sync_seconds。"
+          runbook: docs/distributed-operations.md
+
+      # 慢 peer 是串行复制下"一个 peer 拖垮整集群写延迟"的可观测入口。
+      - alert: RaftReplicationSlowPeer
+        expr: histogram_quantile(0.99, sum by (peer, le) (rate(sp_raft_replicate_duration_seconds_bucket[5m]))) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "某 peer 的复制 P99 超过 500ms"
+          description: "peer={{ $labels.peer }} 的 AppendEntries P99 > 500ms；检查网络与对端 apply/fsync（sp_raft_replica_write_duration_seconds）。"
+          runbook: docs/distributed-operations.md
+
+      # 锁争用：m_mtxRaft 等待 P99 超 100ms 说明心跳/apply/propose 互相阻塞。
+      - alert: RaftLockContended
+        expr: histogram_quantile(0.99, sum by (site, le) (rate(sp_raft_lock_wait_seconds_bucket[5m]))) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "m_mtxRaft 等待 P99 超过 100ms"
+          description: "采集点 site={{ $labels.site }} 的取锁等待 P99 > 100ms；对照 sp_raft_lock_hold_seconds 判断是慢操作还是锁粒度问题。"
+          runbook: docs/distributed-operations.md
+
+      - alert: AdminQueueBlocked
+        expr: sp_admin_queue_blocked == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "管理队列阻塞，运维操作静默失效"
+          description: "管理命令已入队但消费器无法推进；检查节点状态与队列"
+          runbook: docs/distributed-operations.md
+
+      - alert: Argon2Unavailable
+        expr: increase(sp_auth_argon2_unavailable_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Argon2id 不可用，账号登录整体拒绝"
+          description: "构建缺少 libargon2；安装后重新构建，不得降级为弱哈希"
+          runbook: docs/distributed-operations.md

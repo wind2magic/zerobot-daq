@@ -1,0 +1,11 @@
+{
+  "protocols": [
+    "responses",
+    "chat_completions"
+  ],
+  "task_kinds": [
+    "ANNOTATION_CANDIDATE",
+    "QC_ADVISORY"
+  ],
+  "credential_generation": "deployment-fixture-001"
+}

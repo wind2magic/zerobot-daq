@@ -1,0 +1,281 @@
+/* ==========================================================================
+   标注 / 质检入口页：分段标签、任务表与分页。
+
+   世界：macOS 平台原生。
+   - 分段标签（segmented control）：凹陷槽 + 选中胶囊；选中用 --accent-selected 实底 +
+     白字（Lead 裁决 1）。角标同样用实底强调蓝，不再写 #fff 字面值。
+   - 任务表沿用 tokens.css 的 table.list 口径：表头 callout 档在凹陷底上，数据行 hover
+     走 --row-hover（不再借用发丝线色当底色）。
+   - 证据 / 候选 / 事件语义确认：内嵌面板用 --bg-sunken + 发丝线 + 5px 圆角。
+
+   断点契约（只有 640 / 900 两档）：≤900px 隐藏第 3 列；≤640px 再隐藏第 4 列，并压缩
+   单元格内边距与列宽、页头转纵向。
+   任务表用 table-layout: fixed，列宽由 th 的 nth-child 指定；窄屏靠隐藏列而不是横向滚动。
+   ========================================================================== */
+
+/* ---- 页头 ---- */
+
+.quality-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-6);
+  margin: 2px 0 16px;
+}
+.quality-head h1 { margin: 0 0 2px; }
+.quality-head .lede { margin: 0; }
+
+/* ---- 分段标签 ---- */
+
+/* 槽体：凹陷底 + 内缩 1px 的发丝边框，3px 内边距，整体 5px 圆角。 */
+.quality-tabs {
+  display: flex;
+  gap: 2px;
+  width: max-content;
+  max-width: 100%;
+  padding: 3px;
+  margin-bottom: var(--space-3);
+  overflow-x: auto;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+}
+
+/* 单个分段：未选中是次级文字；选中是 --accent-selected 实底 + 白字（5.69 / 6.07:1）。 */
+.quality-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--radius-button);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  line-height: var(--type-body-lh);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--dur-press) var(--ease-press);
+}
+.quality-tab.active {
+  background: var(--accent-selected);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.quality-tab:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .quality-tab:hover:not(.active) {
+    background: var(--control-fill);
+    color: var(--text);
+  }
+
+  .quality-tab.active:hover {
+    background: var(--accent-selected);
+    color: var(--on-accent);
+  }
+}
+
+.quality-tab-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--tint-gray-bg);
+  color: var(--text-2);
+  font-size: var(--type-footnote-size);
+  line-height: 16px;
+  text-align: center;
+}
+.quality-tab.active .quality-tab-count {
+  background: var(--blue-solid);
+  color: var(--on-accent);
+}
+
+/* ---- 任务表 ---- */
+
+.quality-card { padding: 0; overflow: hidden; }
+.quality-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.quality-table th,
+.quality-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  text-align: left;
+  vertical-align: middle;
+}
+.quality-table th {
+  color: var(--text-2);
+  background: var(--bg-sunken);
+  font-size: var(--type-callout-size);
+  font-weight: 600;
+  line-height: var(--type-callout-lh);
+  letter-spacing: 0;
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
+}
+.quality-table th:nth-child(1) { width: auto; }
+.quality-table th:nth-child(2) { width: 220px; }
+.quality-table th:nth-child(3) { width: 92px; }
+.quality-table th:nth-child(4) { width: 150px; }
+.quality-table th:nth-child(5) { width: 130px; }
+.quality-table tbody tr:last-child td { border-bottom: 0; }
+
+@media (hover: hover) and (pointer: fine) {
+  .quality-table tbody tr:hover { background: var(--row-hover); }
+}
+
+.quality-id { display: flex; flex-direction: column; gap: 1px; }
+.quality-id strong { font-size: var(--type-body-size); font-weight: 600; }
+.quality-id span {
+  font-size: var(--type-callout-size);
+  color: var(--text-2);
+}
+.quality-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+.quality-assignee { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quality-action { text-align: right; }
+.quality-action button { white-space: nowrap; }
+
+/* ---- 空态 ---- */
+
+.quality-empty {
+  padding: 56px 16px !important;
+  text-align: center !important;
+  color: var(--text-2);
+}
+.quality-empty strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: var(--type-body-size);
+  font-weight: 600;
+  color: var(--text);
+}
+.quality-empty span { display: block; }
+
+/* ---- 分页 ---- */
+
+.quality-pager {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+/* ---- 窄屏 ---- */
+
+@media (max-width: 900px) {
+  .quality-table th:nth-child(3),
+  .quality-table td:nth-child(3) { display: none; }
+}
+
+@media (max-width: 640px) {
+  .quality-head { align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+  .quality-table th,
+  .quality-table td { padding: 8px 10px; }
+  .quality-table th:nth-child(4),
+  .quality-table td:nth-child(4) { display: none; }
+  .quality-table th:nth-child(2) { width: 132px; }
+  .quality-table th:nth-child(5) { width: 88px; }
+  .quality-action button { padding: 4px 10px; }
+}
+
+/* ---- 证据、候选与事件语义确认（schema=2） ---- */
+
+.quality-evidence {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.quality-evidence-list {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.quality-evidence-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+
+.quality-evidence-list code,
+.quality-event-confirm code {
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
+
+/* 内嵌 JSON：凹陷底 + 等宽字，5px 圆角。 */
+.quality-evidence-json {
+  max-height: 260px;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--type-callout-size);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 确认条：内嵌卡片（--material-card + 一级阴影）。 */
+.quality-event-confirm {
+  margin-bottom: var(--space-2);
+  padding: var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+  box-shadow: var(--shadow-card);
+}
+
+.quality-event-confirm p {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+
+.quality-event-confirm input[aria-label$="确认依据"] {
+  width: 100%;
+}
+
+.quality-limitation {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  color: var(--text-2);
+}
+
+.quality-limitation .field {
+  margin-top: var(--space-2);
+}
+
+.quality-rule-resolutions {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+}
+
+.quality-rule-resolutions .row {
+  margin-bottom: var(--space-1);
+}

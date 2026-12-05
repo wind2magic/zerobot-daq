@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "episode_index": 0,
+  "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b",
+  "decision": "REVIEW",
+  "priority": "P1",
+  "scores": {
+    "events": 75
+  },
+  "events": [],
+  "issues": [
+    {
+      "code": "SYNTHETIC_REVIEW",
+      "reason": "synthetic issue; no real QC performed"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "type": "consumed_by_run",
+  "from": {
+    "kind": "derived_episode",
+    "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "episode_index": 0,
+    "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "to": {
+    "kind": "run",
+    "id": "run-native"
+  },
+  "scope": "RUN",
+  "input_roles": [
+    "ADMISSION"
+  ]
+}

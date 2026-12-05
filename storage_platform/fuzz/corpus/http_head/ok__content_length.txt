@@ -1,0 +1,6 @@
+POST /v1/packages/pkg/versions?force=1&label=a%20b&empty HTTP/1.1
+Host: example
+Content-Length: 5
+Content-Type: application/json
+Cookie: session=abc; theme=dark
+

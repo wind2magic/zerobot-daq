@@ -1,0 +1,882 @@
+/*
+ * 首页、页头、统计卡、入口卡片与列表表格的公共样式。
+ *
+ * 断点契约：
+ * - ≤640px 紧凑档：收缩留白与字号，包列表/转换表/传输表隐藏次级列。
+ * - ≤720px：首页标题行改为纵向堆叠。
+ * - ≤900px：统计卡由 4 列降为 2 列。
+ * - ≥641px：与紧凑档互斥的宽屏补充规则。
+ */
+
+/* ---- 页头与页内小节标题 ---- */
+
+.page-head {
+  margin-bottom: 18px;
+}
+
+.page-head .lede {
+  color: var(--text-2);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  margin: 0;
+  max-width: 62ch;
+  letter-spacing: var(--type-body-ls);
+}
+
+/* 页内小节标题（抽检报表）由 h3 提升为 h2：主标题已是 h1，标题层级不能跳级
+   （WCAG 1.3.1）。这里逐项改回 h3 的 UA 默认值保持视觉不变；类选择器特异性
+   (0,1,0) 高于 h2 的 (0,0,1)，不需要 !important。 */
+.page-section-title {
+  font-family: var(--font-ui);
+  font-size: var(--type-section-size);
+  font-weight: var(--type-section-weight);
+  letter-spacing: var(--type-section-ls);
+  margin: 1em 0;
+}
+
+/* ---- 统计卡 ---- */
+
+.stat-grid {
+  display: grid;
+  /* 列数固定为 4：auto-fit 在中窄宽度会折成 3+1，末卡孤行。
+     minmax(0,1fr) 允许收缩，≤900px 降为 2 列。 */
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 900px) {
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* 指标图块：--bg-elevated 面 + 1px 发丝线 + --radius-card + --shadow-card。
+   与 .card 同一档卡片语言：读数卡也浮起一档，不再是平贴在背景里的方块。 */
+.stat-grid {
+  counter-reset: stat-tile;
+}
+
+/* 指标卡：单一卡片面，数值用展示字体，标签与提示用 aux 字号。 */
+.stat {
+  cursor: default;
+  text-align: left;
+  counter-increment: stat-tile;
+  position: relative;
+  min-height: 132px;
+  padding: 16px 18px;
+  background: var(--bg-elevated);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+
+.stat::before {
+  /* 编号不是真实存储读数，已移除；保留占位标记的间距层级。 */
+  content: none;
+  display: block;
+  margin-bottom: var(--space-3);
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  letter-spacing: var(--type-aux-ls);
+  color: var(--text-3);
+}
+
+
+.stat .label,
+.stat .value,
+.stat .hint {
+  display: block;
+}
+
+.stat.clickable {
+  cursor: pointer;
+  width: 100%;
+  font: inherit;
+}
+
+.stat.clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .stat.clickable:hover {
+    border-color: var(--hairline-strong);
+  }
+}
+
+.stat .label {
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  font-weight: 500;
+  letter-spacing: var(--type-aux-ls);
+  line-height: var(--type-aux-lh);
+  margin: 0 0 4px;
+}
+
+.stat .value {
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: var(--type-stat-size);
+  font-weight: 500;
+  letter-spacing: -0.024em;
+  line-height: 1.05;
+  margin: 6px 0 2px;
+}
+
+.stat .value.num {
+  font-family: var(--font-ui);
+  font-variant-numeric: lining-nums tabular-nums;
+  text-align: left;
+}
+
+.stat .hint {
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  letter-spacing: var(--type-aux-ls);
+  margin: 4px 0 0;
+}
+
+/* ---- 入口卡片 ---- */
+
+.entry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.entry {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  text-align: left;
+  padding: var(--space-4);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+  border: var(--hairline-width) solid var(--hairline);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  font-size: var(--type-aux-size);
+  font-weight: 500;
+  /* hover 抬起只动 transform；阴影与边框颜色不做过渡，直接切状态。 */
+  transition: transform var(--dur-press) var(--ease-out);
+}
+
+.entry .entry-title {
+  font-size: var(--type-section-size);
+  font-weight: 600;
+  letter-spacing: var(--type-section-ls);
+  line-height: var(--type-section-lh);
+}
+
+.entry .entry-desc {
+  color: var(--text-2);
+  /* 入口描述是用户选择目的地的主要依据，用正文档而不是 aux。 */
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  font-weight: 400;
+  letter-spacing: var(--type-body-ls);
+  margin: 0;
+}
+
+.entry .entry-go {
+  margin-top: 4px;
+  color: var(--blue);
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  line-height: var(--type-aux-lh);
+  letter-spacing: var(--type-aux-ls);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .entry:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-pop);
+    border-color: var(--hairline-strong);
+  }
+}
+
+.entry:active {
+  transform: translateY(0);
+}
+
+/* ---- 空态 ----
+   居中列：图形标记 → 标题（--text）→ 说明（--text-3）→ 主操作。
+   - 说明文字只用 --text-3 一档，不在 .empty 上再铺一层 --text-2：
+     两档靠近的次要墨色叠在同一块里会被读成"两个层级的正文"。
+   - 主操作居中并留出与说明的间距，空态自己有出口，用户不必回页头找按钮。 */
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 34px 20px;
+  text-align: center;
+  color: var(--text-3);
+}
+
+.empty .empty-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-card);
+  display: grid;
+  place-items: center;
+  background: var(--tint-gray-bg);
+  color: var(--text-3);
+  margin-bottom: 2px;
+}
+
+.empty .empty-title {
+  font-size: var(--type-body-size);
+  font-weight: 600;
+  line-height: var(--type-body-lh);
+  color: var(--text);
+  letter-spacing: var(--type-body-ls);
+}
+
+.empty .empty-desc {
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  color: var(--text-3);
+  margin: 0;
+  max-width: 46ch;
+}
+
+/* 空态里的主操作：视觉上归中、与说明拉开一档，并在触控设备的 26px 小按钮上
+   补回可点面积（44px 是 iOS/macOS 的命中小目标下限）。 */
+.empty > button {
+  margin-top: var(--space-2);
+  min-height: var(--control-h);
+  align-self: center;
+}
+
+/* 加载态：与空态同一居中列，用静止的圆角骨架条 + 文案，不用循环扫描动画。
+   - 7.2/2.2.2 对自动播放的循环动画没有豁免，减弱动态下还要另写一套降级；
+     这里直接不引入循环，等待语义交给旁边的文案，也就不需要动效降级分支。 */
+.loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 34px 20px;
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.loading .loading-bar {
+  width: min(240px, 60%);
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--tint-gray-bg);
+  overflow: hidden;
+}
+
+.loading .loading-bar::after {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 40%;
+  border-radius: inherit;
+  background: var(--accent-tint);
+}
+
+/* ---- 卡片头部 ---- */
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.card-head h2 {
+  margin: 0;
+}
+
+.card-head .card-note {
+  color: var(--text-3);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  letter-spacing: var(--type-aux-ls);
+}
+
+/* ---- 顶部导航 ---- */
+
+.nav button {
+  position: relative;
+}
+
+.nav button::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform var(--dur-panel) var(--ease-drawer);
+}
+
+.nav button.active::after {
+  transform: scaleX(1);
+}
+
+/* 顶栏为实色背景，滚动时不需要渐隐边缘。 */
+
+/* ---- 表格 ----
+   口径：表头是 11px 大写眉标落在 --bg-sunken 凹面上，数据行只有 1px 发丝线分隔，
+   没有斑马纹。行悬停用 --row-hover（选中蓝的极淡版，浅色 rgba(9,129,255,.08)），
+   只换底色不位移。数字列右对齐并锁等宽数字，竖排读下来位对得齐。 */
+
+/* 表头：凹面底 + 11px 大写眉标。
+   - 文字走 --text-2（浅色 7.5:1 / 深色 7.7:1），11px 也不掉出 4.5:1。
+   - 字距用 --type-micro-ls（水平字距），中文表头因此不折行；大写只对西文生效
+     （中文没有大小写），所以"大写"是视觉语汇而不是靠 text-transform 硬压。
+   - 单元格的 overflow-wrap:anywhere 会让中文表头在窄列里逐字折行，
+     表头单独收成 nowrap（列宽由 .col-* 的固定布局保证）。 */
+table.list thead th {
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
+  line-height: var(--type-micro-lh);
+  letter-spacing: var(--type-micro-ls);
+  text-transform: uppercase;
+  white-space: nowrap;
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
+}
+
+table.list tbody tr:last-child td {
+  border-bottom: none;
+}
+
+/* 数字列：右对齐 + 等宽数字。判据有三类，缺一类都会漏列：
+   - td.num / th.num：整格就是读数；
+   - td.mono 里的裸读数（集数、文件数这类）在 TSX 里没有 .num 包裹；
+   - th.col-count：队列表的计数列表头（数据侧是纯数字，没有类）。
+   表头一律跟读数贴同一条边，否则竖排读下来位对不齐。 */
+table.list td.num,
+table.list th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+table.list td.mono {
+  font-variant-numeric: tabular-nums;
+}
+
+table.list th.col-count,
+table.list td.col-count {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 表头的大写是视觉语汇，不渗进格内：单元格里的状态签是中文状态词，
+   继承了 uppercase 会把签内字母（如 "P0"）一起压掉原形。 */
+table.list .state,
+table.list .chip {
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* ---- 窄视口紧凑档（≤640px） ----
+   与顶栏收纳同档，见文件头断点契约。 */
+
+@media (max-width: 640px) {
+  main {
+    padding: 16px 16px 56px;
+  }
+
+  h1 {
+    font-size: var(--type-page-size-compact);
+  }
+
+  .stat {
+    min-height: 112px;
+    padding: 14px 15px;
+  }
+
+  .stat .value {
+    font-size: var(--type-stat-size-compact);
+  }
+
+  .hero {
+    padding: 20px 18px;
+  }
+
+  .card {
+    padding: 14px 15px;
+  }
+
+  table.list th,
+  table.list td {
+    padding: 8px 9px;
+  }
+}
+
+/* ---- 减少动效 ---- */
+
+@media (prefers-reduced-motion: reduce) and (hover: hover) and (pointer: fine) {
+  .entry:hover {
+    transform: none;
+  }
+}
+
+/* ---- 单元格换行 ---- */
+/* 设备名、任务号、版本号、时间戳被折行会降低可读性；长 ID 仍允许在任意处断行，
+   避免撑破布局。 */
+table.list td,
+table.list th {
+  /* 允许换行：11 列的包列表在 640–1440 都不能靠 nowrap 撑出横向滚动。 */
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 传输作业 / 上传记录 / 转换任务列多且最小内容宽：auto 布局下 overflow-wrap:anywhere
+   会把最小宽度压到 1ch，窄屏每列只剩一个字。表格给 620px 最小宽度，横向滚动交给
+   .table-scroll，页面本身不产生横向溢出。 */
+.table-scroll > .transfer-jobs-table,
+.table-scroll > .upload-history-table,
+.table-scroll > .conv-table {
+  min-width: 620px;
+}
+
+table.list td.num,
+table.list th.num {
+  white-space: nowrap;
+}
+
+table.list td.mono,
+table.list td.muted,
+table.list td .mono {
+  white-space: normal;
+  word-break: break-all;
+}
+
+/* 表格里的 ID/时间/单位属于 aux 角色，不继承单元格的正文行高。 */
+table.list td.mono,
+table.list td.muted {
+  line-height: var(--type-aux-lh);
+}
+
+/* ---- 转换任务列表 ---- */
+
+/* 列样式按语义类（.col-*）绑定，不用 th:nth-child 位置契约：TSX 增删列不会静默错位。 */
+.conv-table { table-layout: fixed; }
+.conv-table th.col-task { width: 104px; }
+.conv-table th.col-state { width: 96px; }
+.conv-table th.col-progress { width: 108px; }
+.conv-table th.col-input { width: 132px; }
+.conv-table th.col-output { width: 132px; }
+.conv-table th.col-error { width: auto; }
+.conv-table th.col-actions { width: 96px; }
+.conv-table td { vertical-align: top; }
+/* td 本身必须保持 table-cell，否则整行会塌成块级堆叠（ID 掉到下一行）。 */
+td.conv-id { display: table-cell; }
+.conv-id,
+.conv-error {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-error { display: block; max-width: 100%; }
+
+/* ≤640px：转换任务表去掉输入列，其余列收窄。输入列对读屏同样隐藏：源包 ID 可从
+   输出链接进入的详情页获得，不复制第二份以免宽屏重复朗读。 */
+@media (max-width: 640px) {
+  .conv-table { width: 100%; }
+  .conv-table th.col-task { width: 72px; }
+  .conv-table th.col-state { width: 80px; }
+  .conv-table th.col-progress { width: 88px; }
+  .conv-table th.col-output { width: 112px; }
+  .conv-table th.col-actions { width: 80px; }
+  .conv-table .col-input {
+    display: none;
+  }
+  .conv-table th,
+  .conv-table td {
+    padding: var(--space-2);
+  }
+}
+
+/* ---- 传输页宽表降级（≤640px） ---- */
+/* 次级列（类型 / 速度剩余 / 上传者 / 耗时）在窄屏隐藏，内容先并入首列的 .transfer-sub
+   二级行：窄屏下所有用户（含读屏）都从二级行读到同一份信息；宽屏下二级行
+   display:none，读屏只读原列，不重复朗读。 */
+.transfer-sub, .package-sub { display: none; }
+
+@media (max-width: 640px) {
+  .transfer-sub {
+    display: block;
+  }
+
+  /* 传输作业：保留 文件 / 状态 / 进度 / 结果 / 操作。 */
+  .transfer-jobs-table .col-type,
+  .transfer-jobs-table .col-speed {
+    display: none;
+  }
+
+  /* 上传记录：保留 文件 / 状态 / 进度 / 结果 / 操作。 */
+  .upload-history-table .col-type,
+  .upload-history-table .col-uploader,
+  .upload-history-table .col-duration {
+    display: none;
+  }
+
+  .transfer-jobs-table th,
+  .transfer-jobs-table td,
+  .upload-history-table th,
+  .upload-history-table td {
+    padding: var(--space-2);
+  }
+}
+
+@media (max-width: 640px) {
+  table.package-table th,
+  table.package-table td {
+    padding: var(--space-2);
+  }
+
+  table.package-table td.col-name {
+    max-width: var(--table-name-w);
+  }
+
+  /* 完整 32 位 ID 留给详情页；640 列表只保留名称、文件数与必要列。 */
+  table.package-table td.col-name .mono {
+    display: none;
+  }
+
+  table.package-table .col-time,
+  table.package-table .col-actions {
+    white-space: nowrap;
+  }
+}
+
+@media (min-width: 641px) {
+  /* 长 tag 串单行截断，避免 11 列被挤成窄条。 */
+  table.package-table td.col-tags {
+    max-width: var(--table-tags-max);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  table.package-table .col-actions {
+    white-space: nowrap;
+  }
+}
+
+
+/* ---- 数据包列表列宽 ---- */
+
+/* 固定布局：避免 11 列在 auto 布局下被挤成单字宽。 */
+table.package-table {
+  table-layout: fixed;
+}
+
+table.package-table th.col-check { width: var(--table-check-w); }
+table.package-table th.col-name { width: var(--table-name-w); }
+table.package-table th.col-type { width: var(--table-type-w); }
+table.package-table th.col-ver-match { width: var(--table-version-w); }
+table.package-table th.col-ver-latest { width: var(--table-version-w); }
+table.package-table th.col-device { width: var(--table-device-w); }
+table.package-table th.col-task { width: var(--table-task-w); }
+table.package-table th.col-time { width: var(--table-time-w); }
+table.package-table th.col-tags { width: auto; }
+table.package-table th.col-published { width: var(--table-time-w); }
+table.package-table th.col-actions { width: var(--table-actions-w); }
+
+
+.package-select-target { display: contents; }
+
+table.list input[type="checkbox"] {
+  width: var(--control-checkbox-size);
+  height: var(--control-checkbox-size);
+  min-width: 0;
+  padding: 0;
+}
+
+
+/* ---- 状态签 ----
+   macOS 小签：--radius-chip 圆角、语义色成对（tint 底 + 同色相墨字），文字不换行。
+   - 大小与行高沿用 tokens.css 的 .state/.chip 主规则，这里只补内容面需要的
+     "在表格/卡片里不撑行"与深色下 tint 底的可见度，不另起一套色值。
+   - 语义配对的对比度由 tokens.css 注释逐条登记（≥4.5:1），此处不覆盖任何 fg。 */
+.state,
+.chip,
+.transfer-chip {
+  line-height: 1.5;
+  vertical-align: baseline;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 状态签里的图标/圆点与文字同一基线，避免签被默认行盒顶高一行。 */
+.state > svg,
+.chip > svg {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
+/* ---- 数值变化动画 ---- */
+.stat-swap {
+  position: relative;
+  display: block;
+}
+
+.stat-swap .swap-prev {
+  position: absolute;
+  inset: 0;
+  animation: value-out var(--dur-value) var(--ease-out) both;
+}
+
+.stat-swap .swap-now.in {
+  display: block;
+  animation: value-in var(--dur-value) var(--ease-out) both;
+}
+
+@keyframes value-out {
+  to { opacity: 0; }
+}
+
+@keyframes value-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ---- 减少透明材质 ---- */
+
+/* tokens.css 的同名规则在本文件之前导入，这里需在组件样式之后覆盖：
+   入口卡与统计卡退回不透明背景。 */
+@media (prefers-reduced-transparency: reduce) {
+  .card,
+  .stat,
+  .entry {
+    /* 改成抬升面而不是内容底 --bg：深色内容底与卡片相差一档明度，
+       退回 --bg 会让卡片"陷进"页面，丢掉浮起关系。 */
+    background: var(--bg-elevated);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* ---- 首页标题行 ---- */
+
+/* 紧凑标题行：读数优先，标题区不再占满首屏。 */
+.home-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-6);
+  margin: 2px 0 18px;
+}
+
+.home-head h1 {
+  margin: 0 0 var(--space-1);
+}
+
+.home-head .lede {
+  margin: 0;
+  max-width: 72ch;
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+}
+
+.home-actions {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
+}
+
+.home-actions .primary {
+  min-width: 104px;
+}
+
+/* 读接口失败：页面级状态条，原因/上次成功/重试同时可见。 */
+.home-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--tint-red-bg);
+  border-radius: var(--radius-control);
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+  font-size: var(--type-aux-size);
+}
+
+.home-status strong {
+  font-weight: 600;
+}
+
+.home-status button {
+  margin-left: auto;
+}
+
+.stat .value.ok {
+  color: var(--tint-green-fg);
+}
+
+.stat .value.bad {
+  color: var(--tint-red-fg);
+}
+
+@media (max-width: 720px) {
+  .home-head {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  .home-actions {
+    width: 100%;
+  }
+
+  .home-actions button {
+    flex: 1;
+  }
+}
+
+/* ---- 工作队列表（标注 / 审核入口） ---- */
+
+/* 列样式按语义类绑定，与数据包列表同口径，不依赖 th:nth-child 位置契约。 */
+.queue-table .col-actions {
+  white-space: nowrap;
+}
+
+.queue-table th.col-version { width: 96px; }
+.queue-table th.col-device,
+.queue-table th.col-task { width: 132px; }
+.queue-table th.col-capability { width: 210px; }
+.queue-table th.col-count { width: 96px; }
+.queue-table th.col-actions { width: 96px; }
+
+@media (max-width: 640px) {
+  /* 窄屏只保留“数据集 / 版本 / 能力（或条目）/ 操作”，设备与任务进详情页。 */
+  .queue-table .col-device,
+  .queue-table .col-task {
+    display: none;
+  }
+}
+
+/* ---- 文件夹上传 ---- */
+
+/* 用一个可点击面承载原生 file input，input 本身不可见但保留可聚焦性。
+   形态与按钮同档：--bg-elevated 底 + 1px 发丝描边 + --radius-control，
+   竖向节奏 8px（4px 网格）。 */
+.folder-picker {
+  position: relative;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: var(--space-2) var(--space-4) var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .folder-picker:not(.disabled):hover {
+    border-color: var(--accent);
+    background: var(--accent-tint);
+  }
+}
+
+.folder-picker:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 忙碌/禁用不用 opacity：半透明会把图标与标题一起压灰，既不可读又仍像能点。
+   禁用 = 凹陷底 + 弱墨 + 发丝线（与按钮禁用同一口径）；忙碌只换光标与插槽文案。 */
+.folder-picker.busy { cursor: progress; }
+.folder-picker.disabled {
+  cursor: default;
+  background: var(--bg-sunken);
+  border-color: var(--hairline);
+}
+.folder-picker.disabled .folder-picker-title { color: var(--text-3); }
+.folder-picker.disabled .folder-picker-icon {
+  background: var(--tint-gray-bg);
+  color: var(--text-3);
+}
+.folder-picker.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.folder-picker-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.folder-picker-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control-large);
+  background: var(--accent-tint);
+  color: var(--blue);
+}
+
+.folder-picker-copy { display: flex; min-width: 0; }
+.folder-picker-title {
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  line-height: var(--type-body-lh);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.folder-created {
+  list-style: none;
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.folder-review {
+  margin-top: var(--space-4);
+  border-color: var(--hairline-strong);
+  background: var(--bg-elevated);
+}
+
+.folder-review h3 {
+  margin-top: 0;
+}
+
+@media (max-width: 640px) {
+  .folder-picker {
+    align-items: flex-start;
+  }
+}
+
+.folder-picker.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}

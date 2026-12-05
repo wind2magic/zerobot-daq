@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sp-worker"
+version = "0.1.0"
+description = "采集数据存储平台 Linux Conversion Worker（SP-CLIENT-ARCH-001 §3.3）"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    # QC 读取 LeRobot parquet：pyarrow 负责列投影与 row-group 统计（帧边界定位），pandas 读
+    # meta/episodes。缺任一项即任务以明确原因失败，不退化成全量扫描或静默跳过（开发设计 §6.2）。
+    "pyarrow>=14,<26",
+    "pandas>=2.0,<3",
+]
+
+[project.scripts]
+sp-worker = "sp_worker.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["sp_worker*", "qc*"]
+
+# 在 storage_platform/ 中执行 pip install -e . -e ./worker，确保 sp_client 可导入。

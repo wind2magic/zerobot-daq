@@ -1,0 +1,17 @@
+{
+  "type": "stored_as",
+  "from": {
+    "kind": "episode",
+    "id": "robot-native/batch-001/attempt-001"
+  },
+  "to": {
+    "kind": "package",
+    "id": "dddddddddddddddddddddddddddddddd",
+    "version": 1,
+    "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "scope": "RECORD",
+  "input_roles": [
+    "OBSERVATION"
+  ]
+}

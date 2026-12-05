@@ -1,0 +1,1 @@
+1000000[{"event_id": "e1", "kind": "interval", "label_id": "0123456789abcdef0123456789abcdef", "start_us": 0, "end_us": 1000, "note": "grasp", "attrs": {"arm": "left"}}, {"event_id": "e2", "kind": "point", "label_id": "0123456789abcdef0123456789abcdef", "start_us": 2000, "end_us": 2000, "attrs": {"object_id": "cube-1"}}]

@@ -1,0 +1,5 @@
+GET /v1/packages HTTP/1.1
+X-Forwarded-For: 10.0.0.1
+X-Forwarded-For: 10.0.0.2
+Accept: */*
+

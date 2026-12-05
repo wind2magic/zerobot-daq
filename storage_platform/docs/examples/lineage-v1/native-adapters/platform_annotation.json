@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "record_type": "platform_annotation",
+  "native_id": "platform_annotation/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/v6/episode/0/submitted",
+  "subject": {
+    "kind": "annotation",
+    "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "episode_index": 0,
+    "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+  },
+  "source_ref": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "manifest_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "native_ref": null,
+  "source": {
+    "path": "annotation/events.jsonl",
+    "sha256": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b",
+    "locator": {
+      "kind": "jsonl_line",
+      "value": 1
+    }
+  },
+  "links": [
+    {
+      "type": "annotated_as",
+      "from": {
+        "kind": "derived_episode",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "to": {
+        "kind": "annotation",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    }
+  ],
+  "gaps": []
+}
