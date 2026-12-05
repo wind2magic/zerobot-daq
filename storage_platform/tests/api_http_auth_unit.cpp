@@ -333,6 +333,11 @@ void runHttpAuthTests(const fs::path &pathRoot) {
     engine.start();
     waitEngineLeader(engine, "HTTP 认证");
     MetaState &meta = *metaStateForTest(engine);
+    // A project ID on the session is not enough: session resolution clears
+    // the selection if its project record does not exist.
+    check(meta.putProject(kProject, dumpJson({{"project_id", kProject},
+                                             {"project_name", "AI HTTP fixture"}})),
+          "预置普通会话选中的项目");
     seedWorker(meta, kUser, kRegistrationId, false, false, true, true, 3, strValidRaw,
                false);
     seedWorker(meta, kUser, idOf('a'), false, false, true, true, 3, strRevokedRaw, true);
