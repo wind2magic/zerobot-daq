@@ -48,7 +48,7 @@ sudo -u sp-storage env STORAGE_ROOT=/var/lib/storage-platform \
     storage-server bootstrap-project demo                   # 输出 project_id
 printf '%s\n' "$SP_ADMIN_PASSWORD" | sudo -u sp-storage \
     env STORAGE_ROOT=/var/lib/storage-platform \
-    storage-server bootstrap-user admin --project <project_id> --write   # 密码从 stdin 读取
+    storage-server bootstrap-user admin --project <project_id> --write --admin  # 密码从 stdin 读取
 # 若已用 root 引导过，先修正属主再启动：
 sudo chown -R sp-storage:sp-storage /var/lib/storage-platform
 

@@ -8,6 +8,8 @@ API 语义与存储实现无关：路径、状态码、鉴权头、分页与幂�
 {"error": {"code": "version_conflict", "message": "定位用描述", "request_id": "..."}}
 ```
 
+命令行调用方式见[平台 CLI 手册](cli.md)。
+
 ## 通用约定
 
 **认证。** 浏览器使用会话 Cookie，Cookie 会话的写请求（POST/PUT/DELETE）须带

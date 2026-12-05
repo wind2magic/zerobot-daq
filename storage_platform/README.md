@@ -11,7 +11,7 @@
 
 - **C++20 主服务**（自研 HTTP 接入层 + 引擎网关）：`/v1` 上传（分片、续传、幂等）、Blob 读取（Range/ETag/条件请求）、数据包与版本（草稿、原子发布、raw 冻结）、检索（过滤 + 游标分页）、删除与回收、副本巡检修复、`/health` 与 `/metrics`。
 - **Python SDK**（`python/sp_client`）：并发上传、断点续传、下载校验、整包下载、自动重试分类。
-- **运维 CLI**（`python/sp_admin`，`python -m sp_admin`）：项目/令牌/用户与项目授权管理，经引擎离线引导子命令操作；另有停机冷备份/恢复与训练交付导出（`backup`/`restore`/`export-training`）；引擎巡检、回收与快照由服务端维护循环自动执行。
+- **平台 CLI**（`sp`，`python -m sp_cli`）支持在线业务、在线管理、离线运维和 Worker 启动。现有 `sp-admin` 也可继续用于停机管理与交接。[平台 CLI 手册](docs/cli.md)
 - **Web UI**（`web/`，React + TypeScript，独立构建）：数据包浏览/检索、版本时间线与 Manifest、浏览器直接上传下载、转换中心、LeRobot v3 事件标注工作台；设计风格与动效遵循 Apple HIG。
 - **Linux Conversion Worker**（`worker/sp_worker`）：任务 API 领取转换任务（租约与崩溃回收）、转换器插件（内置 `jsonl-compact` 与 `lerobot-v3-preview`）、输出 Blob 上传与新版本自动发布（SP-CLIENT-ARCH-001 阶段 3-5）。
 - **测试**：CTest 覆盖存储引擎、HTTP 和 AI 任务。SDK 与 Worker 测试用内置假服务端及真实后端覆盖上传、下载、重试和转换；AI 测试使用模拟模型响应验证任务与结果。更多回归用法见 [后端回归测试](docs/backend-regression-tests.md)。
@@ -60,7 +60,7 @@ export NODE_ID=node-1
 export CLUSTER_NODES=node-1
 # 引导项目与账号（引导写引擎本地状态机，须在服务启动前执行）
 ./build/storage-server bootstrap-project demo                       # 输出 project_id
-./build/storage-server bootstrap-user admin --project <id> --write  # 密码从 stdin 读取
+./build/storage-server bootstrap-user admin --project <id> --write --admin  # 密码从 stdin 读取
 ./build/storage-server
 ```
 
@@ -77,6 +77,8 @@ export CLUSTER_NODES=node-1
 **升级与回滚：** 本版本最高 Raft 命令版本为 CV38，普通标注提交也涉及 CV26 兼容门槛。按照 [升级与回滚](deploy/README.md#升级与回滚) 先验证备份恢复，再升级全体已提交成员。停用项目授权阻止新的外发许可，但已获准的在途调用仍可能发出。不可用旧二进制重新打开已经写入其不支持命令的数据目录。
 
 ## 运维工具
+
+服务运行时用 `sp admin` 调用在线管理接口。首次引导、冷备份和本机诊断等操作用 `sp offline`。联网与停机操作的命令、权限和输出见 [平台 CLI 手册](docs/cli.md)。
 
 `sp-admin` 是引擎离线管理入口：它调用 `storage-server bootstrap-*` 把管理命令**入队**
 （写本节点 `admin_queue/<seq>`，与 Raft 日志同库、不进快照），命令在**该节点启动后由消费器

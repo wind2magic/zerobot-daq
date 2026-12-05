@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 # 允许自动重试的状态集合。401/403/409/410/413/416/422/507 明确不在其中。
 k_retryable_statuses = frozenset({429, 502, 503, 504})
@@ -312,7 +313,8 @@ def error_from_response(res) -> SpApiError:
 
     Returns:
         已设置 code、status、request_id、Retry-After 与 b_retryable 的实例；416 额外
-        带 opt_content_range。
+        带 opt_content_range。GET /health/ready 的 503 额外保留 JSON ``opt_payload``，
+        供 CLI 读取 readiness 字段；其它错误不保留原始正文。
 
     Note:
         code 表优先于状态表，因此 node_not_member 不会落进可重试的
@@ -328,11 +330,25 @@ def error_from_response(res) -> SpApiError:
         str_where = f"{res.request.method} {res.request.path_url}"
     except Exception:
         str_where = "请求"
+    opt_payload = None
+    if n_status == 503:
+        # 只针对 GET /health/ready：该端点 503 的正文是 readiness 结构而非常规
+        # {"error": ...}。保留已解析 JSON 供 CLI 读取已声明的字段，避免从被截断到
+        # 200 字的异常文本里反解析。其它错误仍不携带任何原始正文。
+        try:
+            str_request_path = urlsplit(str(res.request.path_url)).path
+            if str(res.request.method).upper() == "GET" and str_request_path == "/health/ready":
+                js_ready = res.json()
+                if isinstance(js_ready, dict):
+                    opt_payload = js_ready
+        except Exception:  # noqa: BLE001 形状不符时保持常规安全错误
+            opt_payload = None
     exc = cls(
         f"{str_where} 失败: {str_message}",
         opt_code=str_code,
         opt_status=n_status,
         opt_request_id=str_request_id,
+        opt_payload=opt_payload,
     )
     if n_status == 416:
         exc.opt_content_range = res.headers.get("Content-Range")

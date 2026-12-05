@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "storage-platform"
 version = "0.1.0"
-description = "采集数据存储平台：Python SDK（sp_client）与运维工具（sp_admin）"
+description = "采集数据存储平台：Python SDK（sp_client）、运维工具（sp_admin）与统一 CLI（sp_cli）"
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.28",
@@ -18,6 +18,7 @@ dev = ["pytest>=7", "pyOpenSSL>=23.2"]
 
 [project.scripts]
 sp-admin = "sp_admin.cli:main"
+sp = "sp_cli.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["python"]

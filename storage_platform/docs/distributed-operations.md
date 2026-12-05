@@ -9,6 +9,8 @@ RocksDB + 固定 Placement Group 三副本 ChunkStore + 节点间 gRPC。设计�
 元数据在 Raft 日志驱动下写入各节点本地 RocksDB，块数据落在各节点 `STORAGE_ROOT`
 的 ChunkStore；不使用外部数据库。
 
+用 `sp admin` 处理在线管理，用 `sp offline` 处理首次引导、冷备份、恢复与本机诊断。用法见 [平台 CLI 手册](cli.md)。
+
 > **实现范围提示**：已有 Raft 成员变更、停机备份/恢复 CLI 和手动 Placement 迁移。
 > 节点重建、证书轮换及特定原型 cv=5 → cv=7 滚动升级已有本机演练；跨机、稳定版兼容与目标规模容量验收仍未完成（备份流程：
 > [backup-restore-procedure.md](backup-restore-procedure.md)），见 §8 与文末“节点替换、证书轮换与滚动升级（现状与缺口）”；缺口全集见

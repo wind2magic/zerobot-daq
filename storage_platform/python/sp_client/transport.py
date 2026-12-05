@@ -82,6 +82,7 @@ class Transport:
         opt_session: Optional[requests.Session] = None,
         opt_token_provider: Optional[Callable[[], Optional[str]]] = None,
         opt_token_refresher: Optional[Callable[[Optional[str]], Optional[str]]] = None,
+        b_trust_env: bool = True,
     ) -> None:
         if not str_endpoint:
             raise ValueError("str_endpoint 不能为空")
@@ -92,6 +93,10 @@ class Transport:
         self.m_n_read_timeout = float(n_read_timeout)
         self.m_n_transfer_read_timeout = float(n_transfer_read_timeout)
         self.m_b_allow_same_host_redirects = bool(b_allow_same_host_redirects)
+        # 默认保持 requests 的环境行为（代理、netrc、CA 环境变量）。CLI 通过
+        # b_trust_env=False 显式关闭代理/netrc，避免本机凭据经环境代理明文外发；
+        # 该 opt-in 不改动 SDK 既有默认。
+        self.m_b_trust_env = bool(b_trust_env)
         # 令牌来源：provider 让每个请求取当前令牌；静态 opt_token 保持原行为。
         # refresher 只在 401 时调用，参数是失败请求实际使用的令牌，由它决定是否续期，
         # 避免并发请求各自重新登录。
@@ -160,6 +165,12 @@ class Transport:
     def retry_policy(self) -> RetryPolicy:
         return self.m_policy
 
+    @property
+    def trust_env(self) -> bool:
+        """Whether owned requests sessions read proxy/netrc environment settings."""
+
+        return self.m_b_trust_env
+
     def _session(self) -> requests.Session:
         """返回本线程应使用的会话；注入时返回注入会话（调用方负责持锁串行化）。"""
         if self.m_opt_injected_session is not None:
@@ -167,6 +178,8 @@ class Transport:
         session = getattr(self.m_local, "session", None)
         if session is None:
             session = requests.Session()
+            # 只在 SDK 自己创建的会话上设置；注入的 Session 保持调用方语义。
+            session.trust_env = self.m_b_trust_env
             self.m_local.session = session
             with self.m_lock:
                 self.m_v_owned_sessions.append(session)

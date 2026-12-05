@@ -294,23 +294,32 @@ mkdir -p "$str_stage_dir"
 cp -p "$str_server_bin" "$str_stage_dir/storage-server"
 cp -rp "$str_web_dist" "$str_stage_dir/web-dist"
 
-# Python SDK / 运维 CLI 与 Worker 交付物：deploy/README.md 要求试用方
-# `pip install -e python -e worker`，只给二进制会让 Worker 与 sp-admin 无法部署。
-for str_f in python/sp_client python/sp_admin worker/sp_worker worker/qc \
+# Python SDK / 统一 CLI / 运维 CLI 与 Worker 交付物：deploy/README.md 要求试用方
+# `pip install -e python -e worker`，只给二进制会让 Worker、sp 与 sp-admin 无法部署。
+for str_f in python/sp_client python/sp_admin python/sp_cli \
+             worker/sp_worker worker/qc \
              pyproject.toml worker/pyproject.toml; do
   [[ -e "$str_base_dir/$str_f" ]] || {
     echo "错误：源码基线缺少交付物 $str_f。" >&2; exit 6; }
 done
 mkdir -p "$str_stage_dir/python" "$str_stage_dir/worker"
-cp -rp "$str_base_dir/python/sp_client" "$str_base_dir/python/sp_admin" "$str_stage_dir/python/"
+cp -rp "$str_base_dir/python/sp_client" "$str_base_dir/python/sp_admin" \
+       "$str_base_dir/python/sp_cli" "$str_stage_dir/python/"
 cp -p "$str_base_dir/pyproject.toml" "$str_stage_dir/python/pyproject.toml"
 # 包内布局是 python/sp_client（而非仓库根的 python/sp_client），where 必须改为 "."。
 sed -i 's/where = \["python"\]/where = ["."]/' "$str_stage_dir/python/pyproject.toml"
 cp -rp "$str_base_dir/worker/sp_worker" "$str_base_dir/worker/qc" "$str_stage_dir/worker/"
 cp -p "$str_base_dir/worker/pyproject.toml" "$str_stage_dir/worker/pyproject.toml"
 
+# 轻量打包冒烟：确认 stage 内统一 CLI 的包布局与入口树可构建。只读本地模块，
+# 不联网、不启动服务，也不写 __pycache__ 污染待校验的发布文件。
+if ! PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$str_stage_dir/python" \
+     python3 -m sp_cli --help > /dev/null 2>&1; then
+  echo "错误：临时发布包中的 sp_cli 无法导入或构建统一 CLI。" >&2; exit 6
+fi
+
 # 权威契约文档（缺失即失败）。
-for str_f in proto/engine.proto docs/api.md; do
+for str_f in proto/engine.proto docs/api.md docs/cli.md; do
   [[ -f "$str_base_dir/$str_f" ]] || { echo "错误：源码基线缺少契约文件 $str_f。" >&2; exit 6; }
   mkdir -p "$str_stage_dir/$(dirname "$str_f")"
   cp -p "$str_base_dir/$str_f" "$str_stage_dir/$str_f"
