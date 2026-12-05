@@ -1,0 +1,9 @@
+{
+  "profileId": "pmungmcusxv8p",
+  "host": "localhost",
+  "port": 22,
+  "user": "user",
+  "keyPath": "C:\\Users\\YSC\\.ssh\\id_ed25519",
+  "proxyJump": "",
+  "remotePath": "~/zerobot/daq/storage_platform"
+}

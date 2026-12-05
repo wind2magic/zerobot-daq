@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Virtualenv
+.venv/
+venv/
+
+# Node / web
+node_modules/
+*.tsbuildinfo
+
+# CMake / build outputs
+/storage_platform/build/
+/storage_platform/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Runtime data and large captures
+/storage_platform/data/
+
+# Logs and OS junk
+*.log
+.DS_Store

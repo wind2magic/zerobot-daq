@@ -1,0 +1,5 @@
+{
+    "devin.implicitContext.enabled": false,
+    "devin.defaultMode": "accept-edits",
+    "devin.defaultModel": "swe-1-6-slow"
+}
