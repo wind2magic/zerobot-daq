@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "task_id": "66666666666666666666666666666666",
+  "input_manifest_digest": "86ff75074a29d74864b83ed966f51d320a04a813ad17d0bc069b2381c8fd8c0c",
+  "window": {
+    "window_id": "f46698390976a0c38d9ded38923de255",
+    "episode_id": "0",
+    "start_us": 0,
+    "end_us": 10000000
+  },
+  "extractor_version": "ai-materializer@1.0.0",
+  "codec_versions": [
+    {
+      "component": "synthetic-jpeg",
+      "version": "fixture-v1"
+    }
+  ],
+  "files": [
+    {
+      "evidence_id": "88888888888888888888888888888888",
+      "path": "ai/evidence/88888888888888888888888888888888.jpg",
+      "blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size_bytes": 629,
+      "sha256": "d7386d656b7e68ec2b5364d0e4f94624f52b9c0be7c301cfceb35cf099c39d17",
+      "modality": "IMAGE",
+      "source_ref": {
+        "package_id": "55555555555555555555555555555555",
+        "version": 3,
+        "manifest_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "source_path": "videos/front/episode_000000.mp4",
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "locator": {
+        "kind": "frame",
+        "camera_key": "front",
+        "source_frame_index": 0,
+        "source_time_us": 10000000
+      }
+    }
+  ],
+  "gaps": [
+    {
+      "source_path": null,
+      "grid_time_us": null,
+      "reason": "MODALITY_NOT_SELECTED"
+    }
+  ],
+  "request_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "encoded_payload_bytes": 4096,
+  "frame_count": 1,
+  "state_row_count": 0
+}

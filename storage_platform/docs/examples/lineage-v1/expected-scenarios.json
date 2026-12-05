@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "SOURCE_100",
+      "report": "query-before-usage.json",
+      "snapshot_members": 100,
+      "confirmed_training_members": null,
+      "usage": "unknown"
+    },
+    {
+      "id": "USAGE_80",
+      "report": "query-after-usage.json",
+      "snapshot_members": 100,
+      "confirmed_training_members": 80,
+      "usage": "partial"
+    },
+    {
+      "id": "OLD_REPORT_UNCHANGED",
+      "report": "query-before-usage.json",
+      "expected_report_sha256": "037690ffa4461d6022a989839fae5f29b79ca4f0fcf08a99a30d914f4b582dc7"
+    },
+    {
+      "id": "ROBOT_BINDING",
+      "required_relation_types": [
+        "targeted_by_deployment",
+        "loaded_by_service",
+        "used_by_episode"
+      ],
+      "current_robot_state": "UNKNOWN"
+    },
+    {
+      "id": "NO_WEIGHTS_RETURNED",
+      "returned_weight_files": 0,
+      "platform_weight_verification": "NOT_PERFORMED"
+    }
+  ]
+}

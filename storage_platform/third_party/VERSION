@@ -1,0 +1,87 @@
+# third_party 依赖清单 —— 版本锁定的唯一事实来源（整改条目 P1-3）
+#
+# 用法：
+#   python3 scripts/check_third_party_versions.py              # 校验清单 ↔ 树内版本 ↔ 引用标记
+#   python3 scripts/check_third_party_versions.py --root DIR   # 指定仓库根（同一份脚本可校验任意检出）
+#   CI：.github/workflows/ci.yml 的 deps 作业，每次 push/PR 都跑；不构建、不联网、秒级完成。
+#   脚本输出按依赖名排序，只含仓库内相对路径——同一 commit 两次全新检出（git archive 到
+#   /tmp/b1、/tmp/b2）校验输出逐字节相同，便于「依赖版本是否漂移」直接对 diff。
+#
+# 维护规则（新增/升级/删除依赖必须同时改清单与校验，缺一即 CI 失败）：
+#   1. 新增受跟踪依赖目录 third_party/<dir>/ → 追加一个 [[dep]] 块，并在
+#      scripts/check_third_party_versions.py 的 k_version_extractors 里登记版本提取器。
+#      未登记的依赖名会被脚本拒绝：避免「清单里写了、但没人校验」的假安全。
+#   2. 升级依赖 → 同时改这里的 version、evidence 指向的文件内容真实升级、提取器（仅当版本
+#      宏形态变了）；三者不一致时脚本报出「清单写 X、树内是 Y」并非零退出。
+#   3. 删除依赖 → 同一提交里删掉 [[dep]] 块与提取器登记。只删目录不改清单（或反之）会被判为
+#      清单与目录不一致。
+#   4. 本清单只覆盖**受跟踪**的依赖。.gitignore 忽略的本地源码树（rocksdb/grpc/protobuf）
+#      不写进来，见文末说明。
+#
+# 格式：每项一个块；块内 key = value（值取 = 之后到行尾，首尾空白去掉）；空行与 # 开头的行忽略。
+#   [[dep]]
+#   dir        = third_party 下的目录名（不含 third_party/ 前缀）
+#   name       = 依赖名，全清单唯一，同时是提取器注册表的键
+#   version    = 期望版本，与 evidence 文件里解析出的版本逐字比较
+#   upstream   = 上游仓库 / tag / 入库来源（溯源口径，供复核与升级对照）
+#   purpose    = 在本仓库中的用途（一句话，说明为什么必须在这里）
+#   referenced = yes / no —— 是否被构建与运行路径实际引用（检测范围见下）
+#   needle     = 引用检测子串（通常等于 dir；代码里的标识符与目录名不一致时显式给出）
+#   evidence   = 树内版本取证文件；脚本解析的就是这个文件，声明与提取器必须一致
+#
+# 引用检测范围（referenced 的判据）：CMakeLists.txt、src/、scripts/、python/、worker/、
+#   web/、proto/、deploy/ —— 即构建与运行路径。docs/ 与 third_party/ 自身不算引用：
+#   整改文档里提到某个依赖，不代表它被构建使用；third_party/<dir>/ 内部互相引用也不算。
+#   校验脚本自身会因提取器注册表而提到依赖名，故扫描时排除它自己（否则 referenced=no 永远失败）。
+#
+# 版本取证位置：
+#   nlohmann/json → third_party/nlohmann/detail/abi_macros.hpp 的
+#                   NLOHMANN_JSON_VERSION_MAJOR / _MINOR / _PATCH；
+#                   另与 third_party/nlohmann/json.hpp 头注释「version 3.12.0」交叉核对。
+#   log4cplus     → third_party/log4cplus/include/log4cplus/version.h 的
+#                   LOG4CPLUS_MAKE_VERSION_STR(3, 0, 0)；
+#                   另与 third_party/log4cplus/configure.ac 的 AC_INIT([log4cplus],[3.0.0])
+#                   交叉核对：两处不一致即失败（说明树被手工改过或半升级）。
+#
+# log4cplus 接入记录（2026-10-24，P1-3「启用」决策；取代 2026-10-21 的零引用结论）：
+#   变更：运行期日志从自研 FILE* 写 JSON 行改为 log4cplus（Logger + FileAppender/
+#         ConsoleAppender + 自定义 JSON Layout，见 src/common/log.cpp）。对外契约不变：
+#         每行一个 JSON 对象、字段 ts/level/event + 业务字段，环境变量仍是
+#         LOG_PATH / AUDIT_LOG_PATH / LOG_LEVEL。CMakeLists.txt 以
+#         add_subdirectory(third_party/log4cplus ... EXCLUDE_FROM_ALL) 静态构建并链进 sp_core。
+#   判据：git grep -c log4cplus -- CMakeLists.txt src → 至少 2 处（CMake 接线 + log.cpp），
+#         即 referenced=yes 成立；谁把它改回 no，CI 的 deps 作业会因为「范围内仍有引用」非零退出。
+#   溯源：树内 474 个受跟踪文件与上游 https://github.com/log4cplus/log4cplus master 逐字节
+#         核对一致（仅上游 .github/ 未入库），ChangeLog 与 version.h 都是 3.0.0；
+#         上游没有 REL_3_0_0 发布 tag，逐字对账以 master 快照为准。
+#   完整性：上游 threadpool/ 是 git submodule（https://github.com/log4cplus/ThreadPool.git，
+#         pin 3abd50f），而入库副本原先整体缺失它——src/global-init.cxx 无条件
+#         #include "ThreadPool.h"，所以副本根本编译不过。2026-10-24 补入该子模块
+#         （ThreadPool.h + COPYING + README）。catch/ 子模块只被上游自带单测使用，本项目以
+#         WITH_UNIT_TESTS=OFF / LOG4CPLUS_BUILD_TESTING=OFF 构建，故未入库；启用其单测需先补。
+#   停用或删除：同一 PR 里改回自研实现并把本行改回 referenced=no（或移除目录+本块+提取器）。
+#
+# 不在本清单范围内的本地源码树：third_party/rocksdb/、third_party/grpc/、third_party/protobuf/
+#   被 .gitignore 忽略、不入库，仓库内无法锁定其版本（用途与构建配方见 third_party/README.md）。
+#   CMakeLists.txt 的 SP_USE_BUNDLED_ROCKSDB 会直接构建本地 third_party/rocksdb，其版本由构建机
+#   决定——这是本清单覆盖不到的已知缺口，中期迁 vcpkg/Conan manifest 后再收敛。
+
+[[dep]]
+dir        = log4cplus
+name       = log4cplus
+version    = 3.0.0
+upstream   = https://github.com/log4cplus/log4cplus master 快照（3.0.0 开发版，无 REL_3_0_0 tag；入库提交 132c8b3）+ threadpool 子模块 https://github.com/log4cplus/ThreadPool.git @3abd50f（2026-10-24 补齐）
+purpose    = 运行期日志框架：Logger/Appender/自定义 JSON Layout，见 src/common/log.cpp；静态构建，关闭自带单测与 logging server
+referenced = yes
+needle     = log4cplus
+evidence   = third_party/log4cplus/include/log4cplus/version.h
+
+[[dep]]
+dir        = nlohmann
+name       = nlohmann/json
+version    = 3.12.0
+upstream   = https://github.com/nlohmann/json 发布物 tag v3.12.0（入库来源：PyPI nlohmann-json 3.12.0 wheel 的 include/nlohmann/，等价上游 v3.12.0）
+purpose    = HTTP 层 JSON 编解码（请求/响应体）、Manifest 校验、幂等指纹、结构化日志；header-only，经 CMakeLists.txt 的 target_include_directories(sp_core PUBLIC src third_party) 引入
+referenced = yes
+needle     = nlohmann
+evidence   = third_party/nlohmann/detail/abi_macros.hpp

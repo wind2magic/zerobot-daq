@@ -1,4 +1,4 @@
-# 数据闭环系统
+# 采集数据存储平台
 
 面向 MCAP、HDF5、MP4 等原始采集文件，以及包含 JSONL 标注的 chunk 数据包，提供可靠上传、元数据检索、文件读取和不可变版本管理。
 
@@ -14,7 +14,7 @@
 - **运维 CLI**（`python/sp_admin`，`python -m sp_admin`）：项目/令牌/用户与项目授权管理，经引擎离线引导子命令操作；另有停机冷备份/恢复与训练交付导出（`backup`/`restore`/`export-training`）；引擎巡检、回收与快照由服务端维护循环自动执行。
 - **Web UI**（`web/`，React + TypeScript，独立构建）：数据包浏览/检索、版本时间线与 Manifest、浏览器直接上传下载、转换中心、LeRobot v3 事件标注工作台；设计风格与动效遵循 Apple HIG。
 - **Linux Conversion Worker**（`worker/sp_worker`）：任务 API 领取转换任务（租约与崩溃回收）、转换器插件（内置 `jsonl-compact` 与 `lerobot-v3-preview`）、输出 Blob 上传与新版本自动发布（SP-CLIENT-ARCH-001 阶段 3-5）。
-- **测试**：C++ 纯逻辑单元测试（`build/storage-unit`）与 36 个 CTest 目标；Python 测试基于内置假服务端（`python/tests/fake_server.py`），覆盖重试分类、幂等键复用、续传与整包失败恢复；新增 fuzz harness、夜间演练编排、真实后端浏览器 E2E 与前端可靠性/可访问性/布局基线，运行方式、历史结果与未闭环边界见 [缺口补强程序](docs/backend-regression-tests.md#缺口补强程序)。
+- **测试**：CTest 覆盖存储引擎、HTTP 和 AI 任务。SDK 与 Worker 测试用内置假服务端及真实后端覆盖上传、下载、重试和转换；AI 测试使用模拟模型响应验证任务与结果。更多回归用法见 [后端回归测试](docs/backend-regression-tests.md)。
 
 技术基线：C++20 / 自研 HTTP 服务 / RocksDB、Protobuf+gRPC、OpenSSL、log4cplus（日志，`third_party/` 静态构建）、Linux / XFS、Python SDK、systemd。
 HTTP/SDK/UI 共享同一契约（路径、状态码、鉴权头、分页、幂等语义一致）。
@@ -26,19 +26,28 @@ Token 仅在 `AUTH_LEGACY_TOKEN_MODE=shadow` 的切换窗口内可用，窗口�
 
 ## 构建与测试
 
-依赖：CMake ≥ 3.20、支持 C++20 的 GCC/Clang、OpenSSL，**ICU（必需）与 RocksDB（必需）**——
-缺任一项 CMake 直接配置失败（`CMakeLists.txt` 的 `find_package(ICU REQUIRED COMPONENTS uc)`、
-`pkg_check_modules(ROCKSDB REQUIRED rocksdb)`）。无系统 RocksDB 时可用
-`-DSP_USE_BUNDLED_ROCKSDB=ON` 从 `third_party/rocksdb` 构建；系统库检测需 pkg-config，
-两者都缺则报 `FATAL_ERROR`（“系统 RocksDB 检测需要 pkg-config，或设置
-SP_USE_BUNDLED_ROCKSDB=ON”）。gRPC/Protobuf 为可选（缺 gRPC 时节点 RPC 关闭、引擎退化为
-单节点）。libargon2 可选：缺失时账号登录在运行期拒绝启用，不降级为弱哈希。
+需要 CMake ≥ 3.20、支持 C++20 的 GCC/Clang、OpenSSL 和 ICU 的开发包，以及 pkg-config
+可找到的 RocksDB 8.9.1。仓库中的 RocksDB 11.12.0 与当前服务的数据库打开接口不兼容，
+请使用已安装的 8.9.1，不要启用 `SP_USE_BUNDLED_ROCKSDB`。如果依赖装在自定义目录，
+请将其中的 `lib/pkgconfig` 加入 `PKG_CONFIG_PATH`。未安装 gRPC/Protobuf 及代码生成工具时
+只构建单节点模式；未安装 libargon2 开发包时不支持账号登录。多节点构建见 [第三方依赖](third_party/README.md)。
+
+从仓库根目录执行：
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cd storage_platform
+cmake -S . -B build
+cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure   # C++ 单元测试
-python3 -m pytest python/tests/ worker/tests/ -q   # SDK/Worker 测试（需要 requests、pytest）
-SP_TEST_SERVER_BIN=$PWD/build/storage-server ./scripts/run_pytest_parallel.sh -q  # 同上，并行（≈100s vs ≈7min）
+```
+
+在 `storage_platform/` 中使用 Python ≥ 3.10 执行 SDK/Worker 测试（建议在虚拟环境内安装）：
+
+```bash
+python3 -m pip install -e '.[dev]' -e ./worker
+SP_REQUIRE_SERVER_BIN=1 python3 -m pytest python/tests/ worker/tests/ -q -rs
+# 或并行执行：
+SP_TEST_SERVER_BIN="$PWD/build/storage-server" ./scripts/run_pytest_parallel.sh -q -rs
 ```
 
 ## 运行
@@ -58,6 +67,14 @@ export CLUSTER_NODES=node-1
 三节点集群、双向 TLS、故障转移与运维见 [docs/distributed-operations.md](docs/distributed-operations.md)。
 
 默认监听 `127.0.0.1:8080`；非回环监听必须配置 `TLS_CERT`/`TLS_KEY`。配置项全部来自环境变量，默认值见 `include/common/config.h`。接入层超时（`HEADER_TIMEOUT_SECONDS`、`RECEIVE_TIMEOUT_SECONDS`、`RESPONSE_TIMEOUT_SECONDS`、`IDLE_TIMEOUT_SECONDS`、`HANDSHAKE_TIMEOUT_SECONDS`、`SHUTDOWN_GRACE_SECONDS`）的取值与范围见 [docs/distributed-operations.md](docs/distributed-operations.md) §5；其中 `RESPONSE_TIMEOUT_SECONDS` 是最终响应发送的**绝对**截止（默认 900s），涵盖响应头与全部正文，部分进展不重置。
+
+## AI 辅助标注与质检
+
+两项能力默认关闭，需要分别取得项目授权。标注员可在工作台确认外发并运行 AI 任务，把候选作为草稿继续编辑，再由人正式提交。审核员可在审核工作台发起独立的 AI 质检，查看逐段结论和证据；AI 结果不替代规则质检或人工审核，也不改变训练准入。
+
+部署时先升级全部服务节点及 AI Worker，再配置具名模型、登记项目专用 Worker 并分别激活。只向获准的模型端点发送授权范围内的采样帧和必要文本；供应商密钥与 Worker 令牌分别存放在部署机的 `0600` 文件中，不提交到 Git。操作步骤和停用方式见 [Worker 运维手册](worker/README.md#单项目辅助标注)；API 与各模式见 [AI 接口](docs/api.md#ai-辅助标注与质检)。
+
+**升级与回滚：** 本版本最高 Raft 命令版本为 CV38，普通标注提交也涉及 CV26 兼容门槛。按照 [升级与回滚](deploy/README.md#升级与回滚) 先验证备份恢复，再升级全体已提交成员。停用项目授权阻止新的外发许可，但已获准的在途调用仍可能发出。不可用旧二进制重新打开已经写入其不支持命令的数据目录。
 
 ## 运维工具
 
@@ -82,8 +99,10 @@ python3 -m sp_admin user disable --username alice      # 禁用并撤销其全�
 python3 -m sp_admin user revoke-sessions --username alice
 ```
 
-有 **project / token / user / feature / queue / gc / cluster / placement / repair** 九组子命令；改状态子命令（含 `feature enable-*`）在约定节点
-停机入队（`admin_queue/<seq>`），启动后由消费器按序经 Raft 生效——**成功退出只表示已入队**。
+子命令组包括 **project / token / user / feature / queue / gc / cluster / placement / repair**
+以及 `lineage`（离线血缘校验与打包）、`collection`（采集交接、导出与发布）和 `feedback`（反馈打包与接收）。
+引擎管理类的改状态命令（含 `feature enable-*`）在约定节点停机入队（`admin_queue/<seq>`），
+启动后由消费器按序经 Raft 生效——**成功退出只表示已入队**。
 另有 `backup` / `restore`（停机冷备份，见 [backup-restore-procedure.md](docs/backup-restore-procedure.md)）
 与 `export-training`（训练交付导出：须停机、只读输入与 ChunkStore、确定性输出，见
 [docs/distributed-operations.md](docs/distributed-operations.md) 的“训练交付导出”）。
@@ -121,13 +140,9 @@ python3 -m sp_admin user revoke-sessions --username alice
 - [分布式存储引擎软件详细设计](docs/store-design.md)：状态模型、块存储、RPC、流程、故障与验收。
 - [HTTP API 契约](docs/api.md)：SDK、测试与服务端共同依据的接口细化。
 - [分布式部署运维](docs/distributed-operations.md)：三节点集群、双向 TLS、故障转移与运维。
-- [一键 AI 标注（开发/试点快速通道）](docs/ai-quick-annotate.md)：标注工作台一键抽帧→模型建议→可编辑草稿；写死端点/模型、owner-only 密钥、与契约 AI 任务链路的边界。
 - [原型发布验收与范围](docs/release-acceptance.md)：发布范围、原型约束、已关闭问题、验收方式与明确延期项。
 
 `docs/` 只保留在用文档：契约、架构与详细设计、运维、验收、测试说明、未来能力设计与操作手册。
 历史整改方案、一次性验证报告与测试证据（原 `docs/test-evidence/`）已移除；需要追溯时请查 git 历史。
 
 仓库中的接口以文档为准；实现与文档不一致时按设计文档评审修正。
-# zerobot-daq
-# zerobot-daq
-# zerobot-daq

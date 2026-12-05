@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "idempotency_conflict",
+    "message": "同一幂等键的内容不同"
+  }
+}

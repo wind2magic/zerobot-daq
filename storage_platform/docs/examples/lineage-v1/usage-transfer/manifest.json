@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "transfer_id": "transfer-usage-001",
+  "created_at": "2026-11-10T00:00:00Z",
+  "files": [
+    {
+      "path": "data-usage.json",
+      "size_bytes": 27280,
+      "sha256": "13acf4103fa5bd489d33aa01bdf1791b967d5fdefb56106770451b16ff024ae8"
+    },
+    {
+      "path": "lineage-index.json",
+      "size_bytes": 718,
+      "sha256": "6035a82ce902c9268a8359ac7f81e557c818d2931fcde13982b39c1d54197f70"
+    }
+  ],
+  "external_refs": [
+    {
+      "entity": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "purpose": "training_input",
+      "digest_scope": "snapshot_file",
+      "sha256": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b",
+      "retained_at": "平台已冻结清单",
+      "reason": "NOT_CARRIED"
+    },
+    {
+      "entity": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "purpose": "checkpoint_source",
+      "digest_scope": "checkpoint_inventory",
+      "sha256": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a",
+      "retained_at": "隔离训练机",
+      "reason": "NOT_CARRIED"
+    }
+  ]
+}

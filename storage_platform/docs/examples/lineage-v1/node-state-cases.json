@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "missing_definition",
+      "has_definition": false,
+      "entity_conflict": false,
+      "relation_conflict": false,
+      "source_deleted": false,
+      "expected_state": "PENDING_REFERENCE",
+      "disputed_relation_in_edges": false
+    },
+    {
+      "id": "own_conflict",
+      "has_definition": true,
+      "entity_conflict": true,
+      "relation_conflict": false,
+      "source_deleted": false,
+      "expected_state": "CONFLICT",
+      "disputed_relation_in_edges": false
+    },
+    {
+      "id": "conflict_before_definition",
+      "has_definition": false,
+      "entity_conflict": true,
+      "relation_conflict": false,
+      "source_deleted": false,
+      "expected_state": "CONFLICT",
+      "disputed_relation_in_edges": false
+    },
+    {
+      "id": "relation_conflict_only",
+      "has_definition": true,
+      "entity_conflict": false,
+      "relation_conflict": true,
+      "source_deleted": false,
+      "expected_state": "KNOWN",
+      "disputed_relation_in_edges": false
+    },
+    {
+      "id": "deleted_evidence",
+      "has_definition": true,
+      "entity_conflict": false,
+      "relation_conflict": false,
+      "source_deleted": true,
+      "expected_state": "KNOWN",
+      "disputed_relation_in_edges": false
+    }
+  ]
+}

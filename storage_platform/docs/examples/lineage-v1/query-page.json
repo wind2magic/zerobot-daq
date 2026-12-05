@@ -1,0 +1,551 @@
+{
+  "query_id": "66666666666666666666666666666666",
+  "project_id": "11111111111111111111111111111111",
+  "direction": "TRACE",
+  "root": {
+    "kind": "release",
+    "id": "release-fixture-001"
+  },
+  "purposes": [
+    "source",
+    "snapshot",
+    "declared",
+    "train",
+    "deployment",
+    "runtime"
+  ],
+  "as_of_registration_seq": 10,
+  "observed_at": "2026-11-10T00:00:00Z",
+  "nodes": [
+    {
+      "node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "ref": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "045cd095d9fa0f8619235ee5967d6b93",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000026",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "04720b47a6418567123ac8e3b4613cba",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000001b",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "0569ece67b13ee689f51e06b99dce938",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000001c",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "07bc9f7e88934d99d6f05288b9ded88a",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000021",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "084e6351a2fe83fddaaffe863f4aeab3",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000058",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "087789531502b0b363675c82ed64bb23",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000012",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "0bf866259ddc0c19d01213f7c2e6eaad",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000025",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "0daf119e6146fcd4d2eef0f5b8ca7025",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000016",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "0df3fa5156eec7fef6f5f50e749e236f",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000053",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "116393ccc604ea77cce9538832a93a9e",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000008",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "12125011c8354383181029067ad42096",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000004c",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "1413035dc043c2974178e7cf4d27672e",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000043",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "151a4fbc7837b1881bbc1979951f60b9",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000033",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "18bc611847996064d91ff8e7fd8cc061",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000019",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "1ab49b0b3d52ca9853b22e1c8cafcd63",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000005",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "1ff4b7ee173291411bd345ff93983ef7",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000050",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "203dfaee73b7b7eadd8de13454031e3f",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000062",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "21c0aaf2e5fe62455d2d2ce322ee8746",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000002b",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "2707a67d73d1a8eb22843c9923b6bc65",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000002f",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "29019e941549a98c0dad059586db57bb",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000060",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "326e8c000ba4840dd329e5ca0d547d40",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000017",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "386274654ec94a49427ba9aa52973a3c",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000001a",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "397d838810f66b7f9cf88a9b7a88b32e",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000048",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "3da83318d63532a083d90ae695a5868b",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000040",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "3ffdc122a6845a3e17c230e2c59fc013",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000000b",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "40417ded6a2a4a90445836c0173261c9",
+      "ref": {
+        "kind": "runtime",
+        "id": "runtime-fixture-001",
+        "digest": "9ebcb8486a890cd1b248d29076f99cab5042a08ec70c891fdc6020eb65bd859e"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "408b8d02a681dfe465835599b6cb9417",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000009",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "46f3786ca0adc7577d45865fc766214c",
+      "ref": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "4a9ba70b01fcf1bf0add5b79db7bab16",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000049",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "4b47ce46fb93408e2da0887a1d30d0e3",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000005a",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "4cf19510fd1b13e215415095d4fbd89c",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000005f",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "4cfd63a148c1984c94e68c80393b430b",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000028",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "4ffd9299ce895b188d6aacfdc98cee3c",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000037",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "5394328d32ab1b89ccb5982cbb6895fe",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000064",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "58a6a98ca14676e68d9cc2723c2c9d64",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000061",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "598b088c49486233468689cfe98cb4e3",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000063",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "5a2d1b63021ed598170b60714c20507d",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000000f",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "5c2823983eeea7a5703d9246441331cc",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000004",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "5f7b7fd7ee44f04bb5f5e44815d4448c",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000003a",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "60b718764e4e6aced74edd7fb240c374",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000001e",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "60e458c29b1b996bf711eb914e87b265",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000011",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "615fa7f69b2311f800e38c1d042db0b0",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000056",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "63cb1a04ef26268cfc845c2d69bb9e77",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000031",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "64940fbdbe6089a25b4914a7dbbe3259",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000045",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "6ac407faa35e541b5951273e6e28bfb5",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000001d",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "6d2e206fdc281c483501ca17f3796e2f",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000006",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "6fa12185f05ca787261a4402f48af105",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000002e",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "7020811a067cb9274f975fd03627bf97",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000018",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "70c34ee767134b02d26297a2549c906f",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "0000000000000000000000000000002d",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    }
+  ],
+  "edges": [],
+  "gaps": [],
+  "impacts": [],
+  "coverage": {
+    "scope": "REGISTERED_EVIDENCE",
+    "native_backfill_state": "PARTIAL",
+    "usage": "partial",
+    "known_training_members": 100,
+    "confirmed_training_members": 80,
+    "unconfirmed_training_members": 20,
+    "reasons": [
+      "SYNTHETIC_NATIVE_PROJECTION",
+      "USAGE_PARTIAL"
+    ]
+  },
+  "counts": {
+    "nodes": 105,
+    "edges": 185,
+    "gaps": 1,
+    "impacts": 0
+  },
+  "truncated": false,
+  "truncation_reasons": [],
+  "revision": 1,
+  "report_sha256": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+  "next_cursor": "synthetic-cursor-bound-to-report-offset-50",
+  "has_next_page": true,
+  "availability_overlay": {
+    "checked_at": "2026-11-10T00:00:00Z",
+    "items": []
+  }
+}

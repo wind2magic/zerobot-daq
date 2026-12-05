@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "input": "native-adapters/platform_conversion-permuted.json",
+      "canonical": "native-adapters/platform_conversion.json",
+      "expected_record_sha256": "8dc0d64d9c6406c38644703a80ae81fdf5b3534c44b8564d2d115503d5353c13"
+    },
+    {
+      "input": "native-adapters/platform_snapshot-permuted.json",
+      "canonical": "native-adapters/platform_snapshot.json",
+      "expected_record_sha256": "175d76316d2b16c39415fa4a58cd7c000cecfea99cfe83af12ebfd79714bbff4"
+    }
+  ],
+  "shard_boundary": {
+    "link_count": 101,
+    "part_sizes": [
+      100,
+      1
+    ],
+    "part_suffixes": [
+      "/part/000001",
+      "/part/000002"
+    ]
+  }
+}

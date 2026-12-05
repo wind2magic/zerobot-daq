@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "task_kind": "ANNOTATION_CANDIDATE",
+  "episode_id": "0",
+  "window_id": "77777777777777777777777777777777",
+  "items": [],
+  "limitations": [
+    "SPARSE_FRAMES",
+    "STATE_UNKNOWN"
+  ]
+}

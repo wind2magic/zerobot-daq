@@ -1,0 +1,6 @@
+{
+  "protocols": [
+    "responses"
+  ],
+  "credential_generation": "deployment-fixture-001"
+}

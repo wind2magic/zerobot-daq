@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "event_kind": "SNAPSHOT_DISABLED",
+  "source_event": "lifecycle/SNAPSHOT_DISABLED/snapshot-native-adapters-001/2",
+  "subject": {
+    "kind": "snapshot",
+    "id": "snapshot-native-adapters-001",
+    "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+  },
+  "source_revision": 2,
+  "source_sha256": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f",
+  "occurred_at": "2026-11-11T00:00:00Z"
+}

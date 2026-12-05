@@ -1,0 +1,14 @@
+{
+  "task_id": "66666666666666666666666666666666",
+  "lease_token": "synthetic-annotation-lease-0000000001",
+  "expected_draft_revision": 4,
+  "suggestions": [
+    {
+      "suggestion_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "action": "ACCEPT",
+      "adjusted_event": null,
+      "reason": null,
+      "edge_confirmed": false
+    }
+  ]
+}

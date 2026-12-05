@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "event_kind": "VERSION_DELETED",
+  "source_event": "lifecycle/VERSION_DELETED/dddddddddddddddddddddddddddddddd/2",
+  "subject": {
+    "kind": "package",
+    "id": "dddddddddddddddddddddddddddddddd",
+    "version": 1,
+    "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "source_revision": 2,
+  "source_sha256": "638d161dc12d838cc7515b985a037da9a91871896b1c68607f99a9636149f9ae",
+  "occurred_at": "2026-11-11T00:00:00Z"
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "release_id": "release-fixture-001",
+  "source": {
+    "candidate_id": null,
+    "run_id": "run-fixture-001",
+    "snapshot_id": "snapshot-fixture-001",
+    "attempt_id": "attempt-001",
+    "step": 1000,
+    "checkpoint_inventory_sha256": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+  },
+  "model_inventory": {
+    "file": "model-files.json",
+    "sha256": "0351b56c77bb0407eb3d89f6adb5982f00ec585a685a30dd7c88ba6cc99236c0"
+  },
+  "runtime": {
+    "runtime_id": "runtime-fixture-001",
+    "manifest_sha256": "9ebcb8486a890cd1b248d29076f99cab5042a08ec70c891fdc6020eb65bd859e"
+  },
+  "gaps": [
+    {
+      "field": "candidate_approval",
+      "reason": "NOT_RETURNED"
+    }
+  ]
+}

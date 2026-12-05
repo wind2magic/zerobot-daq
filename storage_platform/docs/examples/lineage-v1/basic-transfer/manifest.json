@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "transfer_id": "transfer-basic-001",
+  "created_at": "2026-11-10T00:00:00Z",
+  "files": [
+    {
+      "path": "adaptation.json",
+      "size_bytes": 512,
+      "sha256": "cf57f4e6817ebd54713d0aebc4149c563104ecf71f61cb4ca7fe7e60eaf11299"
+    },
+    {
+      "path": "checkpoint-files.json",
+      "size_bytes": 201,
+      "sha256": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+    },
+    {
+      "path": "checkpoint.json",
+      "size_bytes": 239,
+      "sha256": "b2d261ac00d109f7df2413e36a704090d7c1d11159a3f5a37bd05f2d5bce1250"
+    },
+    {
+      "path": "lineage-index.json",
+      "size_bytes": 3033,
+      "sha256": "733daf4f92c798793d5c55c19e4f03d021ea750365aebdd0d896e256f296b8b6"
+    },
+    {
+      "path": "model-files.json",
+      "size_bytes": 199,
+      "sha256": "0351b56c77bb0407eb3d89f6adb5982f00ec585a685a30dd7c88ba6cc99236c0"
+    },
+    {
+      "path": "release.json",
+      "size_bytes": 728,
+      "sha256": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156"
+    },
+    {
+      "path": "run-config.json",
+      "size_bytes": 108,
+      "sha256": "49471b8df6f41cabd6ed7d9dafff5fec07e64001271263a123e8b9bc9de7c280"
+    },
+    {
+      "path": "run-record.json",
+      "size_bytes": 647,
+      "sha256": "fbb81976ff7ca751acb7d72bc13bf7bf04d670b55b260888ec85001667b63a3f"
+    },
+    {
+      "path": "runtime-files.json",
+      "size_bytes": 202,
+      "sha256": "a2bdaf2bce923e150b444099dfeaffb9f77d0386421ee5143baadd1f12d6182d"
+    },
+    {
+      "path": "runtime.json",
+      "size_bytes": 204,
+      "sha256": "9ebcb8486a890cd1b248d29076f99cab5042a08ec70c891fdc6020eb65bd859e"
+    }
+  ],
+  "external_refs": [
+    {
+      "entity": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "purpose": "training_input",
+      "digest_scope": "snapshot_file",
+      "sha256": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b",
+      "retained_at": "平台已冻结清单",
+      "reason": "NOT_CARRIED"
+    },
+    {
+      "entity": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "purpose": "checkpoint_weights",
+      "digest_scope": "checkpoint_inventory",
+      "sha256": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a",
+      "retained_at": "隔离训练机 /runs/run-fixture-001",
+      "reason": "NOT_CARRIED"
+    },
+    {
+      "entity": {
+        "kind": "release",
+        "id": "release-fixture-001"
+      },
+      "purpose": "model_weights",
+      "digest_scope": "model_inventory",
+      "sha256": "0351b56c77bb0407eb3d89f6adb5982f00ec585a685a30dd7c88ba6cc99236c0",
+      "retained_at": "隔离发布机 /releases/release-fixture-001",
+      "reason": "NOT_CARRIED"
+    }
+  ]
+}

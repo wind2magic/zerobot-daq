@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "record_type": "platform_snapshot",
+  "native_id": "platform_snapshot/snapshot-native-adapters-001/frozen",
+  "subject": {
+    "kind": "snapshot",
+    "id": "snapshot-native-adapters-001",
+    "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+  },
+  "source_ref": null,
+  "native_ref": {
+    "kind": "SNAPSHOT_EXPORT",
+    "snapshot_id": "snapshot-native-adapters-001",
+    "sha256": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+  },
+  "source": {
+    "path": "snapshot.json",
+    "sha256": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f",
+    "locator": {
+      "kind": "json_pointer",
+      "value": ""
+    }
+  },
+  "links": [
+    {
+      "type": "snapshot_uses_evidence",
+      "from": {
+        "kind": "snapshot",
+        "id": "snapshot-native-adapters-001",
+        "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+      },
+      "to": {
+        "kind": "review",
+        "id": "77777777777777777777777777777777"
+      },
+      "scope": "RECORD",
+      "input_roles": [
+        "ADMISSION"
+      ]
+    },
+    {
+      "type": "snapshot_uses_evidence",
+      "from": {
+        "kind": "snapshot",
+        "id": "snapshot-native-adapters-001",
+        "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+      },
+      "to": {
+        "kind": "qc",
+        "id": "ffffffffffffffffffffffffffffffff",
+        "version": 1,
+        "episode_index": 0,
+        "digest": "7a250b040e15735055d509ae0c0b2bba9a16794466a17f7c602cbae25af63842"
+      },
+      "scope": "RECORD",
+      "input_roles": [
+        "ADMISSION"
+      ]
+    },
+    {
+      "type": "snapshot_uses_evidence",
+      "from": {
+        "kind": "snapshot",
+        "id": "snapshot-native-adapters-001",
+        "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+      },
+      "to": {
+        "kind": "annotation",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+      },
+      "scope": "RECORD",
+      "input_roles": [
+        "ADMISSION"
+      ]
+    },
+    {
+      "type": "snapshot_contains",
+      "from": {
+        "kind": "snapshot",
+        "id": "snapshot-native-adapters-001",
+        "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+      },
+      "to": {
+        "kind": "derived_episode",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    },
+    {
+      "type": "snapshot_contains",
+      "from": {
+        "kind": "snapshot",
+        "id": "snapshot-native-adapters-001",
+        "digest": "881ca2ec1d7f51acd6143fa079f3ed1555147b9e3a9e168d3ff9766f3d810f3f"
+      },
+      "to": {
+        "kind": "derived_episode",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    }
+  ],
+  "gaps": []
+}

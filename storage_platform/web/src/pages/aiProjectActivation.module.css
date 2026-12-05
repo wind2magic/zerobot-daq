@@ -1,0 +1,136 @@
+/* AI 项目激活卡（嵌在 AI 模型设置页内的紧凑表单）。
+ *
+ * 视觉沿用纸面体系：白卡片、发丝线、陶土强调；不新增字体与颜色令牌。
+ * 特殊处理只在两处：
+ * - 权限解释用一条左侧发丝线做“说明栏”，与大段正文分开，不喧哗。
+ * - 标签多选的勾选名单限制高度，避免几十个标签把卡片拉成长页。
+ */
+
+/* 说明栏：左侧发丝线 + 沉一点的字，替“为什么这不是手填 ID”。 */
+.note {
+  border-left: 2px solid var(--hairline-strong);
+  padding: 2px 0 2px 10px;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  letter-spacing: var(--type-aux-ls);
+}
+
+/* 表单纵向节奏：控件之间 12px，字段组之间再多一档。 */
+.formGrid {
+  display: grid;
+  gap: var(--space-3);
+  max-width: 44rem;
+}
+
+/* 一组横向并排的紧凑字段（时长 + 输出额度）。 */
+.inlinePair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: end;
+}
+
+@media (max-width: 640px) {
+  .inlinePair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 标签多选：可滚动勾选名单，行高紧凑。 */
+.labelList {
+  display: grid;
+  gap: 2px;
+  max-height: 13rem;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+}
+
+.labelRow {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 2px;
+  font-weight: 400;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.labelRow:has(input:disabled) {
+  cursor: default;
+  color: var(--text-3);
+}
+
+/* 每个标签的点/间隔切换：小号分段按钮，避免整行再放一个大 select。 */
+.paceToggle {
+  margin-left: auto;
+  display: inline-flex;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+
+.paceToggle button {
+  padding: 1px 8px;
+  border: none;
+  border-radius: 0;
+  font-size: var(--type-micro-size);
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.paceToggle button + button {
+  border-left: 1px solid var(--hairline-strong);
+}
+
+.paceToggle button[aria-pressed="true"] {
+  background: var(--accent-tint);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* 授权/凭证确认条：等宽摘要 + 勾选，框线比普通字段更明确。 */
+.consent {
+  display: grid;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 10px;
+  background: var(--bg-sunken);
+}
+
+.consent .labelRow {
+  font-weight: 500;
+}
+
+/* 现有激活摘要：紧凑的键值小表。 */
+.summary {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+  font-size: var(--type-aux-size);
+}
+
+.summary dt {
+  color: var(--text-3);
+}
+
+.summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 空名单引导：不放一个大按钮，只给一句可执行的下一步。 */
+.emptyHint {
+  padding: 10px 12px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: 10px;
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}

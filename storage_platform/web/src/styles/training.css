@@ -1,0 +1,197 @@
+/*
+ * 训练交付页：左侧数据表，右侧交付清单，单层卡片，不做卡片嵌套。
+ *
+ * 世界：macOS 平台原生。
+ * - 表格与筛选条沿用 tokens.css 的 table.list / 控件口径：表头 callout 档在凹陷底上，
+ *   行 hover 走 --row-hover，控件 5px 圆角。
+ * - 交付清单的统计值用 --type-large-title-size 档（与页面标题同级，不另造字号）。
+ * - 阻断提示是系统红 tint 成对色（tint 底 + 同色相文字），文字在自身 tint 上 ≥4.5:1。
+ *
+ * 断点契约（只有 640 / 900 两档）：
+ * - ≤900px：主网格改单列，筛选改两列。
+ * - ≤640px：页头改纵向堆叠，隐藏条件列并收窄列宽。
+ */
+
+/* ---- 页头 ---- */
+
+.training-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-6);
+  margin: 2px 0 16px;
+}
+.training-head h1 { margin: 0 0 2px; }
+.training-head .lede { margin: 0; }
+
+/* ---- 主网格 ---- */
+
+.training-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.training-list { padding: 0; overflow: hidden; min-width: 0; }
+
+/* ---- 筛选条 ---- */
+
+.training-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  background: var(--bg-sunken);
+}
+.training-filters .field { margin: 0; }
+
+/* ---- 数据表 ---- */
+
+.training-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.training-table th,
+.training-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  text-align: left;
+  vertical-align: middle;
+}
+.training-table th {
+  color: var(--text-2);
+  background: var(--bg-sunken);
+  font-size: var(--type-callout-size);
+  font-weight: 600;
+  line-height: var(--type-callout-lh);
+  letter-spacing: 0;
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
+}
+.training-table th:first-child,
+.training-table td:first-child { padding-right: 0; }
+.training-table th:nth-child(2) { width: 150px; }
+.training-table th:nth-child(3) { width: 170px; }
+.training-table th:nth-child(4) { width: auto; }
+.training-table th:nth-child(5) { width: 88px; }
+.training-table tbody tr:last-child td { border-bottom: 0; }
+
+@media (hover: hover) and (pointer: fine) {
+  .training-table tbody tr:hover { background: var(--row-hover); }
+}
+
+.training-check { width: 44px; }
+.training-id { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.training-id strong { font-size: var(--type-body-size); font-weight: 600; }
+.training-id span {
+  font-size: var(--type-callout-size);
+  color: var(--text-2);
+}
+.training-conditions {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.training-action { text-align: right; }
+.training-action button { white-space: nowrap; }
+.training-empty {
+  padding: 48px 16px !important;
+  color: var(--text-2);
+  text-align: center !important;
+}
+
+/* ---- 交付清单 ---- */
+
+.training-draft { padding: var(--space-4); min-width: 0; }
+.training-draft-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.training-draft-head h2 { margin: 0; }
+.training-draft-head span { display: block; margin-top: 1px; }
+.training-draft .field { margin-top: var(--space-3); }
+
+.training-count {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+.training-count strong {
+  font-family: var(--font-ui);
+  font-size: var(--type-large-title-size);
+  font-weight: var(--type-large-title-weight);
+  letter-spacing: var(--type-large-title-ls);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.training-split { margin-left: auto; }
+
+.training-members { margin-top: var(--space-3); }
+.training-members summary {
+  padding: 4px 0;
+  color: var(--text-2);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  cursor: pointer;
+}
+.training-members summary:hover { color: var(--text); }
+.training-member {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 7px 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+.training-member:last-child { border-bottom: 0; }
+.training-member button { margin-left: auto; }
+
+.training-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.training-frozen { margin-top: var(--space-2); }
+.training-frozen .field { margin-top: var(--space-3); }
+
+/* ---- 阻断提示 ---- */
+
+/* 系统红 tint：成对色，边框用同色相的 35% 混合，不再是"用 tint 底当边框"。 */
+.training-blockers {
+  margin: 0 0 var(--space-3);
+  padding: 10px 14px;
+  border: var(--hairline-width) solid color-mix(in srgb, var(--tint-red-fg) 35%, transparent);
+  border-radius: var(--radius-card);
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  list-style: none;
+}
+
+.training-blockers .muted,
+.training-blockers .mono {
+  color: inherit;
+}
+
+/* ---- 断点 ---- */
+
+@media (max-width: 900px) {
+  .training-grid { grid-template-columns: minmax(0, 1fr); }
+  .training-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 640px) {
+  .training-head { align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+  .training-table th:nth-child(4),
+  .training-table td:nth-child(4) { display: none; }
+  .training-table th:nth-child(3) { width: 130px; }
+  .training-table th,
+  .training-table td { padding: 8px 10px; }
+  .training-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

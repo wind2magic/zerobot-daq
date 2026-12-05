@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "run_id": "run-fixture-001",
+  "attempt_id": "attempt-001",
+  "snapshot_id": "snapshot-fixture-001",
+  "snapshot_sha256": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b",
+  "frozen_config_sha256": "49471b8df6f41cabd6ed7d9dafff5fec07e64001271263a123e8b9bc9de7c280",
+  "training_status": "succeeded",
+  "initialization": null,
+  "resume_from": null,
+  "gaps": [
+    {
+      "field": "actual_usage",
+      "reason": "NOT_RECORDED"
+    },
+    {
+      "field": "evaluation",
+      "reason": "NOT_RETURNED"
+    },
+    {
+      "field": "initialization",
+      "reason": "BASE_ASSET_NOT_RETURNED"
+    }
+  ]
+}

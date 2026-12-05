@@ -1,0 +1,332 @@
+[
+  {
+    "file": "native-facts.json",
+    "definition": "native_facts",
+    "valid": true
+  },
+  {
+    "file": "parser-registry.json",
+    "definition": "parser_registry",
+    "valid": true
+  },
+  {
+    "file": "relation-registry.json",
+    "definition": "relation_registry",
+    "valid": true
+  },
+  {
+    "file": "pack-records.json",
+    "definition": "pack_records",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/manifest.json",
+    "definition": "transfer_manifest",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/lineage-index.json",
+    "definition": "lineage_index",
+    "valid": true
+  },
+  {
+    "file": "usage-transfer/manifest.json",
+    "definition": "transfer_manifest",
+    "valid": true
+  },
+  {
+    "file": "usage-transfer/lineage-index.json",
+    "definition": "lineage_index",
+    "valid": true
+  },
+  {
+    "file": "robot-transfer/manifest.json",
+    "definition": "transfer_manifest",
+    "valid": true
+  },
+  {
+    "file": "robot-transfer/lineage-index.json",
+    "definition": "lineage_index",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/run-record.json",
+    "definition": "training_run",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/checkpoint.json",
+    "definition": "checkpoint",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/release.json",
+    "definition": "model_release",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/runtime.json",
+    "definition": "runtime_manifest",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/adaptation.json",
+    "definition": "model_adaptation",
+    "valid": true
+  },
+  {
+    "file": "usage-transfer/data-usage.json",
+    "definition": "data_usage",
+    "valid": true
+  },
+  {
+    "file": "robot-transfer/deployment.json",
+    "definition": "deployment_event",
+    "valid": true
+  },
+  {
+    "file": "robot-transfer/startup.json",
+    "definition": "runtime_event",
+    "valid": true
+  },
+  {
+    "file": "robot-transfer/episode.json",
+    "definition": "episode_summary",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/checkpoint-files.json",
+    "definition": "inventory",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/model-files.json",
+    "definition": "inventory",
+    "valid": true
+  },
+  {
+    "file": "basic-transfer/runtime-files.json",
+    "definition": "inventory",
+    "valid": true
+  },
+  {
+    "file": "import-create.json",
+    "definition": "import_create",
+    "valid": true
+  },
+  {
+    "file": "import-queued.json",
+    "definition": "import_task",
+    "valid": true
+  },
+  {
+    "file": "query-trace.json",
+    "definition": "query_create",
+    "valid": true
+  },
+  {
+    "file": "query-impact.json",
+    "definition": "query_create",
+    "valid": true
+  },
+  {
+    "file": "query-purge.json",
+    "definition": "task_action",
+    "valid": true
+  },
+  {
+    "file": "resolve-select.json",
+    "definition": "conflict_resolution",
+    "valid": true
+  },
+  {
+    "file": "resolve-reject-all.json",
+    "definition": "conflict_resolution",
+    "valid": true
+  },
+  {
+    "file": "backfill-create.json",
+    "definition": "backfill_create",
+    "valid": true
+  },
+  {
+    "file": "rebuild-create.json",
+    "definition": "rebuild_create",
+    "valid": true
+  },
+  {
+    "file": "feature-enable.json",
+    "definition": "feature_write",
+    "valid": true
+  },
+  {
+    "file": "revision-conflict.json",
+    "definition": "error_response",
+    "valid": true
+  },
+  {
+    "file": "tool-report.json",
+    "definition": "tool_report",
+    "valid": true
+  },
+  {
+    "file": "invalid-source-version.json",
+    "definition": "import_create",
+    "valid": false
+  },
+  {
+    "file": "invalid-path.json",
+    "definition": "import_create",
+    "valid": false
+  },
+  {
+    "file": "invalid-extra-field.json",
+    "definition": "import_create",
+    "valid": false
+  },
+  {
+    "file": "invalid-usage-cutoff.json",
+    "definition": "data_usage",
+    "valid": false
+  },
+  {
+    "file": "invalid-usage-version.json",
+    "definition": "data_usage",
+    "valid": false
+  },
+  {
+    "file": "invalid-task-counts.json",
+    "definition": "import_task",
+    "valid": false
+  },
+  {
+    "file": "invalid-loaded-record.json",
+    "definition": "runtime_event",
+    "valid": false
+  },
+  {
+    "file": "invalid-payload-version.json",
+    "definition": "training_run",
+    "valid": false
+  },
+  {
+    "file": "invalid-resolution.json",
+    "definition": "conflict_resolution",
+    "valid": false
+  },
+  {
+    "file": "invalid-extension-root.json",
+    "definition": "query_create",
+    "valid": false
+  },
+  {
+    "file": "query-before-usage.json",
+    "definition": "query_report",
+    "valid": true
+  },
+  {
+    "file": "query-after-usage.json",
+    "definition": "query_report",
+    "valid": true
+  },
+  {
+    "file": "query-export.json",
+    "definition": "query_export",
+    "valid": true
+  },
+  {
+    "file": "query-page.json",
+    "definition": "query_page",
+    "valid": true
+  },
+  {
+    "file": "impact-member.json",
+    "definition": "query_report",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_package.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_conversion.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_annotation.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_qc.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_review.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "native-adapters/platform_snapshot.json",
+    "definition": "native_fact",
+    "valid": true
+  },
+  {
+    "file": "invalid-native-link-order.json",
+    "definition": "native_fact",
+    "valid": false
+  },
+  {
+    "file": "invalid-native-gap-order.json",
+    "definition": "native_fact",
+    "valid": false
+  },
+  {
+    "file": "invalid-qc-index-digest.json",
+    "definition": "native_fact",
+    "valid": false
+  },
+  {
+    "file": "invalid-relation-scope.json",
+    "definition": "relation_assertion",
+    "valid": false
+  },
+  {
+    "file": "invalid-structural-role.json",
+    "definition": "relation_assertion",
+    "valid": false
+  },
+  {
+    "file": "invalid-admission-role.json",
+    "definition": "relation_assertion",
+    "valid": false
+  },
+  {
+    "file": "invalid-usage-role.json",
+    "definition": "relation_assertion",
+    "valid": false
+  },
+  {
+    "file": "lifecycle/version_deleted.json",
+    "definition": "native_lifecycle_receipt",
+    "valid": true
+  },
+  {
+    "file": "lifecycle/snapshot_disabled.json",
+    "definition": "native_lifecycle_receipt",
+    "valid": true
+  },
+  {
+    "file": "lifecycle/snapshot_purged.json",
+    "definition": "native_lifecycle_receipt",
+    "valid": true
+  },
+  {
+    "file": "watermark-out-of-range.json",
+    "definition": "error_response",
+    "valid": true
+  }
+]

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "storage-platform"
+version = "0.1.0"
+description = "采集数据存储平台：Python SDK（sp_client）与运维工具（sp_admin）"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    # sp-admin 血缘 check/pack 用 Draft 2020-12 校验契约：随包提供 Schema，运行时必需。
+    "jsonschema>=4.17",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pyOpenSSL>=23.2"]
+
+[project.scripts]
+sp-admin = "sp_admin.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+# 血缘契约随包携带（§15.1 不运行时下载）；与 docs 下的权威副本逐字节一致，
+# python/tests/test_lineage_distribution.py 负责校验一致性。
+[tool.setuptools.package-data]
+"sp_admin" = ["data/lineage-v1.schema.json", "data/parser-registry.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+addopts = "-q"

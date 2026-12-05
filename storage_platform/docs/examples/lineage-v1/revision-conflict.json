@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "lineage_revision_conflict",
+    "message": "记录已更新，请重新读取"
+  },
+  "details": {
+    "current_revision": 2
+  }
+}

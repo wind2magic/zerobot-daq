@@ -1,0 +1,425 @@
+/* ==========================================================================
+   登录页、项目选择页、顶栏账号区与首页图块。
+
+   世界：macOS 平台原生。
+   - 登录是"系统登录窗"形态：整屏材质底上居中一张窄卡（最宽 380px，与 macOS
+     账户面板同档），卡片是毛玻璃材质 + 12px 圆角 + --shadow-pop。
+   - 品牌区改系统无衬线（--font-ui），不再有展示衬线与全大写字距；标题只走字阶。
+   - 材质在 prefers-reduced-transparency 下降级为不透明 chrome 等效色。
+
+   断点契约：只有 640 / 720 / 900 三档。
+   - ≤900px：卡片贴住可视区宽度，品牌区按内容收高，表单在下。
+   - ≤720px：内边距收窄到 16px，卡片不再整屏高。
+   - ≤640px：陈述字降到 title3，卡片圆角收到 10px（贴边时更稳）。
+   动态契约：卡片入场只做 opacity + 6px 位移；按压反馈只动 transform；
+   prefers-reduced-motion 下去掉入场位移与 spinner 旋转。
+   ========================================================================== */
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---- 登录场景 ---- */
+
+/* 整屏：材质底（与顶栏同一块玻璃），卡片居中浮起。 */
+.login-scene {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 32px 24px;
+  background: var(--material);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+}
+
+/* macOS 登录窗：竖向窄卡，品牌在上，表单在下；居中而不是两栏。 */
+.login-card {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  /* 窄卡：380px 是 macOS 账户面板的常规宽度；视口更窄时贴边。 */
+  width: min(380px, 100%);
+  padding: var(--space-6) 24px 18px;
+  background: var(--material-raised);
+  -webkit-backdrop-filter: var(--material-blur);
+  backdrop-filter: var(--material-blur);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  box-shadow: var(--shadow-pop);
+  animation: rise-in var(--dur-enter) var(--ease-out);
+}
+
+/* 品牌区：居中一枚标记 + 一行字标，下方一条发丝线接到表单。 */
+.login-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding-bottom: var(--space-4);
+  margin-bottom: var(--space-4);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  text-align: center;
+}
+
+.login-mast {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 标记：纯色，无底色方块、无渐变、无投影（与侧栏品牌标记同一枚）。 */
+.login-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  color: var(--accent);
+}
+
+/* 品牌字走系统无衬线 + title2 档：不再单独造字号，也不加宽字距。 */
+.login-wordmark {
+  font-family: var(--font-ui);
+  font-size: var(--type-title2-size);
+  font-weight: var(--type-title2-weight);
+  letter-spacing: var(--type-title2-ls);
+  line-height: var(--type-title2-lh);
+  color: var(--text);
+}
+
+/* 陈述：title3 档、次级文字，居中一行；登录窗不承载营销大标题。 */
+.login-pitch {
+  margin: 0;
+  max-width: 100%;
+}
+
+.login-statement {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--type-title3-size);
+  font-weight: var(--type-title3-weight);
+  letter-spacing: var(--type-title3-ls);
+  line-height: var(--type-title3-lh);
+  color: var(--text-2);
+  text-wrap: balance;
+}
+
+.login-sheet {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  background: transparent;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  max-width: 100%;
+  margin: 0 auto;
+}
+
+.login-form-head {
+  margin-bottom: 2px;
+  text-align: center;
+}
+
+.login-form-head h1 {
+  margin: 0 0 4px;
+  text-wrap: balance;
+  font-family: var(--font-ui);
+  font-size: var(--type-title1-size);
+  font-weight: var(--type-title1-weight);
+  letter-spacing: var(--type-title1-ls);
+  line-height: var(--type-title1-lh);
+}
+
+.login-form-head .muted {
+  margin: 0;
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+}
+
+.login-form label {
+  gap: 6px;
+  font-size: var(--type-callout-size);
+  line-height: var(--type-callout-lh);
+  letter-spacing: 0;
+}
+
+/* 输入框：控件高 32px + 5px 圆角（macOS regular 控件）。 */
+.login-form input {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: 5px 10px;
+}
+
+.login-form button.primary {
+  width: 100%;
+  min-height: var(--control-h);
+  padding: 7px 16px;
+  font-size: var(--type-body-size);
+  font-weight: 500;
+  line-height: var(--type-body-lh);
+  border-radius: var(--radius-control);
+  /* 按压反馈：pointer-down 即时；只动 transform。 */
+  transition: transform var(--dur-press) var(--ease-press);
+}
+
+.login-form button.primary:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.login-form .row {
+  justify-content: flex-start;
+}
+
+.login-foot {
+  max-width: 100%;
+  margin: var(--space-3) auto 0;
+  color: var(--text-3);
+  font-size: var(--type-footnote-size);
+  line-height: var(--type-footnote-lh);
+  letter-spacing: var(--type-footnote-ls);
+  text-align: center;
+  text-wrap: pretty;
+}
+
+.endpoint-box {
+  border-top: var(--hairline-width) solid var(--hairline);
+  padding-top: var(--space-3);
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.endpoint-box .link {
+  align-self: flex-start;
+  color: var(--blue);
+  font-size: var(--type-callout-size);
+}
+
+/* 窄屏（≤900px）：卡片贴住可视区宽度。 */
+@media (max-width: 900px) {
+  .login-scene {
+    padding: 24px 16px;
+  }
+
+  .login-card {
+    max-width: 440px;
+  }
+}
+
+/* ≤720px：上下留白收窄，卡片按内容高度排。 */
+@media (max-width: 720px) {
+  .login-scene {
+    align-content: start;
+    padding: 16px 12px 32px;
+  }
+
+  .login-card {
+    max-width: 100%;
+    padding: var(--space-4) var(--space-4) var(--space-3);
+  }
+
+  .login-brand {
+    padding-bottom: var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+}
+
+/* ≤640px：占比更紧，圆角收一档，标题落 title1 紧凑口径。 */
+@media (max-width: 640px) {
+  .login-card {
+    border-radius: var(--radius-card);
+  }
+
+  .login-mark {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+/* ---- 登录中 spinner ---- */
+
+/* 反馈动效：常速旋转用 linear；颜色取当前按钮底上的前景色（--on-accent）。 */
+.spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  vertical-align: -2px;
+  margin-right: 6px;
+  border: 2px solid color-mix(in srgb, var(--on-accent) 35%, transparent);
+  border-top-color: var(--on-accent);
+  border-radius: var(--radius-pill);
+  animation: sp-spin 700ms linear infinite;
+}
+
+@keyframes sp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---- 顶栏账号与项目切换 ---- */
+
+.user-chip {
+  padding: 3px 10px;
+  min-height: var(--control-h-small);
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  border: var(--hairline-width) solid var(--hairline);
+  background: var(--material-card);
+  font-size: var(--type-callout-size);
+  font-weight: 500;
+  line-height: var(--type-callout-lh);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.project-switcher {
+  position: relative;
+}
+
+.project-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+/* 项目条目：菜单行的形态（5px 圆角、悬停换 --row-hover），不是一张张卡片。 */
+.project-list button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--type-callout-size);
+  text-align: left;
+  cursor: pointer;
+  /* 只动 transform；底色与边框即时切换。 */
+  transition: transform var(--dur-press) var(--ease-press);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .project-list button:hover {
+    background: var(--row-hover);
+  }
+}
+
+/* 当前项目：中性填充 + 加粗（菜单里的"已选中行"，不用强调实底）。 */
+.project-list button[aria-current="true"],
+.project-list button.active {
+  background: var(--accent-tint);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.project-name {
+  font-weight: 600;
+}
+
+.project-list .muted {
+  font-size: var(--type-footnote-size);
+  line-height: var(--type-footnote-lh);
+}
+
+.topbar-error {
+  margin: 10px auto 0;
+  width: min(1080px, calc(100% - 32px));
+}
+
+/* ---- 首页图块：功能入口图标 ---- */
+
+/* 图标底：8px 圆角 + 系统色 tint（与状态胶囊同一对色）。 */
+.entry-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  margin-bottom: 2px;
+}
+
+.entry-icon.blue { background: var(--tint-blue-bg); color: var(--tint-blue-fg); }
+.entry-icon.green { background: var(--tint-green-bg); color: var(--tint-green-fg); }
+.entry-icon.orange { background: var(--tint-orange-bg); color: var(--tint-orange-fg); }
+.entry-icon.gray { background: var(--tint-gray-bg); color: var(--tint-gray-fg); }
+
+/* ---- 可访问性伴随交付 ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  .login-card {
+    /* 保留出现（透明度），去掉位移与入场动画 */
+    animation: none;
+  }
+
+  /* spinner 退回静止圆环：等待语义由按钮文案"登录中…"承担。 */
+  .spinner {
+    animation: none;
+  }
+}
+
+@keyframes fade-in-only {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 减弱透明度：登录底与卡片都换成不透明等效色，去掉全部 backdrop-filter。 */
+@media (prefers-reduced-transparency: reduce) {
+  .login-scene {
+    background: var(--material-chrome);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .login-card {
+    background: var(--material-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* ---- 项目选择页 ---- */
+
+/* 复用 card 材质；列表限宽避免单条项目被拉成整行横幅。顶栏下拉同用 .project-list。 */
+.picker-card {
+  max-width: 640px;
+}
+
+.picker-card h2 {
+  margin-top: 0;
+}
+/* 粗指针（手机/平板）：主按钮与输入框提到触控档高度，可点区域满足 44px 设计目标。
+   精确指针设备保持 32px 的桌面密度，不因触控而变胖。 */
+@media (pointer: coarse) {
+  .login-form button.primary,
+  .login-form input {
+    min-height: var(--control-h-touch);
+  }
+}

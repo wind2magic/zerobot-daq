@@ -1,0 +1,54 @@
+# nginx 反向代理样例：Web UI(dist) 与 API 同源，避免跨域（SP-CLIENT-ARCH-001 §8）。
+# UI 静态文件由本机 nginx 直接服务；/v1、/health 反代到 C++ 服务。
+
+server {
+    listen 443 ssl;
+    server_name storage.example.com;
+
+    # TLS 在代理层终结；到后端的跳转可走回环明文或再次 TLS。
+    ssl_certificate     /etc/sp/tls/server.crt;
+    ssl_certificate_key /etc/sp/tls/server.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # 安全响应头（纵深防御）：与 src/http/server.cpp 保持一致。
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+
+    # 大分片上传：与 PART_SIZE/请求体上限匹配（服务端流式接收，不缓存整包）。
+    client_max_body_size 128m;
+    proxy_request_buffering off;
+
+    # API 同源反代。
+    location /v1/ {
+        proxy_pass         http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header   Host $host;
+        # X-Forwarded-For 只被服务端在 TRUSTED_PROXIES 内的对端采信：同机部署时
+        # 后端需要 TRUSTED_PROXIES=127.0.0.1，否则登录限流的 IP 维度会把所有
+        # 客户端并成 127.0.0.1 一个桶（详见 docs/distributed-operations.md §3）。
+        proxy_set_header   X-Forwarded-For $remote_addr;
+        proxy_read_timeout 900s;   # 与 RECEIVE_TIMEOUT_SECONDS 匹配
+        proxy_send_timeout 900s;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:8080;
+        access_log off;
+    }
+
+    # Web UI 静态资源。
+    root /var/www/storage-ui;
+    index index.html;
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+
+server {
+    listen 80;
+    server_name storage.example.com;
+    return 301 https://$host$request_uri;
+}

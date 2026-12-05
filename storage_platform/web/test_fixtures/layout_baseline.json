@@ -1,0 +1,3689 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-02T13:48:28.753Z",
+  "generated_by": "web/smoke_visual_layout.mjs --update",
+  "tolerance_px": 1,
+  "note": "像素坐标与字体渲染绑定；换机器/字体或有意的布局调整后用 --update 重录。",
+  "states": {
+    "packages@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "lede": {
+          "x": 16,
+          "y": 116,
+          "w": 358,
+          "h": 38
+        },
+        "filters": {
+          "x": 32,
+          "y": 219,
+          "w": 326,
+          "h": 327
+        },
+        "seg": {
+          "x": 32,
+          "y": 592,
+          "w": 326,
+          "h": 54
+        },
+        "table-scroll": {
+          "x": 16,
+          "y": 780,
+          "w": 358,
+          "h": 275
+        },
+        "table": {
+          "x": 16,
+          "y": 780,
+          "w": 358,
+          "h": 275
+        },
+        "row1": {
+          "x": 16,
+          "y": 824,
+          "w": 358,
+          "h": 231
+        },
+        "cell-ver-match": {
+          "x": 208,
+          "y": 824,
+          "w": 82,
+          "h": 231
+        },
+        "cell-actions": {
+          "x": 290,
+          "y": 824,
+          "w": 84,
+          "h": 231
+        },
+        "pager": {
+          "x": 16,
+          "y": 1067,
+          "w": 358,
+          "h": 71
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-check",
+            "visible": true,
+            "width": 60
+          },
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-type",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-ver-match",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-ver-latest",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-device",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-task",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-time",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-tags",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-published",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 84
+          }
+        ],
+        "scroll": {
+          "clientWidth": 358,
+          "scrollWidth": 358,
+          "rect": {
+            "x": 16,
+            "y": 780,
+            "w": 358,
+            "h": 275
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 84,
+          "height": 231,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1194
+      }
+    },
+    "packages@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "lede": {
+          "x": 20,
+          "y": 117,
+          "w": 447,
+          "h": 38
+        },
+        "filters": {
+          "x": 41,
+          "y": 224,
+          "w": 638,
+          "h": 118
+        },
+        "seg": {
+          "x": 41,
+          "y": 396,
+          "w": 445,
+          "h": 35
+        },
+        "table-scroll": {
+          "x": 20,
+          "y": 539,
+          "w": 680,
+          "h": 179
+        },
+        "table": {
+          "x": 20,
+          "y": 539,
+          "w": 680,
+          "h": 179
+        },
+        "row1": {
+          "x": 20,
+          "y": 575,
+          "w": 680,
+          "h": 143
+        },
+        "cell-ver-match": {
+          "x": 322,
+          "y": 575,
+          "w": 82,
+          "h": 143
+        },
+        "cell-actions": {
+          "x": 600,
+          "y": 575,
+          "w": 100,
+          "h": 143
+        },
+        "pager": {
+          "x": 20,
+          "y": 730,
+          "w": 680,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-check",
+            "visible": true,
+            "width": 44
+          },
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 258
+          },
+          {
+            "cls": "col-type",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-ver-match",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-ver-latest",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-device",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-task",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-time",
+            "visible": true,
+            "width": 196
+          },
+          {
+            "cls": "col-tags",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-published",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 100
+          }
+        ],
+        "scroll": {
+          "clientWidth": 680,
+          "scrollWidth": 680,
+          "rect": {
+            "x": 20,
+            "y": 539,
+            "w": 680,
+            "h": 179
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 100,
+          "height": 143,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "packages@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "filters": {
+          "x": 261,
+          "y": 223,
+          "w": 722,
+          "h": 95
+        },
+        "seg": {
+          "x": 261,
+          "y": 372,
+          "w": 445,
+          "h": 35
+        },
+        "table-scroll": {
+          "x": 240,
+          "y": 515,
+          "w": 764,
+          "h": 162
+        },
+        "table": {
+          "x": 240,
+          "y": 515,
+          "w": 764,
+          "h": 162
+        },
+        "row1": {
+          "x": 240,
+          "y": 551,
+          "w": 764,
+          "h": 126
+        },
+        "cell-ver-match": {
+          "x": 626,
+          "y": 551,
+          "w": 82,
+          "h": 126
+        },
+        "cell-actions": {
+          "x": 904,
+          "y": 551,
+          "w": 100,
+          "h": 126
+        },
+        "pager": {
+          "x": 240,
+          "y": 689,
+          "w": 764,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-check",
+            "visible": true,
+            "width": 44
+          },
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 342
+          },
+          {
+            "cls": "col-type",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-ver-match",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-ver-latest",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-device",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-task",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-time",
+            "visible": true,
+            "width": 196
+          },
+          {
+            "cls": "col-tags",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-published",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 100
+          }
+        ],
+        "scroll": {
+          "clientWidth": 764,
+          "scrollWidth": 764,
+          "rect": {
+            "x": 240,
+            "y": 515,
+            "w": 764,
+            "h": 162
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 100,
+          "height": 126,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "packages@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "filters": {
+          "x": 261,
+          "y": 223,
+          "w": 1138,
+          "h": 55
+        },
+        "seg": {
+          "x": 261,
+          "y": 332,
+          "w": 445,
+          "h": 35
+        },
+        "table-scroll": {
+          "x": 240,
+          "y": 475,
+          "w": 1180,
+          "h": 127
+        },
+        "table": {
+          "x": 240,
+          "y": 475,
+          "w": 1180,
+          "h": 127
+        },
+        "row1": {
+          "x": 240,
+          "y": 511,
+          "w": 1180,
+          "h": 90
+        },
+        "cell-ver-match": {
+          "x": 540,
+          "y": 511,
+          "w": 82,
+          "h": 90
+        },
+        "cell-actions": {
+          "x": 1320,
+          "y": 511,
+          "w": 100,
+          "h": 90
+        },
+        "pager": {
+          "x": 240,
+          "y": 614,
+          "w": 1180,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-check",
+            "visible": true,
+            "width": 44
+          },
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 160
+          },
+          {
+            "cls": "col-type",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-ver-match",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-ver-latest",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 64
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-time",
+            "visible": true,
+            "width": 196
+          },
+          {
+            "cls": "col-tags",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-published",
+            "visible": true,
+            "width": 196
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 100
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1180,
+          "scrollWidth": 1180,
+          "rect": {
+            "x": 240,
+            "y": 475,
+            "w": 1180,
+            "h": 127
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 100,
+          "height": 90,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "package-detail@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 29
+        },
+        "timeline": {
+          "x": 32,
+          "y": 221,
+          "w": 326,
+          "h": 939
+        },
+        "timeline-head": {
+          "x": 47,
+          "y": 232,
+          "w": 296,
+          "h": 152
+        },
+        "version-button": {
+          "x": 47,
+          "y": 232,
+          "w": 15,
+          "h": 44
+        },
+        "annotation-entry": {
+          "x": 47,
+          "y": 390,
+          "w": 296,
+          "h": 180
+        },
+        "version-body": {
+          "x": 47,
+          "y": 588,
+          "w": 296,
+          "h": 425
+        },
+        "manifest-table": {
+          "x": 47,
+          "y": 652,
+          "w": 296,
+          "h": 361
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "",
+            "visible": true,
+            "width": 61
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 46
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 43
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 84
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 62
+          }
+        ],
+        "scroll": {
+          "clientWidth": 296,
+          "scrollWidth": 296,
+          "rect": {
+            "x": 47,
+            "y": 588,
+            "w": 296,
+            "h": 425
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1513
+      }
+    },
+    "package-detail@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 33
+        },
+        "timeline": {
+          "x": 41,
+          "y": 206,
+          "w": 638,
+          "h": 545
+        },
+        "timeline-head": {
+          "x": 56,
+          "y": 217,
+          "w": 608,
+          "h": 74
+        },
+        "version-button": {
+          "x": 56,
+          "y": 223,
+          "w": 15,
+          "h": 19
+        },
+        "annotation-entry": {
+          "x": 56,
+          "y": 297,
+          "w": 608,
+          "h": 97
+        },
+        "version-body": {
+          "x": 56,
+          "y": 412,
+          "w": 608,
+          "h": 258
+        },
+        "manifest-table": {
+          "x": 56,
+          "y": 457,
+          "w": 608,
+          "h": 213
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "",
+            "visible": true,
+            "width": 199
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 81
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 63
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 187
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 77
+          }
+        ],
+        "scroll": {
+          "clientWidth": 608,
+          "scrollWidth": 608,
+          "rect": {
+            "x": 56,
+            "y": 412,
+            "w": 608,
+            "h": 258
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 1075
+      }
+    },
+    "package-detail@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 33
+        },
+        "timeline": {
+          "x": 261,
+          "y": 205,
+          "w": 722,
+          "h": 466
+        },
+        "timeline-head": {
+          "x": 276,
+          "y": 216,
+          "w": 692,
+          "h": 32
+        },
+        "version-button": {
+          "x": 276,
+          "y": 222,
+          "w": 15,
+          "h": 19
+        },
+        "annotation-entry": {
+          "x": 276,
+          "y": 254,
+          "w": 692,
+          "h": 97
+        },
+        "version-body": {
+          "x": 276,
+          "y": 369,
+          "w": 692,
+          "h": 221
+        },
+        "manifest-table": {
+          "x": 276,
+          "y": 414,
+          "w": 692,
+          "h": 176
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "",
+            "visible": true,
+            "width": 239
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 90
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 67
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 217
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 80
+          }
+        ],
+        "scroll": {
+          "clientWidth": 692,
+          "scrollWidth": 692,
+          "rect": {
+            "x": 276,
+            "y": 369,
+            "w": 692,
+            "h": 221
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 995
+      }
+    },
+    "package-detail@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 33
+        },
+        "timeline": {
+          "x": 261,
+          "y": 205,
+          "w": 1138,
+          "h": 429
+        },
+        "timeline-head": {
+          "x": 276,
+          "y": 216,
+          "w": 1108,
+          "h": 32
+        },
+        "version-button": {
+          "x": 276,
+          "y": 222,
+          "w": 15,
+          "h": 19
+        },
+        "annotation-entry": {
+          "x": 276,
+          "y": 254,
+          "w": 1108,
+          "h": 97
+        },
+        "version-body": {
+          "x": 276,
+          "y": 369,
+          "w": 1108,
+          "h": 184
+        },
+        "manifest-table": {
+          "x": 276,
+          "y": 414,
+          "w": 1108,
+          "h": 139
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "",
+            "visible": true,
+            "width": 384
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 143
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 107
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 347
+          },
+          {
+            "cls": "",
+            "visible": true,
+            "width": 127
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1108,
+          "scrollWidth": 1108,
+          "rect": {
+            "x": 276,
+            "y": 369,
+            "w": 1108,
+            "h": 184
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 939
+      }
+    },
+    "annotation-entry@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "lede": {
+          "x": 16,
+          "y": 116,
+          "w": 358,
+          "h": 38
+        },
+        "card": {
+          "x": 16,
+          "y": 216,
+          "w": 358,
+          "h": 332
+        },
+        "table": {
+          "x": 32,
+          "y": 231,
+          "w": 326,
+          "h": 302
+        },
+        "row1": {
+          "x": 32,
+          "y": 263,
+          "w": 326,
+          "h": 270
+        },
+        "cell-actions": {
+          "x": 275,
+          "y": 263,
+          "w": 83,
+          "h": 270
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 53
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 64
+          },
+          {
+            "cls": "col-device",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-task",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-capability",
+            "visible": true,
+            "width": 126
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 83
+          }
+        ],
+        "scroll": {
+          "clientWidth": 356,
+          "scrollWidth": 356,
+          "rect": {
+            "x": 16,
+            "y": 216,
+            "w": 358,
+            "h": 332
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 83,
+          "height": 270,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "annotation-entry@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "lede": {
+          "x": 20,
+          "y": 117,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 20,
+          "y": 205,
+          "w": 680,
+          "h": 340
+        },
+        "table": {
+          "x": 41,
+          "y": 224,
+          "w": 638,
+          "h": 302
+        },
+        "row1": {
+          "x": 41,
+          "y": 256,
+          "w": 638,
+          "h": 270
+        },
+        "cell-actions": {
+          "x": 587,
+          "y": 256,
+          "w": 92,
+          "h": 270
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 59
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 85
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 112
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 112
+          },
+          {
+            "cls": "col-capability",
+            "visible": true,
+            "width": 178
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 92
+          }
+        ],
+        "scroll": {
+          "clientWidth": 678,
+          "scrollWidth": 678,
+          "rect": {
+            "x": 20,
+            "y": 205,
+            "w": 680,
+            "h": 340
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 92,
+          "height": 270,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "annotation-entry@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 764,
+          "h": 340
+        },
+        "table": {
+          "x": 261,
+          "y": 223,
+          "w": 722,
+          "h": 302
+        },
+        "row1": {
+          "x": 261,
+          "y": 255,
+          "w": 722,
+          "h": 270
+        },
+        "cell-actions": {
+          "x": 887,
+          "y": 255,
+          "w": 96,
+          "h": 270
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 59
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 131
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 131
+          },
+          {
+            "cls": "col-capability",
+            "visible": true,
+            "width": 209
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 96
+          }
+        ],
+        "scroll": {
+          "clientWidth": 762,
+          "scrollWidth": 762,
+          "rect": {
+            "x": 240,
+            "y": 204,
+            "w": 764,
+            "h": 340
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 96,
+          "height": 270,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "annotation-entry@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 1180,
+          "h": 143
+        },
+        "table": {
+          "x": 261,
+          "y": 223,
+          "w": 1138,
+          "h": 105
+        },
+        "row1": {
+          "x": 261,
+          "y": 255,
+          "w": 1138,
+          "h": 73
+        },
+        "cell-actions": {
+          "x": 1303,
+          "y": 255,
+          "w": 96,
+          "h": 73
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 472
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-capability",
+            "visible": true,
+            "width": 210
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 96
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1178,
+          "scrollWidth": 1178,
+          "rect": {
+            "x": 240,
+            "y": 204,
+            "w": 1180,
+            "h": 143
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 96,
+          "height": 73,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "review-queue@390x844": {
+      "elements": {
+        "wb-bar": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 127
+        },
+        "h1": {
+          "x": 16,
+          "y": 123,
+          "w": 358,
+          "h": 27
+        },
+        "viewport": {
+          "x": 16,
+          "y": 398,
+          "w": 358,
+          "h": 240
+        },
+        "table": {
+          "x": 16,
+          "y": 398,
+          "w": 358,
+          "h": 240
+        },
+        "row1": {
+          "x": 16,
+          "y": 430,
+          "w": 358,
+          "h": 104
+        },
+        "cell-actions": {
+          "x": 270,
+          "y": 430,
+          "w": 104,
+          "h": 104
+        },
+        "pager": {
+          "x": 16,
+          "y": 638,
+          "w": 358,
+          "h": 44
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-priority",
+            "visible": true,
+            "width": 64
+          },
+          {
+            "cls": "col-decision",
+            "visible": true,
+            "width": 72
+          },
+          {
+            "cls": "col-episode",
+            "visible": true,
+            "width": 59
+          },
+          {
+            "cls": "col-score",
+            "visible": true,
+            "width": 59
+          },
+          {
+            "cls": "col-published",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-review-seq",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-holder",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 104
+          }
+        ],
+        "scroll": {
+          "clientWidth": 358,
+          "scrollWidth": 358,
+          "rect": {
+            "x": 16,
+            "y": 398,
+            "w": 358,
+            "h": 240
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 104,
+          "height": 104,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "review-queue@720x900": {
+      "elements": {
+        "wb-bar": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 95
+        },
+        "h1": {
+          "x": 20,
+          "y": 94,
+          "w": 680,
+          "h": 32
+        },
+        "viewport": {
+          "x": 20,
+          "y": 331,
+          "w": 680,
+          "h": 136
+        },
+        "table": {
+          "x": 20,
+          "y": 331,
+          "w": 680,
+          "h": 136
+        },
+        "row1": {
+          "x": 20,
+          "y": 363,
+          "w": 680,
+          "h": 52
+        },
+        "cell-actions": {
+          "x": 580,
+          "y": 363,
+          "w": 120,
+          "h": 52
+        },
+        "pager": {
+          "x": 20,
+          "y": 467,
+          "w": 680,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-priority",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-decision",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-episode",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-score",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-published",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-review-seq",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-holder",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 120
+          }
+        ],
+        "scroll": {
+          "clientWidth": 680,
+          "scrollWidth": 680,
+          "rect": {
+            "x": 20,
+            "y": 331,
+            "w": 680,
+            "h": 136
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 120,
+          "height": 52,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "review-queue@1024x800": {
+      "elements": {
+        "wb-bar": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 95
+        },
+        "h1": {
+          "x": 240,
+          "y": 93,
+          "w": 764,
+          "h": 32
+        },
+        "viewport": {
+          "x": 240,
+          "y": 311,
+          "w": 764,
+          "h": 136
+        },
+        "table": {
+          "x": 240,
+          "y": 311,
+          "w": 764,
+          "h": 136
+        },
+        "row1": {
+          "x": 240,
+          "y": 343,
+          "w": 764,
+          "h": 52
+        },
+        "cell-actions": {
+          "x": 884,
+          "y": 343,
+          "w": 120,
+          "h": 52
+        },
+        "pager": {
+          "x": 240,
+          "y": 447,
+          "w": 764,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-priority",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-decision",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-episode",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-score",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-published",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-review-seq",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-holder",
+            "visible": true,
+            "width": 92
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 120
+          }
+        ],
+        "scroll": {
+          "clientWidth": 764,
+          "scrollWidth": 764,
+          "rect": {
+            "x": 240,
+            "y": 311,
+            "w": 764,
+            "h": 136
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 120,
+          "height": 52,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "review-queue@1440x900": {
+      "elements": {
+        "wb-bar": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 95
+        },
+        "h1": {
+          "x": 240,
+          "y": 93,
+          "w": 1180,
+          "h": 32
+        },
+        "viewport": {
+          "x": 240,
+          "y": 311,
+          "w": 1180,
+          "h": 136
+        },
+        "table": {
+          "x": 240,
+          "y": 311,
+          "w": 1180,
+          "h": 136
+        },
+        "row1": {
+          "x": 240,
+          "y": 343,
+          "w": 1180,
+          "h": 52
+        },
+        "cell-actions": {
+          "x": 1300,
+          "y": 343,
+          "w": 120,
+          "h": 52
+        },
+        "pager": {
+          "x": 240,
+          "y": 447,
+          "w": 1180,
+          "h": 32
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-priority",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-decision",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-episode",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-score",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-published",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-review-seq",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-holder",
+            "visible": true,
+            "width": 151
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 120
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1180,
+          "scrollWidth": 1180,
+          "rect": {
+            "x": 240,
+            "y": 311,
+            "w": 1180,
+            "h": 136
+          }
+        },
+        "actions": {
+          "visible": true,
+          "width": 120,
+          "height": 52,
+          "reason": ""
+        }
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "home@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "lede": {
+          "x": 16,
+          "y": 110,
+          "w": 358,
+          "h": 38
+        },
+        "stats": {
+          "x": 16,
+          "y": 222,
+          "w": 358,
+          "h": 223
+        },
+        "stat1": {
+          "x": 16,
+          "y": 222,
+          "w": 173,
+          "h": 114
+        },
+        "entries": {
+          "x": 32,
+          "y": 508,
+          "w": 326,
+          "h": 1403
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1999
+      }
+    },
+    "home@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 519,
+          "h": 32
+        },
+        "lede": {
+          "x": 20,
+          "y": 111,
+          "w": 519,
+          "h": 38
+        },
+        "stats": {
+          "x": 20,
+          "y": 211,
+          "w": 680,
+          "h": 276
+        },
+        "stat1": {
+          "x": 20,
+          "y": 211,
+          "w": 334,
+          "h": 132
+        },
+        "entries": {
+          "x": 41,
+          "y": 554,
+          "w": 638,
+          "h": 696
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 1348
+      }
+    },
+    "home@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 519,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 110,
+          "w": 519,
+          "h": 38
+        },
+        "stats": {
+          "x": 240,
+          "y": 166,
+          "w": 764,
+          "h": 132
+        },
+        "stat1": {
+          "x": 240,
+          "y": 166,
+          "w": 182,
+          "h": 132
+        },
+        "entries": {
+          "x": 261,
+          "y": 365,
+          "w": 722,
+          "h": 696
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 1159
+      }
+    },
+    "home@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 519,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 110,
+          "w": 519,
+          "h": 38
+        },
+        "stats": {
+          "x": 240,
+          "y": 166,
+          "w": 1180,
+          "h": 132
+        },
+        "stat1": {
+          "x": 240,
+          "y": 166,
+          "w": 286,
+          "h": 132
+        },
+        "entries": {
+          "x": 261,
+          "y": 365,
+          "w": 1138,
+          "h": 380
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "login@390x844": {
+      "elements": {
+        "card": {
+          "x": 12,
+          "y": 16,
+          "w": 366,
+          "h": 538
+        },
+        "form": {
+          "x": 29,
+          "y": 178,
+          "w": 332,
+          "h": 336
+        },
+        "title": {
+          "x": 29,
+          "y": 178,
+          "w": 332,
+          "h": 28
+        },
+        "submit": {
+          "x": 29,
+          "y": 399,
+          "w": 332,
+          "h": 44
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "login@720x900": {
+      "elements": {
+        "card": {
+          "x": 170,
+          "y": 16,
+          "w": 380,
+          "h": 486
+        },
+        "form": {
+          "x": 187,
+          "y": 186,
+          "w": 346,
+          "h": 277
+        },
+        "title": {
+          "x": 187,
+          "y": 186,
+          "w": 346,
+          "h": 28
+        },
+        "submit": {
+          "x": 187,
+          "y": 383,
+          "w": 346,
+          "h": 35
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "login@1024x800": {
+      "elements": {
+        "card": {
+          "x": 322,
+          "y": 146,
+          "w": 380,
+          "h": 508
+        },
+        "form": {
+          "x": 347,
+          "y": 332,
+          "w": 330,
+          "h": 277
+        },
+        "title": {
+          "x": 347,
+          "y": 332,
+          "w": 330,
+          "h": 28
+        },
+        "submit": {
+          "x": 347,
+          "y": 529,
+          "w": 330,
+          "h": 35
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "login@1440x900": {
+      "elements": {
+        "card": {
+          "x": 530,
+          "y": 196,
+          "w": 380,
+          "h": 508
+        },
+        "form": {
+          "x": 555,
+          "y": 382,
+          "w": 330,
+          "h": 277
+        },
+        "title": {
+          "x": 555,
+          "y": 382,
+          "w": 330,
+          "h": 28
+        },
+        "submit": {
+          "x": 555,
+          "y": 579,
+          "w": 330,
+          "h": 35
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "new-package@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 193,
+          "w": 358,
+          "h": 181
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1413
+      }
+    },
+    "new-package@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 193,
+          "w": 680,
+          "h": 158
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 1100
+      }
+    },
+    "new-package@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 192,
+          "w": 764,
+          "h": 139
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 1000
+      }
+    },
+    "new-package@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 192,
+          "w": 1180,
+          "h": 139
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 1000
+      }
+    },
+    "transfers@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 153,
+          "w": 358,
+          "h": 108
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 942
+      }
+    },
+    "transfers@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 154,
+          "w": 680,
+          "h": 116
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 1085
+      }
+    },
+    "transfers@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 153,
+          "w": 764,
+          "h": 116
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 1002
+      }
+    },
+    "transfers@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 153,
+          "w": 1180,
+          "h": 116
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "conversions@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 172,
+          "w": 358,
+          "h": 621
+        },
+        "table-scroll": {
+          "x": 32,
+          "y": 950,
+          "w": 326,
+          "h": 160
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 72
+          },
+          {
+            "cls": "col-state",
+            "visible": true,
+            "width": 80
+          },
+          {
+            "cls": "col-progress",
+            "visible": true,
+            "width": 88
+          },
+          {
+            "cls": "col-input",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-output",
+            "visible": true,
+            "width": 112
+          },
+          {
+            "cls": "col-error",
+            "visible": true,
+            "width": 188
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 80
+          }
+        ],
+        "scroll": {
+          "clientWidth": 326,
+          "scrollWidth": 620,
+          "rect": {
+            "x": 32,
+            "y": 950,
+            "w": 326,
+            "h": 160
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1197
+      }
+    },
+    "conversions@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 173,
+          "w": 680,
+          "h": 469
+        },
+        "table-scroll": {
+          "x": 41,
+          "y": 748,
+          "w": 638,
+          "h": 148
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 104
+          },
+          {
+            "cls": "col-state",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-progress",
+            "visible": true,
+            "width": 108
+          },
+          {
+            "cls": "col-input",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-output",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-error",
+            "visible": true,
+            "width": 0
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 96
+          }
+        ],
+        "scroll": {
+          "clientWidth": 638,
+          "scrollWidth": 668,
+          "rect": {
+            "x": 41,
+            "y": 748,
+            "w": 638,
+            "h": 148
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 995
+      }
+    },
+    "conversions@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 172,
+          "w": 764,
+          "h": 450
+        },
+        "table-scroll": {
+          "x": 261,
+          "y": 729,
+          "w": 722,
+          "h": 148
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 104
+          },
+          {
+            "cls": "col-state",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-progress",
+            "visible": true,
+            "width": 108
+          },
+          {
+            "cls": "col-input",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-output",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-error",
+            "visible": true,
+            "width": 54
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 96
+          }
+        ],
+        "scroll": {
+          "clientWidth": 722,
+          "scrollWidth": 722,
+          "rect": {
+            "x": 261,
+            "y": 729,
+            "w": 722,
+            "h": 148
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 975
+      }
+    },
+    "conversions@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 172,
+          "w": 1180,
+          "h": 386
+        },
+        "table-scroll": {
+          "x": 261,
+          "y": 665,
+          "w": 1138,
+          "h": 148
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 104
+          },
+          {
+            "cls": "col-state",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-progress",
+            "visible": true,
+            "width": 108
+          },
+          {
+            "cls": "col-input",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-output",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-error",
+            "visible": true,
+            "width": 470
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 96
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1138,
+          "scrollWidth": 1138,
+          "rect": {
+            "x": 261,
+            "y": 665,
+            "w": 1138,
+            "h": 148
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 911
+      }
+    },
+    "training@390x844": {
+      "elements": {
+        "h1": {
+          "x": 32,
+          "y": 94,
+          "w": 326,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 69
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "training@720x900": {
+      "elements": {
+        "h1": {
+          "x": 41,
+          "y": 94,
+          "w": 638,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 82
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "training@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 261,
+          "y": 93,
+          "w": 722,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 82
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "training@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 261,
+          "y": 93,
+          "w": 1138,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 82
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "users@390x844": {
+      "elements": {
+        "h1": {
+          "x": 32,
+          "y": 94,
+          "w": 326,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 104
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "users@720x900": {
+      "elements": {
+        "h1": {
+          "x": 41,
+          "y": 94,
+          "w": 638,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 117
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "users@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 261,
+          "y": 93,
+          "w": 722,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 117
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "users@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 261,
+          "y": 93,
+          "w": 1138,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 117
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "status@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 216,
+          "w": 358,
+          "h": 144
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "status@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 186,
+          "w": 680,
+          "h": 152
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "status@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 185,
+          "w": 764,
+          "h": 152
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "status@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 185,
+          "w": 1180,
+          "h": 152
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "annotation-workbench@390x844": {
+      "elements": {
+        "workbench": {
+          "x": 16,
+          "y": 73,
+          "w": 358,
+          "h": 953
+        },
+        "grid": {
+          "x": 16,
+          "y": 73,
+          "w": 358,
+          "h": 953
+        },
+        "left": {
+          "x": 16,
+          "y": 224,
+          "w": 358,
+          "h": 626
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 1038
+      }
+    },
+    "annotation-workbench@720x900": {
+      "elements": {
+        "workbench": {
+          "x": 16,
+          "y": 65,
+          "w": 688,
+          "h": 683
+        },
+        "grid": {
+          "x": 16,
+          "y": 65,
+          "w": 688,
+          "h": 683
+        },
+        "left": {
+          "x": 16,
+          "y": 121,
+          "w": 688,
+          "h": 462
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "annotation-workbench@1024x800": {
+      "elements": {
+        "workbench": {
+          "x": 236,
+          "y": 64,
+          "w": 772,
+          "h": 813
+        },
+        "grid": {
+          "x": 236,
+          "y": 64,
+          "w": 772,
+          "h": 813
+        },
+        "left": {
+          "x": 236,
+          "y": 120,
+          "w": 772,
+          "h": 592
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 889
+      }
+    },
+    "annotation-workbench@1440x900": {
+      "elements": {
+        "workbench": {
+          "x": 236,
+          "y": 64,
+          "w": 1188,
+          "h": 804
+        },
+        "grid": {
+          "x": 236,
+          "y": 64,
+          "w": 1188,
+          "h": 804
+        },
+        "left": {
+          "x": 236,
+          "y": 64,
+          "w": 832,
+          "h": 804
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "review-entry@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "card": {
+          "x": 16,
+          "y": 216,
+          "w": 358,
+          "h": 509
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "review-entry@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "card": {
+          "x": 20,
+          "y": 205,
+          "w": 680,
+          "h": 320
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "review-entry@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 764,
+          "h": 212
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "review-entry@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 1180,
+          "h": 177
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "review-workbench@390x844": {
+      "elements": {
+        "console": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 507
+        },
+        "bar": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 171
+        },
+        "side": {
+          "x": 16,
+          "y": 264,
+          "w": 358,
+          "h": 320
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "review-workbench@720x900": {
+      "elements": {
+        "console": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 442
+        },
+        "bar": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 106
+        },
+        "side": {
+          "x": 20,
+          "y": 195,
+          "w": 680,
+          "h": 320
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "review-workbench@1024x800": {
+      "elements": {
+        "console": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 704
+        },
+        "bar": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 75
+        },
+        "side": {
+          "x": 644,
+          "y": 155,
+          "w": 360,
+          "h": 621
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 840
+      }
+    },
+    "review-workbench@1440x900": {
+      "elements": {
+        "console": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 804
+        },
+        "bar": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 75
+        },
+        "side": {
+          "x": 1060,
+          "y": 155,
+          "w": 360,
+          "h": 721
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 940
+      }
+    },
+    "sampling-entry@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 79,
+          "w": 358,
+          "h": 27
+        },
+        "lede": {
+          "x": 16,
+          "y": 116,
+          "w": 358,
+          "h": 38
+        },
+        "card": {
+          "x": 16,
+          "y": 216,
+          "w": 358,
+          "h": 257
+        },
+        "table": {
+          "x": 32,
+          "y": 231,
+          "w": 326,
+          "h": 227
+        },
+        "row1": {
+          "x": 32,
+          "y": 263,
+          "w": 326,
+          "h": 195
+        },
+        "cell-actions": {
+          "x": 258,
+          "y": 263,
+          "w": 100,
+          "h": 195
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 76
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 72
+          },
+          {
+            "cls": "col-device",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-task",
+            "visible": false,
+            "width": 0
+          },
+          {
+            "cls": "col-count",
+            "visible": true,
+            "width": 77
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 100
+          }
+        ],
+        "scroll": {
+          "clientWidth": 356,
+          "scrollWidth": 356,
+          "rect": {
+            "x": 16,
+            "y": 216,
+            "w": 358,
+            "h": 257
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "sampling-entry@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 75,
+          "w": 680,
+          "h": 32
+        },
+        "lede": {
+          "x": 20,
+          "y": 117,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 20,
+          "y": 205,
+          "w": 680,
+          "h": 265
+        },
+        "table": {
+          "x": 41,
+          "y": 224,
+          "w": 638,
+          "h": 227
+        },
+        "row1": {
+          "x": 41,
+          "y": 256,
+          "w": 638,
+          "h": 195
+        },
+        "cell-actions": {
+          "x": 573,
+          "y": 256,
+          "w": 106,
+          "h": 195
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 82
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 95
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 130
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 130
+          },
+          {
+            "cls": "col-count",
+            "visible": true,
+            "width": 95
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 106
+          }
+        ],
+        "scroll": {
+          "clientWidth": 678,
+          "scrollWidth": 678,
+          "rect": {
+            "x": 20,
+            "y": 205,
+            "w": 680,
+            "h": 265
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "sampling-entry@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 764,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 764,
+          "h": 176
+        },
+        "table": {
+          "x": 261,
+          "y": 223,
+          "w": 722,
+          "h": 138
+        },
+        "row1": {
+          "x": 261,
+          "y": 255,
+          "w": 722,
+          "h": 106
+        },
+        "cell-actions": {
+          "x": 877,
+          "y": 255,
+          "w": 106,
+          "h": 106
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 160
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-count",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 106
+          }
+        ],
+        "scroll": {
+          "clientWidth": 762,
+          "scrollWidth": 762,
+          "rect": {
+            "x": 240,
+            "y": 204,
+            "w": 764,
+            "h": 176
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "sampling-entry@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 74,
+          "w": 1180,
+          "h": 32
+        },
+        "lede": {
+          "x": 240,
+          "y": 116,
+          "w": 447,
+          "h": 38
+        },
+        "card": {
+          "x": 240,
+          "y": 204,
+          "w": 1180,
+          "h": 141
+        },
+        "table": {
+          "x": 261,
+          "y": 223,
+          "w": 1138,
+          "h": 103
+        },
+        "row1": {
+          "x": 261,
+          "y": 255,
+          "w": 1138,
+          "h": 71
+        },
+        "cell-actions": {
+          "x": 1293,
+          "y": 255,
+          "w": 106,
+          "h": 71
+        }
+      },
+      "table": {
+        "columns": [
+          {
+            "cls": "col-name",
+            "visible": true,
+            "width": 576
+          },
+          {
+            "cls": "col-version",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-device",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-task",
+            "visible": true,
+            "width": 132
+          },
+          {
+            "cls": "col-count",
+            "visible": true,
+            "width": 96
+          },
+          {
+            "cls": "col-actions",
+            "visible": true,
+            "width": 106
+          }
+        ],
+        "scroll": {
+          "clientWidth": 1178,
+          "scrollWidth": 1178,
+          "rect": {
+            "x": 240,
+            "y": 204,
+            "w": 1180,
+            "h": 141
+          }
+        },
+        "actions": null
+      },
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "sampling-report@390x844": {
+      "elements": {
+        "h1": {
+          "x": 16,
+          "y": 123,
+          "w": 358,
+          "h": 27
+        },
+        "page": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 159
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "sampling-report@720x900": {
+      "elements": {
+        "h1": {
+          "x": 20,
+          "y": 94,
+          "w": 680,
+          "h": 32
+        },
+        "page": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 127
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "sampling-report@1024x800": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 93,
+          "w": 764,
+          "h": 32
+        },
+        "page": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 127
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "sampling-report@1440x900": {
+      "elements": {
+        "h1": {
+          "x": 240,
+          "y": 93,
+          "w": 1180,
+          "h": 32
+        },
+        "page": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 127
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    "invalid-route@390x844": {
+      "elements": {
+        "card": {
+          "x": 16,
+          "y": 77,
+          "w": 358,
+          "h": 160
+        },
+        "title": {
+          "x": 32,
+          "y": 94,
+          "w": 326,
+          "h": 20
+        },
+        "hint": {
+          "x": 32,
+          "y": 127,
+          "w": 326,
+          "h": 38
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 390,
+        "innerWidth": 390,
+        "scrollHeight": 844
+      }
+    },
+    "invalid-route@720x900": {
+      "elements": {
+        "card": {
+          "x": 20,
+          "y": 73,
+          "w": 680,
+          "h": 137
+        },
+        "title": {
+          "x": 41,
+          "y": 94,
+          "w": 638,
+          "h": 20
+        },
+        "hint": {
+          "x": 41,
+          "y": 127,
+          "w": 638,
+          "h": 19
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 720,
+        "innerWidth": 720,
+        "scrollHeight": 900
+      }
+    },
+    "invalid-route@1024x800": {
+      "elements": {
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 764,
+          "h": 137
+        },
+        "title": {
+          "x": 261,
+          "y": 93,
+          "w": 722,
+          "h": 20
+        },
+        "hint": {
+          "x": 261,
+          "y": 126,
+          "w": 722,
+          "h": 19
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1024,
+        "innerWidth": 1024,
+        "scrollHeight": 800
+      }
+    },
+    "invalid-route@1440x900": {
+      "elements": {
+        "card": {
+          "x": 240,
+          "y": 72,
+          "w": 1180,
+          "h": 137
+        },
+        "title": {
+          "x": 261,
+          "y": 93,
+          "w": 1138,
+          "h": 20
+        },
+        "hint": {
+          "x": 261,
+          "y": 126,
+          "w": 1138,
+          "h": 19
+        }
+      },
+      "table": null,
+      "document": {
+        "scrollWidth": 1440,
+        "innerWidth": 1440,
+        "scrollHeight": 900
+      }
+    }
+  }
+}

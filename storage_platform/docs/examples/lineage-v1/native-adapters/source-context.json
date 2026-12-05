@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "origin": "SYNTHETIC_TRUSTED_PLATFORM_CONTEXT",
+  "ingest_mapping": [
+    {
+      "package_ref": {
+        "kind": "package",
+        "id": "dddddddddddddddddddddddddddddddd",
+        "version": 1,
+        "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "path": "raw/episode.hdf5",
+      "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "episode_id": "robot-native/batch-001/attempt-001"
+    }
+  ],
+  "conversion": {
+    "state": "SUCCEEDED",
+    "source_ref": {
+      "kind": "package",
+      "id": "dddddddddddddddddddddddddddddddd",
+      "version": 1,
+      "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "result_ref": {
+      "kind": "package",
+      "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "version": 6,
+      "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+    }
+  },
+  "annotation_submission": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "episode_index": 0,
+    "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b"
+  },
+  "qc_ref": {
+    "package_id": "ffffffffffffffffffffffffffffffff",
+    "version": 1,
+    "source_package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "source_version": 6,
+    "episode_index": 0,
+    "annotation_digest": "65e41828c165bb04330dae0f5dda2dbb8fd552c93fff635d857047525205ba5b",
+    "report_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "report_sha256": "fd8fe52061b972a06b4ddf5f290dbb870c656b303340963551be6f276e8830cc",
+    "versions": {
+      "qc_rule_version": "synthetic-1"
+    }
+  }
+}

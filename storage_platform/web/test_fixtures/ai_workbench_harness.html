@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI 标注 / AI 分段 QC 工作台冒烟夹具</title>
+    <link rel="stylesheet" href="../src/styles.css" />
+  </head>
+  <body>
+    <!-- 仅测试用：真实 Web 组件。默认（无 ?fixture=live）为合成 HTTP 夹具，不连接真实后端；
+         带 ?fixture=live 时由 live 驱动从同源 /__ai_fixture 读取 owner 配置后再页内标注“实时模型”。 -->
+    <header class="card">
+      <h1>AI 工作台 · 隔离试用</h1>
+      <p role="note">默认使用合成结果，不连接模型或真实项目、不会计费。若以实时夹具启动（?fixture=live），页面顶部会明确标注“测试夹具 · 实时模型”，并只在弹窗确认后才外发。请点击「开始 AI 标注」或「启动 AI 分段检查」，再在弹窗中确认。</p>
+      <nav aria-label="试用功能">
+        <a href="#ai-annotation-demo">AI 标注和返回结果</a> ·
+        <a href="#ai-qc-demo">逐段质检和返回结果</a>
+      </nav>
+    </header>
+    <div id="root"></div>
+    <script type="module" src="./ai_workbench_harness.tsx"></script>
+  </body>
+</html>

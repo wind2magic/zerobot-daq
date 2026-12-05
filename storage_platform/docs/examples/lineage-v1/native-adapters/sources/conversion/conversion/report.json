@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "source": {
+    "package_id": "dddddddddddddddddddddddddddddddd",
+    "version": 1
+  },
+  "provenance": {
+    "hdf5_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "lerobot_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "episode_map": [
+      {
+        "path": "raw/episode.hdf5",
+        "episode_index": 0
+      }
+    ]
+  }
+}

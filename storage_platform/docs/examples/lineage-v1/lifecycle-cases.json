@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "file": "lifecycle/version_deleted.json",
+      "receipt_sha256": "808171de7ae7f0c23cac78791c35d42578b79361ff54ee7d44eeaf8513b95737",
+      "before_registration_seq": 10,
+      "after_registration_seq": 10,
+      "nodes_changed": 0,
+      "edges_added": 0,
+      "edges_closed": 0,
+      "report_sha256_before": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "report_sha256_after": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "availability": "deleted"
+    },
+    {
+      "file": "lifecycle/snapshot_disabled.json",
+      "receipt_sha256": "7141668852c3caa1471c81a0a8d3a2316c06a789b5fdd37c41b27f624a9ccce5",
+      "before_registration_seq": 10,
+      "after_registration_seq": 10,
+      "nodes_changed": 0,
+      "edges_added": 0,
+      "edges_closed": 0,
+      "report_sha256_before": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "report_sha256_after": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "availability": "available"
+    },
+    {
+      "file": "lifecycle/snapshot_purged.json",
+      "receipt_sha256": "18cd2f28d649c1857cdbad8c85bd48a50c68d9ff9cb8a5b2be012c1a5e58fcc6",
+      "before_registration_seq": 10,
+      "after_registration_seq": 10,
+      "nodes_changed": 0,
+      "edges_added": 0,
+      "edges_closed": 0,
+      "report_sha256_before": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "report_sha256_after": "8c2001d6a6565974ba4c5e1a51301fca4981bc2acc923d03a2fe8bbfa7ddbdbc",
+      "availability": "deleted"
+    }
+  ]
+}

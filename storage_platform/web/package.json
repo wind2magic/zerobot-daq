@@ -1,0 +1,53 @@
+{
+  "name": "storage-platform-web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "采集数据存储平台 Web UI（客户端，独立于 C++ 后端代码）",
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "node ../scripts/run_web_tests.mjs",
+    "test:transfers:browser": "node smoke_transfers.mjs",
+    "test:annotation:browser": "node smoke_annotation_guard.mjs",
+    "test:conversions:browser": "node smoke_conversions.mjs",
+    "test:batch5:a11y": "node smoke_batch5_a11y.mjs",
+    "test:reduced-motion": "node smoke_reduced_motion.mjs",
+    "test:timeline:browser": "node smoke_timeline_transform.mjs",
+    "test:bundle": "python3 ../scripts/check_bundle_budget.py --root dist",
+    "test:longtask:browser": "node smoke_annotation_longtask.mjs",
+    "test:large-lists:browser": "node smoke_large_lists.mjs",
+    "test:real-backend:browser": "node smoke_real_backend.mjs",
+    "test:collection-acceptance:browser": "node smoke_collection_acceptance.mjs",
+    "test:folder-resume:browser": "node smoke_folder_resume.mjs",
+    "test:network-faults:browser": "node smoke_network_faults.mjs",
+    "test:a11y-audit": "node smoke_a11y_audit.mjs",
+    "test:visual-layout": "node smoke_visual_layout.mjs",
+    "test:cross-browser": "node smoke_cross_browser.mjs",
+    "test:components:browser": "node smoke_component_forms.mjs",
+    "test:perf-memory:browser": "node smoke_perf_memory.mjs",
+    "test:gap": "python3 ../scripts/run_gap_tests.py",
+    "test:real-annotation:browser": "node smoke_real_annotation.mjs",
+    "test:visual-pixels": "node smoke_visual_pixels.mjs",
+    "test:real-conversions:browser": "node smoke_real_conversions.mjs",
+    "test:schema-contract": "python3 -m pytest ../python/tests/test_api_schema_contract.py -q",
+    "test:upgrade-matrix": "python3 -m pytest ../python/tests/test_upgrade_matrix.py -q"
+  },
+  "dependencies": {
+    "hash-wasm": "^4.12.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright-core": "^1.63.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

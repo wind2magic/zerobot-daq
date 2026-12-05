@@ -1,0 +1,17 @@
+{
+  "root": {
+    "kind": "derived_episode",
+    "id": "00000000000000000000000000000001",
+    "version": 6,
+    "episode_index": 0
+  },
+  "purposes": [
+    "declared",
+    "train",
+    "deployment"
+  ],
+  "max_depth": 16,
+  "max_nodes": 1000,
+  "max_edges": 5000,
+  "limit": 50
+}

@@ -1,0 +1,2738 @@
+/* 事件标注工作台与审核控制台的样式（docs/lerobot-annotation-design.md §7）。
+ *
+ * 负责的区域：
+ * - 工作台：占满应用可用视口，从上到下是右栏操作区、相机网格、时间轴与事件轨道，
+ *   底部为工具、检查器与标签预设。
+ * - 审核工作台：左「画面 + 全片时间轴」，右「状态 → 问题行 → 决策」。
+ *
+ * 断点契约：
+ * - ≤1180：双列放不下视频与右栏，改上下布局，操作区粘在顶栏下方。
+ * - 721–1180：相机区给固定 vh 高度，三路仍并排。
+ * - ≤720：整页纵向滚动，相机改主画面 + 缩略预览，时间轴与工具保持可见。
+ * - ≤640：审核队列把发布版本、审核号、领取者并入二级行，隐藏原列。
+ *
+ * 动效只用 transform 与 opacity，单次 ≤ 300ms；减弱动态与减弱透明度的降级在本文件
+ * 内给出。
+ */
+
+/* 工作台需要整屏宽度放视频网格与时间轴，因此放开 main 的版心宽度（1280px）与下内边距。
+   否则宽屏下两侧留白，视频被压小、轨道变短。
+   用 :has() 只影响这一页，其他页面保持原版心。 */
+main:has(.workbench) {
+  max-width: none;
+  padding: 12px 16px 12px;
+}
+
+.workbench {
+  /* 占满应用可用视口（§7）：相机网格吃掉剩余高度，时间轴与工具条固定在下方。
+     - 固定高度让「相机 + 时间轴 + 面板」始终同屏，标注时不必滚动。
+     - 相机区用 clamp 兜底，小视口下不会被压成一条窄带（见 .cam-area）。 */
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: calc(100vh - var(--top-bar-h) - 20px - 24px);
+  min-height: 520px;
+  /* 用 clip 而不是 hidden：hidden 会把工作台自身变成滚动容器，让内部 sticky 与绝对
+     定位元素的包含块变成工作台内容盒；clip 只裁剪，提示条与右栏滚动仍按文档视口工作。 */
+  overflow: clip;
+}
+
+.wb-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-aux-size);
+  color: var(--text-2);
+}
+
+.wb-field select {
+  min-height: var(--control-h-small);
+  padding: 3px 8px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  max-width: 260px;
+}
+
+.wb-spacer {
+  flex: 1;
+}
+
+.wb-banner {
+  margin: 0;
+}
+
+/* 横幅分级的「另有 N 条告警」折叠器：summary 可点，内部告警条去边距堆叠。 */
+details.wb-banner summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+  font-size: var(--type-aux-size);
+  list-style: none;
+  user-select: none;
+}
+
+details.wb-banner summary::before {
+  content: "▸ ";
+}
+
+details.wb-banner[open] summary::before {
+  content: "▾ ";
+}
+
+details.wb-banner > .wb-banner {
+  margin-top: 4px;
+}
+
+.wb-gate {
+  max-width: 720px;
+}
+
+/* 保存状态胶囊：与状态色板同一语言（§7 要求区分编辑中/保存中/已保存/失败） */
+.chip.save-dirty {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.chip.save-saving {
+  background: var(--tint-blue-bg);
+  color: var(--tint-blue-fg);
+}
+
+.chip.save-saved {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.chip.save-failed {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.banner.ok {
+  /* 成功提示必须看起来是完成，而不是默认的橙色警告底。 */
+  background: var(--tint-green-bg);
+  border-color: color-mix(in srgb, var(--tint-green-fg) 35%, transparent);
+  color: var(--tint-green-fg);
+}
+
+/* ---- 相机网格（§7：桌面 1 路全幅 / 2 路并排 / 3 路主画面 + 两路辅助） ---- */
+
+.cam-area {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  /* 相机模块至少占左栏一半：时间轴与标签变高只能向下吃下半区剩余空间，不能向上
+     挤相机；150px 是小视口下的绝对下限。 */
+  flex: 1 1 50%;
+  min-height: max(50%, 150px);
+}
+
+.cam-grid {
+  display: grid;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 填满画面：裁剪超出画面比例的部分以减少黑边，用户可在工具条切回「完整」。
+   默认是 contain，只有 CameraGrid 的 fill 开关打开时才裁剪。 */
+.cam-grid.fill video {
+  object-fit: cover;
+}
+
+.cam-grid.one {
+  grid-template-columns: 1fr;
+}
+
+.cam-grid.two {
+  grid-template-columns: 1fr 1fr;
+}
+
+.cam-grid.three {
+  /* 三路默认主画面 69% 宽、右侧两路各占一半高；两个比例都可由分隔条拖动调整
+     （CameraGrid 写入 --cam-split / --cam-row）。 */
+  grid-template-columns: var(--cam-split, 69%) 1fr;
+  grid-template-rows: var(--cam-row, 50%) 1fr;
+}
+
+.cam-grid.three .cam:nth-child(1) {
+  grid-row: 1 / span 2;
+}
+
+.cam {
+  position: relative;
+  margin: 0;
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background: #000;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  min-height: 0;
+  cursor: pointer;
+  /* 焦点环颜色不做过渡，直接切换，可见焦点不能迟一帧出现。 */
+}
+
+.cam.focused {
+  box-shadow: 0 0 0 2px var(--blue), var(--shadow-card);
+}
+
+/* object-fit: contain —— 不裁掉画面中的标注线索（§7） */
+.cam video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+
+/* 播放中最多 3 路视频同时刷新：标签条带若用 backdrop-filter，浏览器每帧都要对它覆盖
+   的视频区域重算模糊，是同屏开销最高的一处。
+   - 改为静态半透明黑底，不参与每帧合成。
+   - 视频画面本身很暗，0.7 的不透明度足以保证白字对比度（WCAG 1.4.3）。 */
+.cam-label {
+  position: absolute;
+  left: 8px;
+  white-space: nowrap;
+  /* 相机名移到左上角：底部留给悬浮播放控制条，不再互相遮挡。 */
+  top: 6px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(0, 0, 0, 0.7);
+  color: var(--on-accent);
+  font-size: var(--type-aux-size);
+}
+
+/* 长相机名截断，完整名称由 title 提供（§7） */
+.cam-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.cam-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-accent);
+  font-size: var(--type-aux-size);
+}
+
+/* 播放/画面模式悬浮在相机区底部（video player 式控制条），不占布局高度：
+   相机网格因此可以一直铺到相机区底部。 */
+.cam-controls {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(0, 0, 0, 0.62);
+  color: var(--on-accent);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  white-space: nowrap;
+}
+
+.cam-controls button {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--on-accent);
+  border: var(--hairline-width) solid rgba(255, 255, 255, 0.3);
+  border-radius: var(--radius-button);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cam-controls button:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.26);
+    border-color: rgba(255, 255, 255, 0.4);
+  }
+}
+
+.cam-controls button.primary {
+  background: var(--accent-selected);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+
+.cam-controls .muted {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+/* 可拖动分隔条：主画面/辅助栏的宽度与辅助两路的高度都能自由调整。 */
+.cam-splitter {
+  position: absolute;
+  z-index: 4;
+  background: transparent;
+  touch-action: none;
+}
+
+.cam-splitter.v {
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+}
+
+.cam-splitter.h {
+  height: 10px;
+  right: 0;
+  cursor: row-resize;
+}
+
+.cam-splitter:hover,
+.cam-splitter:active {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* 常驻的细握把，提示这里可以拖动（悬停时整条高亮）。 */
+.cam-splitter::after {
+  content: "";
+  position: absolute;
+  background: rgba(255, 255, 255, 0.6);
+  border-radius: var(--radius-pill);
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.45);
+}
+
+.cam-splitter.v::after {
+  left: 4px;
+  top: 50%;
+  width: 2px;
+  height: 40px;
+  transform: translateY(-50%);
+}
+
+.cam-splitter.h::after {
+  top: 4px;
+  left: 50%;
+  height: 2px;
+  width: 40px;
+  transform: translateX(-50%);
+}
+
+/* ---- 共享时间轴与事件轨道（§7） ---- */
+
+/* 时间轴面板与右栏面板一律用实底（--material-card-strong）。
+   - 它们不覆盖运动内容，材质模糊的层次收益很低。
+   - 多层 backdrop-filter 会叠加（topbar、timeline-wrap、右栏面板、最多 3 路 cam-label）。 */
+.timeline-wrap {
+  /* 多轨道优先展开，空间不足时让卡片与内部轨道一起收缩，保留相机 50% 地板
+     和下方工具条。190px 覆盖工具行、总览、刻度和至少 96px 的轨道。 */
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 190px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card-strong);
+  box-shadow: var(--shadow-card);
+  padding: 6px 10px 8px;
+  /* 窄屏可滚动：轨道高度随事件层数增长（≤500 事件也没问题） */
+  overflow-x: auto;
+}
+
+/* 标签不在时间轴上方重复展示：清单与装填在右侧「标签预设」，另有 1–9 快捷键。 */
+
+.timeline-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 3px;
+  /* 与刻度尺同级保护：工具行不参与收缩。 */
+  flex: none;
+}
+
+.timeline-toolbar .zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-aux-size);
+  color: var(--text-2);
+}
+
+.timeline-toolbar input[type="range"] {
+  width: 120px;
+  accent-color: var(--blue);
+}
+
+.time-readout {
+  font-size: var(--type-aux-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-ruler {
+  height: 18px;
+  /* 刻度尺是时间轴的参照物：不参与 flex 收缩（否则轨道变多时会被压到 0 高，
+     刻度整体消失）。 */
+  flex: none;
+  /* 首末刻度标签会超出容器一半宽度，裁剪避免撑出横向滚动（标签本身 12px）。 */
+  overflow: hidden;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 2px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.timeline-ruler .tick {
+  position: absolute;
+  top: 1px;
+  /* 水平位置走行内 transform（translateX(px) + -50% 居中），left 固定 0 作为基准；
+     缩放/平移时只改合成属性，不触发重排。 */
+  left: 0;
+  transform: translateX(-50%);
+  font-size: var(--type-aux-size);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.playhead {
+  position: absolute;
+  top: 0;
+  bottom: -4px;
+  /* 必须显式 left: 0：绝对定位元素不给 left 时落在静态位置（ruler 的内容边，
+     即 padding-left 12px 之后），指针会比点击位置固定右偏 12px。 */
+  left: 0;
+  width: 1px;
+  background: var(--blue);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.playhead::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--blue);
+}
+
+/* 轨道内贯穿的播放头竖线：与刻度尺同一 toPx 坐标；置于事件条之上（z-index），
+   但低于标签菜单弹层。 */
+.track-playhead {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  background: var(--blue);
+  opacity: 0.6;
+  pointer-events: none;
+  z-index: 1;
+  will-change: transform;
+}
+
+/* 轨道区向下拓宽：多层轨道优先在卡片预算内全部展示，不足才内部纵向滚动。
+   - 预算由 .wb-left 的相机 50% 地板封顶，不能向上挤相机。
+   - EventTimeline 按 nTracks × 轨道步长 --track-h 加上下余量给出行内高度。
+   - 键盘可达性由列表本身保证：事件项是 roving tabindex 的可聚焦元素，焦点移入时
+     浏览器会把被裁的项滚进视野；overscroll-behavior 防止滚到底后带动整页滚动。
+   - touch-action 用 pan-y 而非 none：横向手势仍归页面（拖拽创建、平移、调边界），
+     纵向手势交还浏览器做触摸滚动。 */
+.timeline-track {
+  position: relative;
+  border-radius: var(--radius-control);
+  background: var(--tint-gray-bg);
+  touch-action: pan-y;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  /* 在卡片预算内收缩后由本容器滚动；96px 下限保留指针与键盘命中区域。 */
+  flex: 1 1 auto;
+  min-height: 96px;
+}
+
+.timeline-track.editable {
+  cursor: crosshair;
+}
+
+/* 竖线高度由 EventTimeline 按内容总高行内给出：轨道变成滚动容器后，绝对定位子元素
+   的包含块是可内边距盒（max-height 内），bottom:0 只会画到首屏，滚动后下方轨道没有
+   网格线。 */
+.grid-line {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  background: var(--hairline);
+  pointer-events: none;
+}
+
+.event {
+  position: absolute;
+  /* 水平位置只由行内 transform: translateX(px) 提供，left 固定 0：拖动事件块时只更新
+     合成属性，不触发布局。
+     宽度仍需 width：scaleX 会拉伸边框、手柄与文字，视觉和命中区都会失真。 */
+  left: 0;
+  height: var(--event-h);
+  border: 1.5px solid var(--ev-color, var(--tint-gray-fg));
+  /* 事件条底纹是令牌化的预定义变量（--ev-N-bg / --ev-N-bg-alt），
+     reduced-transparency 与暗色模式在 tokens.css 层接管；JS 只在自定义标签色时
+     行内覆盖本属性。 */
+  background: var(--ev-bg, transparent);
+  border-radius: var(--event-radius);
+  font-size: var(--event-font);
+  line-height: var(--event-line-h);
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+  /* 事件条只用于选中；起止由两端手柄调整，不再用 grab 暗示整体拖动。 */
+  cursor: pointer;
+  touch-action: none;
+  /* 选中环即时出现，不做 box-shadow 过渡。 */
+}
+
+/* 选中不再借用事件蓝色：深色 2px 内环 + 6px 外晕，与任何标签色都不撞。 */
+.event.selected {
+  box-shadow: 0 0 0 2px var(--text), 0 0 0 6px var(--accent-tint);
+}
+
+/* 标签色只由描边与极浅填充表达，不加侧边色条：单侧粗色条会盖过事件边框，也挤压文字。 */
+
+.event.point {
+  /* 瞬时事件：居中的 18px 命中区 + 10px 菱形（颜色由行内 --ev-color 提供）。 */
+  height: 18px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-button);
+  background: transparent;
+}
+
+.event.point .event-text {
+  display: none;
+}
+
+.event.point::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  border-radius: 1px;
+  background: var(--ev-color, var(--blue));
+}
+
+.event.point.selected {
+  box-shadow: 0 0 0 2px var(--text);
+}
+
+/* 键盘焦点在黑色画面上必须可见：相机区用白色轮廓，其余沿用蓝色。 */
+.workbench :focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.cam :focus-visible,
+.cam-focus-btn:focus-visible {
+  outline-color: var(--on-accent);
+}
+
+/* 事件条上的较小 caret：标签菜单的显式入口；双击/右键也打开同一菜单。 */
+.event-caret {
+  position: absolute;
+  /* 让开右侧 12px 边界手柄，避免两个命中区重叠。 */
+  right: 12px;
+  z-index: 2;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: var(--radius-button);
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.event.selected {
+  padding-right: 30px;
+}
+
+.event-caret:hover {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.event-caret:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.event-menu {
+  position: fixed;
+  left: var(--menu-x, 8px);
+  top: var(--menu-y, 8px);
+  z-index: 31;
+  padding: 4px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  background: var(--material-pop);
+  box-shadow: var(--shadow-pop);
+}
+
+.event-menu {
+  width: 220px;
+  padding: 8px;
+}
+
+.event-menu.above {
+  transform: translateY(-100%);
+}
+
+.event-menu-title {
+  margin: 0 0 6px;
+  padding: 0 4px;
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* 标注词是自由文本（空格菜单里的输入框）：预设标签按钮列表已随交互改版移除，
+   .event-menu-list / .event-menu-item 一并删除，避免留下无消费者的死样式。 */
+.event-menu-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--type-aux-size);
+  /* 输入框在弹层里，聚焦光晕不能溢出 220px 的面板；用描边而非外扩 shadow。 */
+}
+
+.event-menu-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-tint);
+}
+
+.event-menu-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.event-menu-input::placeholder {
+  color: var(--text-3);
+  opacity: 1;
+}
+
+.timeline-empty-hint {
+  margin-left: auto;
+}
+
+.event-text {
+  pointer-events: none;
+}
+
+.event .handle {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  /* 命中区比视觉宽：12px 便于点中，又不会盖住太多文字。 */
+  width: 12px;
+  cursor: ew-resize;
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: var(--radius-button);
+}
+
+.event .handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.75);
+}
+
+.event .handle:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+.event .handle.start {
+  left: 0;
+  border-radius: calc(var(--event-radius) - 1px) 0 0 calc(var(--event-radius) - 1px);
+}
+
+.event .handle.end {
+  right: 0;
+  border-radius: 0 calc(var(--event-radius) - 1px) calc(var(--event-radius) - 1px) 0;
+}
+
+.event-preview {
+  position: absolute;
+  left: 0;
+  top: var(--track-pad);
+  height: var(--event-h);
+  border-radius: var(--event-radius);
+  background: var(--blue-tint);
+  border: 1.5px dashed var(--blue);
+  pointer-events: none;
+}
+
+/* ---- 底部：工具、检查器、标签预设 ---- */
+
+/* 拖出选区但还没有标签时的落点（选标签即创建事件）。 */
+.wb-pending {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: var(--hairline-width) solid var(--accent);
+  border-radius: var(--radius-card);
+  background: var(--accent-tint);
+  color: var(--text);
+  font-size: var(--type-aux-size);
+}
+
+.wb-pending select {
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+}
+
+/* 两栏：左侧相机 + 时间轴（宽），右侧标签预设与任务指令（窄）。
+   相机按接近 4:3 的格子展示，避免单条超宽画面把视频压成窄带。 */
+.wb-grid {
+  display: grid;
+  /* 流体右栏：1280 宽时约 307px，给视频多留 ~50px；宽屏上限仍是 360px。 */
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 360px);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.wb-left {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.wb-side {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* 操作区：Episode 选择、保存状态、租约、提交都在右栏，不横向占用视频上方的高度。 */
+.wb-actions {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card-strong);
+  box-shadow: var(--shadow-card);
+  padding: 10px 12px;
+}
+
+.wb-actions .wb-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.wb-actions .wb-field select {
+  width: 100%;
+  max-width: none;
+}
+
+.wb-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-submit {
+  width: 100%;
+}
+
+/* 实底（见 .timeline-wrap 处的层数说明）：面板静止不透明，去掉每帧模糊。 */
+.wb-tools,
+.wb-inspector,
+.wb-labels {
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card-strong);
+  box-shadow: var(--shadow-card);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.wb-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+}
+
+.wb-inspector,
+.wb-labels {
+  flex: none;
+}
+
+/* 可折叠卡：摘要行本身是点击入口，展开/收起不改变卡片视觉。 */
+.wb-precheck > summary,
+.wb-labels-details > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.wb-precheck > summary::-webkit-details-marker,
+.wb-labels-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.wb-precheck > summary::after,
+.wb-labels-details > summary::after {
+  content: "展开";
+  margin-left: auto;
+  font-weight: 500;
+  color: var(--blue);
+}
+
+.wb-precheck[open] > summary::after,
+.wb-labels-details[open] > summary::after {
+  content: "收起";
+}
+
+.wb-precheck-body {
+  margin-top: 10px;
+}
+
+.wb-labels-details[open] > summary {
+  margin-bottom: 8px;
+}
+
+/* 右栏底部渐隐：提示还有内容，不制造"卡片到这儿就结束"的错觉。 */
+.wb-side::after {
+  content: "";
+  position: sticky;
+  bottom: 0;
+  height: 18px;
+  margin-top: -18px;
+  background: linear-gradient(to top, var(--bg) 20%, transparent);
+  pointer-events: none;
+}
+
+.wb-inspector h3,
+.wb-labels h3 {
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  margin: 0 0 8px;
+  color: var(--text-2);
+}
+
+.wb-inspector label {
+  display: block;
+  font-size: var(--type-aux-size);
+  color: var(--text-2);
+  margin-bottom: 8px;
+}
+
+.wb-inspector select,
+.wb-inspector textarea {
+  width: 100%;
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
+/* 只读 QC 面板（§9.4）。 */
+.qc-panel {
+  flex: none;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+  padding: 8px 12px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+/* 没有 QC 结果时不占一整张卡片：只留一行说明，把高度让给相机区。 */
+.qc-panel.empty {
+  padding: 4px 12px;
+}
+
+.qc-panel.empty h3 {
+  display: none;
+}
+
+/* 没有结果时头部只剩一条空边线：连同容器一起收起。 */
+.qc-panel.empty .qc-head {
+  display: none;
+}
+
+.qc-panel.empty p {
+  margin: 0;
+  font-size: var(--type-aux-size);
+}
+
+.qc-panel h3 {
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  margin: 0 0 6px;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qc-issues {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.qc-issue {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: var(--type-aux-size);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.qc-issue:last-child {
+  border-bottom: none;
+}
+
+.qc-issue .qc-reason {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* QC 严重度与审核决定胶囊改用状态令牌（含暗色前景）：color-mix(..., 25%) 的半透明
+   胶囊在暗色下几乎不可见。 */
+.qc-issue.sev-p0 .qc-rule {
+  color: var(--tint-red-fg);
+}
+
+.qc-issue.sev-p1 .qc-rule {
+  color: var(--tint-orange-fg);
+}
+
+.chip.sev-p0 {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.chip.sev-p1 {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.chip.sev-p2 {
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+.chip.qc-decision.qc-pass {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.chip.qc-decision.qc-review {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.chip.qc-decision.qc-reject {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+/* 结果 / 失败原因表单（d2，方案 §6.3/§11.1）。 */
+.wb-result {
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.wb-result h3 {
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  margin: 0 0 8px;
+  color: var(--text-2);
+}
+
+.wb-result input {
+  width: 100%;
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+}
+
+.wb-failures {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 8px;
+}
+
+.wb-failures li {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.wb-failures li input[type="number"] {
+  width: 90px;
+  margin-top: 0;
+}
+
+/* 分段控件（新建手势：区间/瞬时） */
+.seg {
+  display: inline-flex;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+
+.seg button {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 5px 12px;
+  min-height: var(--control-h-small);
+}
+
+.seg button.active {
+  background: var(--accent-selected);
+  color: var(--on-accent);
+}
+
+.label-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.label-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--type-aux-size);
+  min-width: 0;
+}
+
+.label-list .swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  flex: none;
+  border: var(--hairline-width) solid var(--hairline-strong);
+}
+
+.label-list .label-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+/* 删除按钮不参与压缩：窄栏下标签名先截断，按钮始终可见。 */
+.label-list li button {
+  flex: none;
+}
+
+.annotation-entry {
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--tint-gray-bg);
+}
+
+.annotation-entry .row {
+  margin-top: 8px;
+}
+
+/* 窄屏：底部三栏改单列，相机网格改主画面 + 缩略图（§7 移动端）。 */
+/* 1024–1180：双列会把视频压到 400px 以下（1024 时主画面仅 275px）。
+   改为上下布局：相机与时间轴占满宽度，右栏按自然高度排在下方并整页滚动，
+   操作区不再粘在视口顶。 */
+@media (max-width: 1180px) {
+  .workbench {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .wb-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto;
+  }
+
+  .wb-side {
+    grid-column: 1;
+    grid-row: 3;
+    overflow: visible;
+  }
+
+  /* 紧凑命令条：Episode/保存/发布在滚动相机与时间轴时仍可见。 */
+  .wb-actions {
+    grid-column: 1;
+    grid-row: 1;
+    position: sticky;
+    top: var(--top-bar-h);
+    z-index: 20;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 6px 10px;
+  }
+
+  .wb-actions .wb-action-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .wb-actions .wb-field {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: var(--type-aux-size);
+  }
+
+  .wb-actions .wb-field select {
+    width: auto;
+    max-width: 200px;
+    padding: 3px 6px;
+  }
+
+  .wb-actions .wb-submit {
+    width: auto;
+    min-width: 104px;
+    margin-left: auto;
+    padding: 5px 12px;
+  }
+
+  .wb-actions .wb-lease {
+    display: none;
+  }
+
+  .wb-actions .wb-version {
+    display: none;
+  }
+
+  .wb-left {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .wb-side::after {
+    display: none;
+  }
+}
+
+/* 中等宽度（721–1180）：保持三路并排，但给相机区明确高度，避免 auto 高度下塌陷。 */
+@media (min-width: 721px) and (max-width: 1180px) {
+  .cam-area {
+    flex: none;
+  }
+
+  .cam-grid.one {
+    height: 52vh;
+    min-height: 280px;
+  }
+
+  .cam-grid.two {
+    height: 44vh;
+    min-height: 220px;
+  }
+
+  .cam-grid.three {
+    height: 52vh;
+    min-height: 300px;
+  }
+}
+
+/* 窄屏（手机）：§7 要求主视频占主要空间、其余相机以始终可见的缩略预览排列，底部
+   时间轴与工具仍在视野内。
+   - 放开工作台的固定高度，改为整页纵向滚动：手机没有足够高度同时容纳主视频、
+     时间轴与面板，硬撑只会把每块都压扁。
+   - 取 720px，与登录卡单列同档（见文件顶断点约定）。 */
+@media (max-width: 720px) {
+  .workbench {
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .cam-area {
+    /* 主画面固定一个可读的高度，而不是被 flex 压成一条缝。 */
+    flex: none;
+  }
+
+  .cam-grid.one .cam {
+    height: 46vh;
+    min-height: 200px;
+  }
+
+  .cam-grid.two,
+  .cam-grid.three {
+    grid-template-columns: 1fr;
+    grid-auto-rows: minmax(0, 1fr);
+  }
+
+  .cam-grid.two .cam,
+  .cam-grid.three .cam {
+    height: 30vh;
+    min-height: 150px;
+  }
+
+  /* 主画面（三路时的第一路）更高，其余为缩略预览。 */
+  .cam-grid.three .cam:nth-child(1) {
+    grid-row: auto;
+    height: 46vh;
+    min-height: 200px;
+  }
+
+  .wb-grid {
+    /* 单列：相机/时间轴在上，标签与任务指令在下。 */
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto;
+  }
+
+  .wb-side {
+    /* 面板改为自然高度，内容完整可见（整页滚动）。 */
+    overflow: visible;
+  }
+
+  .wb-tools,
+  .wb-inspector,
+  .wb-labels {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .timeline-toolbar input[type="range"] {
+    width: 90px;
+  }
+}
+
+/* 减弱动态：拖拽预览与选中环去掉过渡，位置仍即时更新。 */
+@media (prefers-reduced-motion: reduce) {
+  .event,
+  .cam {
+    transition: none !important;
+  }
+}
+
+/* 减弱透明度：工作台面板改用不透明背景。
+   底栏、时间轴与 cam-label 已是静态底；这里再声明一次，让「减弱透明度」口径覆盖
+   全部工作台面板，日后有人重新加回材质也不会漏掉降级。 */
+@media (prefers-reduced-transparency: reduce) {
+  .timeline-wrap,
+  .wb-tools,
+  .wb-inspector,
+  .wb-labels,
+  .cam-label,
+  .cam-controls,
+  .rwc-bar,
+  .rwc-panel,
+  .rwc-side,
+  .rcv-panel,
+  .publish-review-card,
+  .kbd-help-card {
+    background: var(--material-card-strong);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  /* cam-label 叠在视频上，用不透明卡片色会盖住画面；保持黑底但完全不透明。 */
+  .cam-label {
+    background: #000;
+    color: var(--on-accent);
+  }
+
+  /* 弹层换成了材质：减弱透明度时回到不透明弹层底，仍保留 --shadow-pop 的层次。 */
+  .publish-review-card,
+  .kbd-help-card {
+    background: var(--material-pop);
+  }
+
+  .cam-controls {
+    background: rgba(0, 0, 0, 0.62);
+  }
+}
+
+/* 首次进入的一次性快捷键提示（coach mark）：低调一行，不遮挡工作区。 */
+.coach-hint {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  padding: 4px 10px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--tint-gray-bg);
+  font-size: var(--type-aux-size);
+  color: var(--text);
+}
+
+.coach-hint kbd {
+  padding: 0 4px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-button);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+}
+
+.coach-hint button {
+  margin-left: 8px;
+  padding: 1px 10px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.coach-hint button:hover {
+  color: var(--text);
+}
+
+/* 视频上的相机切换：白字 + 半透明深胶囊，对比度 ≥4.5:1，命中区 26px。 */
+.cam-focus-btn.link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--on-accent);
+  font-size: var(--type-aux-size);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.cam-focus-btn.link:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.cam-label .cam-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 只给读屏的区块标题：补齐 h1 → h2 → h3 的层级。 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* 底栏面板高度固定，内部滚动条保持细窄（不遮挡内容）。 */
+.wb-tools,
+.wb-inspector,
+.wb-labels {
+  scrollbar-width: thin;
+}
+
+/* ---- 审核队列：固定行高与窗口计算共同定义滚动范围 ---- */
+.review-viewport { max-height: 624px; overflow: auto; }
+.review-table { table-layout: fixed; width: 100%; }
+.review-table .col-actions { width: 120px; }
+.review-table .review-row { height: var(--review-row-h); }
+.review-table .review-row td { height: var(--review-row-h); box-sizing: border-box; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 640px：审核队列把「发布版本 / 审核号 / 领取者」并入 Episode 单元格下的 .review-sub
+   二级行，隐藏原列。
+   - 窄屏所有用户都能读到这三个字段。
+   - 宽屏下二级行 display:none，读屏只读原列，不重复。 */
+.review-sub { display: none; }
+
+@media (max-width: 640px) {
+  .review-sub {
+    display: block;
+    /* 二级行属于 aux 角色，不继承固定行高单元格的正文排版。 */
+    font-size: var(--type-aux-size);
+    line-height: var(--type-aux-lh);
+    color: var(--text-2);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .review-table .col-published,
+  .review-table .col-review-seq,
+  .review-table .col-holder {
+    display: none;
+  }
+
+  .review-table th,
+  .review-table td {
+    padding: var(--space-2);
+  }
+
+  /* table-layout:fixed 会把未声明的列平均分配：390px 下操作单元格只剩 72px，
+     而「打开复核」按钮约 83px，td 的 overflow:hidden 会把它裁掉。
+     让操作列保留按钮含左右内边距的完整宽度；表格仍可在 viewport 内横向滚动。 */
+  .review-table .col-actions { width: 104px; }
+  .review-table .col-priority { width: 64px; }
+  .review-table .col-decision { width: 72px; }
+}
+
+/* ---- 发布审核单：把不可逆发布从一键变成一次显式确认 ---- */
+.publish-review {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.publish-review-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--material-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.publish-review-card {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: min(82vh, 720px);
+  overflow: auto;
+  padding: 20px 22px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  /* 弹层配方：--material-raised 半透明底 + --shadow-pop 真阴影 + 12px 圆角。
+     这里刻意不加 backdrop-filter：工作台同屏已有顶栏与相机控制条的模糊层，
+     预算（≤3 层/文件）留给它们；静态卡片靠阴影就能浮起一档。 */
+  background: var(--material-raised);
+  box-shadow: var(--shadow-pop);
+}
+
+.publish-review-card h2 {
+  margin: 0 0 6px;
+  font-size: var(--type-section-size);
+}
+
+.publish-review-meta {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 14px 0;
+}
+
+.publish-review-meta > div {
+  display: contents;
+}
+
+.publish-review-meta dt {
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+}
+
+.publish-review-meta dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.publish-review-actions {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+@media (max-width: 640px) {
+  .publish-review {
+    padding: 12px;
+  }
+
+  .publish-review-card {
+    padding: 16px;
+  }
+
+  .publish-review-meta {
+    grid-template-columns: 76px minmax(0, 1fr);
+  }
+}
+
+/* ---- 缩放工具与整段总览 ---- */
+/* 工具栏的 label 默认竖排；缩放需要一行：− 滑块 +。 */
+.timeline-toolbar .zoom {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.timeline-toolbar .zoom input[type="range"] {
+  width: 120px;
+}
+
+.zoom-btn {
+  min-width: var(--control-h-small);
+  height: var(--control-h-small);
+  padding: 0 6px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.zoom-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--text-2);
+}
+
+.zoom-btn:disabled {
+  color: var(--text-3);
+  background: var(--accent-fill-disabled);
+  border-color: transparent;
+  cursor: default;
+}
+
+/* 一集 16s 也需要看得见“窗口在哪、还有哪些事件在窗外”。 */
+.timeline-overview {
+  position: relative;
+  height: 24px;
+  flex: none;
+  margin: 2px 0 4px;
+  border-radius: var(--radius-control);
+  background: var(--tint-gray-bg);
+  overflow: hidden;
+  cursor: ew-resize;
+}
+
+.timeline-overview:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.overview-event {
+  position: absolute;
+  top: 4px;
+  height: 5px;
+  border-radius: 2px;
+  opacity: 0.9;
+}
+
+.overview-event[style*="0.8%"] {
+  height: 10px;
+}
+
+.overview-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border: 1.5px solid var(--text);
+  border-radius: var(--radius-button);
+  background: var(--accent-tint);
+  pointer-events: none;
+}
+
+/* ---- 快捷键帮助面板（? 呼出）：居中对话框，语义 role=dialog aria-modal ---- */
+.kb-help-btn {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.kb-help-btn kbd {
+  padding: 0 4px;
+  border-radius: var(--radius-button);
+  background: var(--tint-gray-bg);
+  color: var(--text);
+  font-size: var(--type-aux-size);
+}
+
+.kbd-help {
+  position: fixed;
+  inset: 0;
+  z-index: 92;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.kbd-help-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--material-scrim);
+}
+
+.kbd-help-card {
+  position: relative;
+  width: min(520px, 100%);
+  max-height: min(82vh, 640px);
+  overflow: auto;
+  padding: 20px 22px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-pop);
+  /* 与 publish-review-card 同一弹层配方：--material-raised 底 + --shadow-pop 真阴影 + 12px 圆角。 */
+  background: var(--material-raised);
+  box-shadow: var(--shadow-pop);
+}
+
+.kbd-help-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.kbd-help-head h2 {
+  margin: 0;
+  font-size: var(--type-section-size);
+}
+
+.kbd-help-groups {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+}
+
+.kbd-help-group dt {
+  margin-bottom: 4px;
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+}
+
+.kbd-help-group dd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0;
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+}
+
+.kbd-help-group kbd {
+  padding: 1px 6px;
+  border-radius: var(--radius-control);
+  background: var(--material-card);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  color: var(--text);
+  font-size: var(--type-aux-size);
+  white-space: nowrap;
+}
+
+/* ---- 审核工作台：审计台排版 ---- */
+/* 左「画面 + 全片时间轴」，右「状态 → 问题行 → 决策」。
+   结构参考 audit_tools 的质检工作台；配色仍走设计系统的浅色令牌，不做深色皮肤。 */
+.rw-console {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: calc(100vh - var(--top-bar-h) - 20px - 24px);
+  min-height: 560px;
+}
+
+.rwc-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-chrome);
+}
+
+.rwc-back {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.rwc-back:hover {
+  color: var(--text);
+}
+
+.rwc-title {
+  font-size: var(--type-section-size);
+  letter-spacing: var(--type-section-ls);
+}
+
+.rwc-id {
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+}
+
+.rwc-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+}
+
+.rwc-spacer {
+  flex: 1 1 auto;
+}
+
+.rwc-banner {
+  margin: 0;
+}
+
+.rwc-panel {
+  flex: 1 1 auto;
+  padding: 16px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+}
+
+.rwc-outcome {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+}
+
+/* 左：画面（吃剩余高度）+ 时间轴（固定一条）。 */
+.rwc-split {
+  flex: 1 1 auto;
+  display: flex;
+  gap: 8px;
+  min-height: 0;
+}
+
+.rwc-stage {
+  flex: 5 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rwc-video {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 200px;
+}
+
+.rwc-video > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rwc-timeline {
+  flex: none;
+  display: flex;
+  height: 168px;
+}
+
+.rwc-timeline > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 收起画面：时间轴吃满整个左栏高度。 */
+.rwc-timeline-grow {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 168px;
+}
+
+.rwc-toggle {
+  padding: 2px 10px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--type-aux-size);
+  cursor: pointer;
+}
+
+.rwc-toggle:hover {
+  color: var(--text);
+  border-color: var(--text-3);
+}
+
+/* 右：状态 → 问题 → 决策。 */
+/* 窄栏里原因输入独占一行，按钮在下一行排列，避免挤成三截。 */
+.rwc-side .qc-reason {
+  flex: 1 1 100%;
+}
+
+.rwc-side {
+  flex: 2 1 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 360px;
+  max-width: 480px;
+  min-height: 0;
+  overflow: hidden;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+}
+
+/* AI 分段质检区：不参与压缩，跳转时留一点顶部余量。 */
+.rwc-ai-qc {
+  flex: none;
+  scroll-margin-top: 8px;
+}
+
+/* AI 质检结果：在工作台（固定高度）之外的兄弟区域，按页面自然流排布。
+   不再自带滚动容器，也不再挤占 .rw-console 的高度；整页滚动即可看全。
+   scroll-margin-top 让跳转后的标题不被 sticky 顶栏盖住。 */
+.rwc-results {
+  margin-top: 8px;
+  scroll-margin-top: calc(var(--top-bar-h) + 8px);
+}
+
+/* 结果表：宽屏按表格铺满整行；长词换行，不靠横向滚动看全。 */
+.rwc-results .list {
+  width: 100%;
+}
+
+.rwc-results .list th,
+.rwc-results .list td {
+  overflow-wrap: anywhere;
+}
+
+/* 证据条目：内容换行、尺寸受控，列表标记不被裁掉（不做通用隐藏）。 */
+.rwc-results .list td ul {
+  max-width: 100%;
+  padding-left: 18px;
+}
+
+.rwc-results .list td li,
+.rwc-results .list td summary {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* 证据 ID 与「定位」允许换行：最后一条不再被裁掉几个像素。 */
+.rwc-results .list td li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 4px;
+  min-width: 0;
+}
+
+.rwc-results .list td li > code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* details 里内嵌的列表保持与外层一致的缩进与宽度。 */
+.rwc-results .list td details > ul {
+  max-width: 100%;
+  padding-left: 18px;
+}
+
+.rwc-results .list td details > summary {
+  cursor: pointer;
+}
+
+/* 桌面宽屏：证据列留一点专属最小宽度，避免挤压最后一行的定位按钮。 */
+@media (min-width: 1101px) {
+  .rwc-results .list td[data-label="证据"] {
+    min-width: 11rem;
+  }
+}
+
+/* 窄屏：表格行改卡片堆叠（结论/建议/证据/定位按钮都在），不强制横向滚动。 */
+@media (max-width: 1100px) {
+  .rwc-results .list,
+  .rwc-results .list tbody,
+  .rwc-results .list tr,
+  .rwc-results .list td {
+    display: block;
+    width: 100%;
+  }
+
+  .rwc-results .list thead {
+    display: none;
+  }
+
+  .rwc-results .list tr {
+    border: var(--hairline-width) solid var(--hairline);
+    border-radius: var(--radius-card);
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+
+  .rwc-results .list td {
+    border: 0;
+    padding: 2px 0;
+  }
+
+  .rwc-results .list td::before {
+    content: attr(data-label);
+    display: inline-block;
+    min-width: 5.5em;
+    margin-inline-end: 6px;
+    color: var(--text-3);
+    font-size: var(--type-micro-size);
+  }
+}
+
+/* 播放栏里的 AI 质检入口：与「播放」同一排的主动作。 */
+.rwc-ai-qc-entry {
+  margin-inline-start: 4px;
+}
+
+/* 曲线面板：四行流（左右臂 / 左右夹爪），记录实线、目标虚线。
+   图形用固定 viewBox 拉伸，宽度不依赖布局测量；颜色只走令牌，深浅两套主题自动适配。 */
+.rwc-curves {
+  flex: none;
+  max-height: 42vh;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* 曲线画幅的两个尺寸：画幅本体高与标签行高（集中定义，只在面板作用域内生效）。
+   与时间轴轨道同高；用 rem 而非固定 px 字面值，与 P2-7 的口径一致。 */
+.rcv-panel {
+  --curve-row-h: 3.25rem;
+  --curve-row-label-h: 1.125rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 8px 12px 10px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--material-card);
+}
+
+.rcv-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.rcv-head h3 {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--type-section-size);
+  font-weight: var(--type-section-weight);
+  letter-spacing: var(--type-section-ls);
+}
+
+.rcv-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+}
+
+.rcv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rcv-warn,
+.rcv-note {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  font-size: var(--type-aux-size);
+}
+
+.rcv-warn {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.rcv-note {
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+.rcv-legend {
+  margin: 0;
+}
+
+.rwc-curves .small {
+  margin: 0;
+}
+
+.rcv-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 每行：左侧流名固定宽，右侧两栏（记录 / 目标）。 */
+.rcv-row {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.rcv-row:first-child {
+  border-top: 0;
+}
+
+.rcv-row-label {
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rcv-row-plots {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.rcv-plot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rcv-kind {
+  font-size: var(--type-micro-size);
+  letter-spacing: var(--type-micro-ls);
+  color: var(--text-3);
+}
+
+/* 单路曲线画幅高：与游标层叠层共用同一个命名令牌。 */
+.rcv-svg {
+  display: block;
+  width: 100%;
+  height: var(--curve-row-h);
+  overflow: visible;
+}
+
+.rcv-axis {
+  stroke: var(--hairline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+/* 设色：记录用强调色系，目标用蓝灰系；同组两栏颜色一致，靠线型区分。 */
+.rcv-line {
+  fill: none;
+  stroke-width: 1.6;
+}
+
+.rcv-lane-0 .rcv-line { stroke: var(--accent); }
+.rcv-lane-1 .rcv-line { stroke: var(--tint-blue-fg); }
+.rcv-lane-2 .rcv-line { stroke: var(--tint-green-fg); }
+.rcv-lane-3 .rcv-line { stroke: var(--tint-orange-fg); }
+
+.rcv-kind-command .rcv-line {
+  stroke-dasharray: 4 3;
+}
+
+.rcv-points circle {
+  opacity: 0.55;
+}
+
+.rcv-lane-0 .rcv-points circle { fill: var(--accent); }
+.rcv-lane-1 .rcv-points circle { fill: var(--tint-blue-fg); }
+.rcv-lane-2 .rcv-points circle { fill: var(--tint-green-fg); }
+.rcv-lane-3 .rcv-points circle { fill: var(--tint-orange-fg); }
+
+/* 游标层叠在画幅上：绝对定位、不接收指针，横轴与画幅同一 0..1000 坐标系。 */
+.rcv-row-plots {
+  position: relative;
+}
+
+.rcv-cursor-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* 游标层与画幅同高：上边留出"记录/目标"标签行，再对齐画幅本体。 */
+.rcv-cursor-layer .rcv-svg {
+  height: 100%;
+  padding-top: var(--curve-row-label-h);
+  box-sizing: border-box;
+}
+
+.rcv-cursor line {
+  stroke: var(--text);
+  stroke-width: 1;
+  opacity: 0.6;
+  vector-effect: non-scaling-stroke;
+}
+
+.rcv-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.rcv-row-actions button {
+  padding: 1px 8px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--type-micro-size);
+  cursor: pointer;
+}
+
+.rcv-step {
+  min-width: 26px;
+}
+
+@media (hover: hover) {
+  .rcv-row-actions button:hover {
+    color: var(--text);
+    border-color: var(--text-3);
+  }
+}
+
+.rcv-row-actions button:active {
+  transform: translateY(1px);
+}
+
+/* 点击/方向键热区：铺满曲线区，键盘聚焦时给出可见描边。 */
+.rcv-hit {
+  height: 10px;
+  border-radius: var(--radius-button);
+  background: var(--tint-gray-bg);
+  cursor: crosshair;
+}
+
+.rcv-hit svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.rcv-hit rect {
+  fill: transparent;
+}
+
+.rcv-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.rcv-hit[tabindex="-1"] {
+  cursor: default;
+}
+
+.rcv-table-wrap {
+  margin-top: var(--space-1);
+  font-size: var(--type-micro-size);
+}
+
+.rcv-table-wrap summary {
+  cursor: pointer;
+  color: var(--text-2);
+}
+
+.rcv-table-scroll {
+  max-height: 220px;
+  overflow: auto;
+  margin-top: var(--space-1);
+}
+
+.rcv-table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.rcv-table caption {
+  text-align: left;
+  color: var(--text-3);
+  padding-bottom: var(--space-1);
+}
+
+.rcv-table th,
+.rcv-table td {
+  padding: 1px 8px;
+  border-bottom: 1px solid var(--hairline);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.rcv-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--material-card-strong);
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+@media (max-width: 900px) {
+  .rwc-curves {
+    max-height: none;
+  }
+
+  /* 窄屏：动作按钮折到流名下面，两栏曲线仍并排。 */
+  .rcv-row {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+
+  .rcv-row-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 900px) {
+  .rw-console {
+    height: auto;
+    min-height: 0;
+  }
+
+  .rwc-split {
+    flex-direction: column;
+  }
+
+  .rwc-side {
+    min-width: 0;
+    max-width: none;
+    min-height: 320px;
+  }
+
+  .rwc-video {
+    min-height: 240px;
+  }
+}
+
+/* ---- QC 面板结构：头部（判定/元信息）+ 可滚动列表 + 底部决策栏 ---- */
+/* 两种布局共用：头部与元信息排版。 */
+.qc-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qc-meta {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  line-height: 1.4;
+}
+
+.qc-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--tint-gray-bg);
+  color: var(--text-2);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
+  vertical-align: 2px;
+}
+
+/* 问题行：整行是"看画面"这一个动作，行内不再并排三个按钮。 */
+.qc-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 10px 8px;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .qc-row:hover:not(:disabled) {
+    background: var(--tint-gray-bg);
+  }
+
+  .qc-row:hover:not(:disabled) .qc-watch {
+    color: var(--text);
+    border-color: var(--text-3);
+  }
+}
+
+.qc-row:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+.qc-row:disabled {
+  cursor: default;
+}
+
+.qc-row:disabled .qc-watch {
+  opacity: 0.5;
+}
+
+.qc-rule {
+  flex: none;
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.qc-tag {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  white-space: nowrap;
+}
+
+/* 决策区：标题/说明 + 一行主操作，与列表用发丝线分开。 */
+.qc-decide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qc-decide-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qc-decide-title {
+  font-size: var(--type-aux-size);
+  font-weight: 600;
+}
+
+.qc-decide-hint {
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+}
+
+.qc-decide-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qc-reason {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.qc-page {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.qc-page .qc-head {
+  flex: none;
+  padding: 12px 16px 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.qc-page .qc-head h3 {
+  margin: 0;
+  gap: 10px;
+  font-size: var(--type-section-size);
+  letter-spacing: var(--type-section-ls);
+  color: var(--text);
+}
+
+.qc-page .qc-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 8px 10px;
+}
+
+.qc-page .qc-issue {
+  padding: 0;
+  font-size: var(--type-body-size);
+}
+
+.qc-page .qc-decide {
+  flex: none;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--hairline);
+  background: var(--material-card-strong);
+}
+
+/* 问题行的「看画面」按钮：贴右对齐的次级动作。 */
+.qc-watch {
+  padding: 1px 10px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--type-aux-size);
+  white-space: nowrap;
+}
+
+
+.rwc-outcome select {
+  max-width: 200px;
+}
+
+/* 问题行：原因 + 一句话人话解释（上下两行，原因过长时截断） */
+.qc-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.qc-plain {
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+/* ---- 审核页：逐条判定（通过 / 不通过）+ 提交闸门 ---- */
+/* 行内容与判定组并排：内容可压缩（省略号），判定按钮不缩。 */
+.qc-page .qc-issue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qc-row {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.qc-progress {
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.qc-verdict {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.qc-v {
+  padding: 3px 10px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--type-aux-size);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .qc-v:hover {
+    border-color: var(--text-3);
+    color: var(--text);
+  }
+}
+
+.qc-v:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+.qc-v.on {
+  font-weight: 600;
+}
+
+.qc-v-pass.on {
+  border-color: transparent;
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.qc-v-fail.on {
+  border-color: transparent;
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.qc-policy {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--type-micro-size);
+  line-height: 1.5;
+}
+
+/* 上次审核结论（重开一集时的状态回显） */
+.chip.qc-last.accept {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.chip.qc-last.reject_data {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.chip.qc-last.escalate {
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+/* ---- QC 覆盖与训练阻断（schema=2 报告，§7.1/§9） ---- */
+.qc-coverage {
+  margin: 0 0 var(--space-3);
+}
+
+.qc-coverage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+}
+
+.qc-coverage-title {
+  font-size: var(--type-micro-size);
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+
+.qc-coverage-scroll {
+  overflow-x: auto;
+  contain: paint;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+}
+
+.qc-coverage-table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: var(--type-micro-size);
+}
+
+.qc-coverage-table th,
+.qc-coverage-table td {
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.qc-coverage-table thead th {
+  color: var(--text-3);
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--bg-sunken);
+}
+
+.qc-coverage-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.qc-cov-stream,
+.qc-cov-num {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.qc-cov-reason {
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.qc-cov-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  background: var(--tint-gray-bg);
+  color: var(--tint-gray-fg);
+}
+
+.qc-cov-ex-completed {
+  background: var(--tint-green-bg);
+  color: var(--tint-green-fg);
+}
+
+.qc-cov-ex-insufficient,
+.qc-cov-ex-not_run {
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+}
+
+.qc-cov-ex-error {
+  background: var(--tint-red-bg);
+  color: var(--tint-red-fg);
+}
+
+.qc-cov-result.qc-cov-res-finding {
+  color: var(--tint-orange-fg);
+}
+
+.qc-cov-result.qc-cov-res-unknown {
+  color: var(--text-3);
+}
+
+.qc-blockers {
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid color-mix(in srgb, var(--tint-red-fg) 35%, transparent);
+  border-radius: var(--radius-control);
+  background: var(--tint-red-bg);
+}
+
+.qc-blockers-title {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-micro-size);
+  color: var(--tint-red-fg);
+}
+
+.qc-blockers-list,
+.qc-limits-list {
+  margin: 0;
+  padding-left: 1.1em;
+}
+
+.qc-blockers-list li,
+.qc-limits-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 2px 0;
+}
+
+.qc-blockers-list code,
+.qc-limits-list code {
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
+
+.qc-blockers-text,
+.qc-limits-list span {
+  color: var(--text-3);
+}
+
+.qc-limits {
+  margin-top: var(--space-2);
+  font-size: var(--type-micro-size);
+  color: var(--text-3);
+}
+
+.qc-limits summary {
+  cursor: pointer;
+}

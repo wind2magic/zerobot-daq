@@ -1,0 +1,64 @@
+# sp-worker systemd 单元（部署样例）
+# 资源限制对应 SP-CLIENT-ARCH-001 §8：CPU、内存、文件描述符、临时空间与进程数受限。
+
+[Unit]
+Description=Storage Platform Conversion Worker (sp-worker)
+Documentation=file:/opt/storage-platform/worker/README.md
+After=network-online.target
+Wants=network-online.target
+# 崩溃循环保护：连续 5 次启动失败后进入 failed，避免 systemd 无限重启。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sp-worker
+Group=sp-worker
+EnvironmentFile=/etc/sp/sp-worker.env
+WorkingDirectory=/var/lib/sp-worker
+# 令牌等敏感参数只经 EnvironmentFile 注入环境变量；不写进 ExecStart
+# 命令行——/proc/<pid>/cmdline 对同机所有用户可读，令牌会因此泄露。
+ExecStart=/opt/storage-platform/.venv/bin/sp-worker
+Restart=on-failure
+RestartSec=5
+
+# 资源限制（§8）
+CPUQuota=50%
+MemoryMax=2G
+TasksMax=64
+LimitNOFILE=8192
+# PrivateTmp 隔离 /tmp：转换临时目录不与服务端共享，且受 tmpfs 空间约束。
+PrivateTmp=true
+TemporaryFileSystem=/tmp:size=8g
+
+# 加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sp-worker
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+# 与服务端一致的加固项。
+ProtectControlGroups=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# 注意：Worker 主进程需要网络领取任务与传输数据，因此单元级不禁止网络，并且
+# **不得配置 PrivateNetwork=yes**——那会同时切断任务 API 与数据传输。
+# 转换子进程的隔离由 sp_worker/sandbox.py 负责：unshare --user --map-root-user --net
+# （user+network namespace，网络内只留回环）+ 子进程入口的 Landlock 文件 allowlist +
+# 清理后的环境变量 + 父进程 PR_SET_DUMPABLE=0。本版只有这一种后端，不提供
+# PrivateNetwork 或容器降级开关：
+# 能力不足时 Worker 在领取任务前以非零配置错误退出（决策设计 D7）；运行期隔离失效
+# （Landlock 建立失败、实际隔离启动失败）则以非零退出停止 Worker，由 Restart=on-failure 判定。
+# EnvironmentFile 应保持 root:root、0600；转换子进程的 Landlock allowlist 刻意不含
+# /etc/sp（凭据目录），父 Worker 仍只接触清理后的运行环境。
+# 保留的残留风险：allowlist 为兼容 ffmpeg/tempfile/multiprocessing 放行了共享 /tmp 与
+# /dev/shm 的读写，转换器因此能读到同机其它进程留在那里的明文；下面的 PrivateTmp=true
+# 把它缩小到本服务实例范围。allowlist 内 /etc 只有 passwd/group/localtime/ld.so.cache
+# （只读），/etc/shadow 仍被拒。
+
+[Install]
+WantedBy=multi-user.target

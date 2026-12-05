@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "record_type": "platform_package",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "platform_conversion",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "platform_annotation",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "platform_qc",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "platform_review",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "platform_snapshot",
+      "payload_schema_version": 1,
+      "origin": "NATIVE",
+      "payload_definition": "native_fact"
+    },
+    {
+      "record_type": "episode_summary",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "episode_summary"
+    },
+    {
+      "record_type": "training_run",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "training_run"
+    },
+    {
+      "record_type": "checkpoint",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "checkpoint"
+    },
+    {
+      "record_type": "data_usage",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "data_usage"
+    },
+    {
+      "record_type": "evaluation",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "evaluation"
+    },
+    {
+      "record_type": "candidate",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "candidate"
+    },
+    {
+      "record_type": "model_release",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "model_release"
+    },
+    {
+      "record_type": "model_adaptation",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "model_adaptation"
+    },
+    {
+      "record_type": "runtime_manifest",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "runtime_manifest"
+    },
+    {
+      "record_type": "deployment_event",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "deployment_event"
+    },
+    {
+      "record_type": "runtime_event",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "runtime_event"
+    },
+    {
+      "record_type": "runtime_loaded",
+      "payload_schema_version": 1,
+      "origin": "EXTERNAL",
+      "payload_definition": "runtime_event"
+    }
+  ]
+}

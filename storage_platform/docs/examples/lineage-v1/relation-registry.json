@@ -1,0 +1,552 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "type": "stored_as",
+      "from_kinds": [
+        "episode"
+      ],
+      "to_kinds": [
+        "package"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "converted_to",
+      "from_kinds": [
+        "package"
+      ],
+      "to_kinds": [
+        "package"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "derived_from",
+      "from_kinds": [
+        "derived_episode"
+      ],
+      "to_kinds": [
+        "episode"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "materialized_in",
+      "from_kinds": [
+        "derived_episode"
+      ],
+      "to_kinds": [
+        "package"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "annotated_as",
+      "from_kinds": [
+        "derived_episode"
+      ],
+      "to_kinds": [
+        "annotation"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "checked_by",
+      "from_kinds": [
+        "annotation"
+      ],
+      "to_kinds": [
+        "qc"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "reviewed_by",
+      "from_kinds": [
+        "qc"
+      ],
+      "to_kinds": [
+        "review"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "snapshot_contains",
+      "from_kinds": [
+        "snapshot"
+      ],
+      "to_kinds": [
+        "derived_episode"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SNAPSHOT_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "snapshot_uses_evidence",
+      "from_kinds": [
+        "snapshot"
+      ],
+      "to_kinds": [
+        "annotation",
+        "qc",
+        "review"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SNAPSHOT_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [
+        "ADMISSION"
+      ],
+      "min_input_roles": 1
+    },
+    {
+      "type": "declared_input_of_run",
+      "from_kinds": [
+        "snapshot"
+      ],
+      "to_kinds": [
+        "run"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "DECLARED_SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "consumed_by_run",
+      "from_kinds": [
+        "derived_episode",
+        "annotation"
+      ],
+      "to_kinds": [
+        "run"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "RUN_USAGE_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RUN"
+      ],
+      "allowed_input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET",
+        "INSTRUCTION",
+        "ANNOTATION_TARGET",
+        "UNKNOWN"
+      ],
+      "min_input_roles": 1
+    },
+    {
+      "type": "consumed_for_train",
+      "from_kinds": [
+        "derived_episode",
+        "annotation"
+      ],
+      "to_kinds": [
+        "checkpoint"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "CONFIRMED_TRAIN_USE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "CHECKPOINT"
+      ],
+      "allowed_input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET",
+        "INSTRUCTION",
+        "ANNOTATION_TARGET",
+        "UNKNOWN"
+      ],
+      "min_input_roles": 1
+    },
+    {
+      "type": "used_for_val",
+      "from_kinds": [
+        "derived_episode",
+        "annotation"
+      ],
+      "to_kinds": [
+        "evaluation"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "EVALUATION_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RUN",
+        "CHECKPOINT"
+      ],
+      "allowed_input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET",
+        "INSTRUCTION",
+        "ANNOTATION_TARGET",
+        "UNKNOWN"
+      ],
+      "min_input_roles": 1
+    },
+    {
+      "type": "used_for_test",
+      "from_kinds": [
+        "derived_episode",
+        "annotation"
+      ],
+      "to_kinds": [
+        "evaluation"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "EVALUATION_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RUN",
+        "CHECKPOINT"
+      ],
+      "allowed_input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET",
+        "INSTRUCTION",
+        "ANNOTATION_TARGET",
+        "UNKNOWN"
+      ],
+      "min_input_roles": 1
+    },
+    {
+      "type": "excluded_from_run",
+      "from_kinds": [
+        "derived_episode"
+      ],
+      "to_kinds": [
+        "run"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "EXCLUDED",
+      "impact_continues": false,
+      "allowed_scopes": [
+        "RUN",
+        "CHECKPOINT"
+      ],
+      "allowed_input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET",
+        "INSTRUCTION",
+        "ANNOTATION_TARGET",
+        "UNKNOWN"
+      ],
+      "min_input_roles": 0
+    },
+    {
+      "type": "produced_checkpoint",
+      "from_kinds": [
+        "run"
+      ],
+      "to_kinds": [
+        "checkpoint"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "evaluated_checkpoint",
+      "from_kinds": [
+        "checkpoint"
+      ],
+      "to_kinds": [
+        "evaluation"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "EVALUATION_ONLY",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "proposed_as_candidate",
+      "from_kinds": [
+        "checkpoint"
+      ],
+      "to_kinds": [
+        "candidate"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "approved_as_candidate",
+      "from_kinds": [
+        "checkpoint"
+      ],
+      "to_kinds": [
+        "candidate"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "declared_release_source",
+      "from_kinds": [
+        "checkpoint",
+        "candidate"
+      ],
+      "to_kinds": [
+        "release"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "DECLARED_SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "adapted_to_release",
+      "from_kinds": [
+        "checkpoint",
+        "candidate"
+      ],
+      "to_kinds": [
+        "release"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "requires_runtime",
+      "from_kinds": [
+        "release"
+      ],
+      "to_kinds": [
+        "runtime"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "ENVIRONMENT",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "targeted_by_deployment",
+      "from_kinds": [
+        "release"
+      ],
+      "to_kinds": [
+        "deployment"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "PLANNED_TARGET",
+      "impact_continues": false,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "operated_service",
+      "from_kinds": [
+        "deployment"
+      ],
+      "to_kinds": [
+        "service"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "loaded_by_service",
+      "from_kinds": [
+        "release"
+      ],
+      "to_kinds": [
+        "service"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "CONFIRMED_LOAD",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "used_by_episode",
+      "from_kinds": [
+        "service"
+      ],
+      "to_kinds": [
+        "episode"
+      ],
+      "trace": "IN",
+      "impact": "OUT",
+      "classification": "CONFIRMED_EPISODE_USE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "initialized_from",
+      "from_kinds": [
+        "run"
+      ],
+      "to_kinds": [
+        "checkpoint"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    },
+    {
+      "type": "resumed_from",
+      "from_kinds": [
+        "run"
+      ],
+      "to_kinds": [
+        "checkpoint"
+      ],
+      "trace": "OUT",
+      "impact": "IN",
+      "classification": "SOURCE",
+      "impact_continues": true,
+      "allowed_scopes": [
+        "RECORD"
+      ],
+      "allowed_input_roles": [],
+      "min_input_roles": 0
+    }
+  ]
+}

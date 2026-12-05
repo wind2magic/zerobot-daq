@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "run_id": "run-fixture-001",
+  "attempt_id": "attempt-001",
+  "step": 1000,
+  "inventory_file": "checkpoint-files.json",
+  "inventory_sha256": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+}

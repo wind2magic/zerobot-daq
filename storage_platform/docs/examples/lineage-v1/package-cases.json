@@ -1,0 +1,14 @@
+[
+  {
+    "directory": "basic-transfer",
+    "transfer_id": "transfer-basic-001"
+  },
+  {
+    "directory": "usage-transfer",
+    "transfer_id": "transfer-usage-001"
+  },
+  {
+    "directory": "robot-transfer",
+    "transfer_id": "transfer-robot-001"
+  }
+]

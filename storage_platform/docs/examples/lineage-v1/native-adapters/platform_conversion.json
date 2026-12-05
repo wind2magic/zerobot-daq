@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "record_type": "platform_conversion",
+  "native_id": "platform_conversion/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/v6/completed",
+  "subject": {
+    "kind": "package",
+    "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "source_ref": {
+    "package_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "version": 6,
+    "manifest_digest": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "native_ref": null,
+  "source": {
+    "path": "conversion/report.json",
+    "sha256": "932cb8617fe959c7dfd26d3f890830393972dfcb13b4d05b180c266007756e90",
+    "locator": {
+      "kind": "json_pointer",
+      "value": ""
+    }
+  },
+  "links": [
+    {
+      "type": "converted_to",
+      "from": {
+        "kind": "package",
+        "id": "dddddddddddddddddddddddddddddddd",
+        "version": 1,
+        "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "to": {
+        "kind": "package",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    },
+    {
+      "type": "derived_from",
+      "from": {
+        "kind": "derived_episode",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "to": {
+        "kind": "episode",
+        "id": "robot-native/batch-001/attempt-001"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    },
+    {
+      "type": "materialized_in",
+      "from": {
+        "kind": "derived_episode",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "episode_index": 0,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "to": {
+        "kind": "package",
+        "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "version": 6,
+        "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    }
+  ],
+  "gaps": [
+    {
+      "field": "source_frame_map",
+      "reason": "NOT_RECORDED"
+    },
+    {
+      "field": "source_time_range",
+      "reason": "NOT_RECORDED"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "deployment_id": "deployment-fixture-001",
+  "robot_id": "robot-fixture",
+  "kind": "start",
+  "target_release_id": "release-fixture-001",
+  "event_seq": 1,
+  "at": "2026-11-10T00:00:00Z",
+  "phase": "committed",
+  "service_run_id": "service-fixture-001"
+}

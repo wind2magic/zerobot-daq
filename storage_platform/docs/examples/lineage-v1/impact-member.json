@@ -1,0 +1,574 @@
+{
+  "schema_version": 1,
+  "query_id": "77777777777777777777777777777777",
+  "project_id": "11111111111111111111111111111111",
+  "direction": "IMPACT",
+  "root": {
+    "kind": "derived_episode",
+    "id": "00000000000000000000000000000001",
+    "version": 6,
+    "episode_index": 0
+  },
+  "purposes": [
+    "source",
+    "snapshot",
+    "declared",
+    "train",
+    "deployment",
+    "runtime"
+  ],
+  "as_of_registration_seq": 10,
+  "observed_at": "2026-11-10T00:00:00Z",
+  "nodes": [
+    {
+      "node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "ref": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "46f3786ca0adc7577d45865fc766214c",
+      "ref": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "942540c3ebc4c883f784475d55f85c2c",
+      "ref": {
+        "kind": "service",
+        "id": "service-fixture-001"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "9d3dd60cc9def58649987ad22fe62aaa",
+      "ref": {
+        "kind": "deployment",
+        "id": "deployment-fixture-001"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "a960e4ec5698cf083113db3c65be93db",
+      "ref": {
+        "kind": "release",
+        "id": "release-fixture-001",
+        "digest": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "b7c8e5d99ecc7bed3e6eb889ab6769c1",
+      "ref": {
+        "kind": "episode",
+        "id": "robot-fixture/online/attempt-001"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "c19ebb389d932d1890b340f1762b5991",
+      "ref": {
+        "kind": "run",
+        "id": "run-fixture-001"
+      },
+      "state": "KNOWN"
+    },
+    {
+      "node_id": "f796c126a339f9cf929759ea1ba17861",
+      "ref": {
+        "kind": "derived_episode",
+        "id": "00000000000000000000000000000001",
+        "version": 6,
+        "episode_index": 0
+      },
+      "state": "KNOWN"
+    }
+  ],
+  "edges": [
+    {
+      "relation_id": "15d56d1c3309af47a9e8ea391dca98cf",
+      "type": "targeted_by_deployment",
+      "from_node_id": "a960e4ec5698cf083113db3c65be93db",
+      "to_node_id": "9d3dd60cc9def58649987ad22fe62aaa",
+      "evidence_ids": [
+        "d42e848e249826d89ad34363e869e06d"
+      ],
+      "fact_sha256": "3803397b1684f0aed20338c57bc05bcf5b09eb016b2e39deca0ec0f111eea7a5",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 7,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "18866a06be48646f8c817b9669d39dd2",
+      "type": "loaded_by_service",
+      "from_node_id": "a960e4ec5698cf083113db3c65be93db",
+      "to_node_id": "942540c3ebc4c883f784475d55f85c2c",
+      "evidence_ids": [
+        "005ca3609fc530d60c6b0bb66d60b733"
+      ],
+      "fact_sha256": "ebbf8a34c657585dbd4f860bc53b35f1ab625581bd8e11c908bd33bd12c2a995",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 8,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+      "type": "adapted_to_release",
+      "from_node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "to_node_id": "a960e4ec5698cf083113db3c65be93db",
+      "evidence_ids": [
+        "906cd40f36d98c9f39fc606b2549af17"
+      ],
+      "fact_sha256": "84ecc1b14d53aa4e5197d678b954536f4963d4c0d86c7f2c006c6604c546f66f",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 6,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "3138989d6498eebe307e50f68d71cefb",
+      "type": "snapshot_contains",
+      "from_node_id": "46f3786ca0adc7577d45865fc766214c",
+      "to_node_id": "f796c126a339f9cf929759ea1ba17861",
+      "evidence_ids": [
+        "29451fe4aebc1ceb2bc051ab3cf3f869"
+      ],
+      "fact_sha256": "8fcc575013fb5dadfe5a817581c623845b29ff545e0578b816bfb8e0763ce5ed",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 1,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "4988782275d41c537dc669ce2c68d6d1",
+      "type": "used_by_episode",
+      "from_node_id": "942540c3ebc4c883f784475d55f85c2c",
+      "to_node_id": "b7c8e5d99ecc7bed3e6eb889ab6769c1",
+      "evidence_ids": [
+        "a1c74633daab19955548e1e5041fc333"
+      ],
+      "fact_sha256": "5859525e145d0258db173f37bf3759fa2919afba962294c01f353175e85fc204",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 9,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "550285afb114d421dc6587e6ad363c83",
+      "type": "produced_checkpoint",
+      "from_node_id": "c19ebb389d932d1890b340f1762b5991",
+      "to_node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "evidence_ids": [
+        "03f18e36a505ede523fc3900988ec39f"
+      ],
+      "fact_sha256": "b2f998ddd21e24b9e032315c833be77c10b1208d1e40729ebab09d9d43fb5ce7",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 3,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "8b1f5a4d29d89e8c5c0785e868eb462c",
+      "type": "declared_release_source",
+      "from_node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "to_node_id": "a960e4ec5698cf083113db3c65be93db",
+      "evidence_ids": [
+        "0bd912e5368184e6d34fca06e9acab17"
+      ],
+      "fact_sha256": "4fecba54a40593c950febb5c278a3a6836ccd19c1bce4ed2e221f92f6d410246",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 4,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "b235295638797050a50dba17965ef68a",
+      "type": "declared_input_of_run",
+      "from_node_id": "46f3786ca0adc7577d45865fc766214c",
+      "to_node_id": "c19ebb389d932d1890b340f1762b5991",
+      "evidence_ids": [
+        "749735d26c38f115e1fcb4046a2af0ba"
+      ],
+      "fact_sha256": "f49cafe417be8b8113c0b5210273f23439c913dc13479903723bb8d44d7d452d",
+      "scope": "RECORD",
+      "input_roles": [],
+      "valid_from_seq": 2,
+      "valid_to_seq": null
+    },
+    {
+      "relation_id": "c31f27e859dfbc2fd7f71704b0e31c31",
+      "type": "consumed_for_train",
+      "from_node_id": "f796c126a339f9cf929759ea1ba17861",
+      "to_node_id": "00d588fd8b26f34150dd4fb8c4d17931",
+      "evidence_ids": [
+        "0060644830c43b0943bddd689cd22b2e"
+      ],
+      "fact_sha256": "84dfd3c580075aaed75288e83d98d394a9e8758d9ae7af9cae805bc44242584a",
+      "scope": "CHECKPOINT",
+      "input_roles": [
+        "OBSERVATION",
+        "ACTION_TARGET"
+      ],
+      "valid_from_seq": 10,
+      "valid_to_seq": null
+    }
+  ],
+  "gaps": [
+    {
+      "node_id": "c19ebb389d932d1890b340f1762b5991",
+      "evidence_id": null,
+      "code": "USAGE_PARTIAL",
+      "message": "运行的其它成员和继承来源仍有缺口；本查询只枚举指定成员的影响"
+    }
+  ],
+  "impacts": [
+    {
+      "entity": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "classification": "CONFIRMED_TRAIN_USE",
+      "training_basis": "CONFIRMED",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [
+        "ACTION_TARGET",
+        "OBSERVATION"
+      ],
+      "path": [
+        "c31f27e859dfbc2fd7f71704b0e31c31"
+      ],
+      "evidence_ids": [
+        "0060644830c43b0943bddd689cd22b2e"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "checkpoint",
+        "run_id": "run-fixture-001",
+        "attempt_id": "attempt-001",
+        "step": 1000,
+        "digest": "482ac649ac6ffa76bf6a273301dd5e6db34d63e0c22df13d35427ef4e019282a"
+      },
+      "classification": "DECLARED_SOURCE",
+      "training_basis": "DECLARED",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a",
+        "550285afb114d421dc6587e6ad363c83"
+      ],
+      "evidence_ids": [
+        "03f18e36a505ede523fc3900988ec39f",
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "snapshot",
+        "id": "snapshot-fixture-001",
+        "digest": "9a037884e4bb9920c6c33b0547d3252c4ed283ff96022dbeda27623e79b8b64b"
+      },
+      "classification": "SNAPSHOT_ONLY",
+      "training_basis": "UNKNOWN",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb"
+      ],
+      "evidence_ids": [
+        "29451fe4aebc1ceb2bc051ab3cf3f869"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "service",
+        "id": "service-fixture-001"
+      },
+      "classification": "CONFIRMED_LOAD",
+      "training_basis": "CONFIRMED",
+      "runtime_basis": "LOAD_REPORTED",
+      "is_inherited": false,
+      "input_roles": [
+        "ACTION_TARGET",
+        "OBSERVATION"
+      ],
+      "path": [
+        "c31f27e859dfbc2fd7f71704b0e31c31",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "18866a06be48646f8c817b9669d39dd2"
+      ],
+      "evidence_ids": [
+        "005ca3609fc530d60c6b0bb66d60b733",
+        "0060644830c43b0943bddd689cd22b2e",
+        "906cd40f36d98c9f39fc606b2549af17"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "service",
+        "id": "service-fixture-001"
+      },
+      "classification": "CONFIRMED_LOAD",
+      "training_basis": "DECLARED",
+      "runtime_basis": "LOAD_REPORTED",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a",
+        "550285afb114d421dc6587e6ad363c83",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "18866a06be48646f8c817b9669d39dd2"
+      ],
+      "evidence_ids": [
+        "005ca3609fc530d60c6b0bb66d60b733",
+        "03f18e36a505ede523fc3900988ec39f",
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba",
+        "906cd40f36d98c9f39fc606b2549af17"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "deployment",
+        "id": "deployment-fixture-001"
+      },
+      "classification": "PLANNED_TARGET",
+      "training_basis": "CONFIRMED",
+      "runtime_basis": "TARGET_ONLY",
+      "is_inherited": false,
+      "input_roles": [
+        "ACTION_TARGET",
+        "OBSERVATION"
+      ],
+      "path": [
+        "c31f27e859dfbc2fd7f71704b0e31c31",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "15d56d1c3309af47a9e8ea391dca98cf"
+      ],
+      "evidence_ids": [
+        "0060644830c43b0943bddd689cd22b2e",
+        "906cd40f36d98c9f39fc606b2549af17",
+        "d42e848e249826d89ad34363e869e06d"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "deployment",
+        "id": "deployment-fixture-001"
+      },
+      "classification": "PLANNED_TARGET",
+      "training_basis": "DECLARED",
+      "runtime_basis": "TARGET_ONLY",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a",
+        "550285afb114d421dc6587e6ad363c83",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "15d56d1c3309af47a9e8ea391dca98cf"
+      ],
+      "evidence_ids": [
+        "03f18e36a505ede523fc3900988ec39f",
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba",
+        "906cd40f36d98c9f39fc606b2549af17",
+        "d42e848e249826d89ad34363e869e06d"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "release",
+        "id": "release-fixture-001",
+        "digest": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156"
+      },
+      "classification": "CONFIRMED_TRAIN_USE",
+      "training_basis": "CONFIRMED",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [
+        "ACTION_TARGET",
+        "OBSERVATION"
+      ],
+      "path": [
+        "c31f27e859dfbc2fd7f71704b0e31c31",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50"
+      ],
+      "evidence_ids": [
+        "0060644830c43b0943bddd689cd22b2e",
+        "906cd40f36d98c9f39fc606b2549af17"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "release",
+        "id": "release-fixture-001",
+        "digest": "6a4711ff5d46ae5923d48c75d110b28f61ccbcf73fce1ac3f0b8f57375718156"
+      },
+      "classification": "DECLARED_SOURCE",
+      "training_basis": "DECLARED",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a",
+        "550285afb114d421dc6587e6ad363c83",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50"
+      ],
+      "evidence_ids": [
+        "03f18e36a505ede523fc3900988ec39f",
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba",
+        "906cd40f36d98c9f39fc606b2549af17"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "episode",
+        "id": "robot-fixture/online/attempt-001"
+      },
+      "classification": "CONFIRMED_EPISODE_USE",
+      "training_basis": "CONFIRMED",
+      "runtime_basis": "EPISODE_USE_REPORTED",
+      "is_inherited": false,
+      "input_roles": [
+        "ACTION_TARGET",
+        "OBSERVATION"
+      ],
+      "path": [
+        "c31f27e859dfbc2fd7f71704b0e31c31",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "18866a06be48646f8c817b9669d39dd2",
+        "4988782275d41c537dc669ce2c68d6d1"
+      ],
+      "evidence_ids": [
+        "005ca3609fc530d60c6b0bb66d60b733",
+        "0060644830c43b0943bddd689cd22b2e",
+        "906cd40f36d98c9f39fc606b2549af17",
+        "a1c74633daab19955548e1e5041fc333"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "episode",
+        "id": "robot-fixture/online/attempt-001"
+      },
+      "classification": "CONFIRMED_EPISODE_USE",
+      "training_basis": "DECLARED",
+      "runtime_basis": "EPISODE_USE_REPORTED",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a",
+        "550285afb114d421dc6587e6ad363c83",
+        "24edbfa5b0d7cae9ddd3775ac2ecbc50",
+        "18866a06be48646f8c817b9669d39dd2",
+        "4988782275d41c537dc669ce2c68d6d1"
+      ],
+      "evidence_ids": [
+        "005ca3609fc530d60c6b0bb66d60b733",
+        "03f18e36a505ede523fc3900988ec39f",
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba",
+        "906cd40f36d98c9f39fc606b2549af17",
+        "a1c74633daab19955548e1e5041fc333"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    },
+    {
+      "entity": {
+        "kind": "run",
+        "id": "run-fixture-001"
+      },
+      "classification": "DECLARED_SOURCE",
+      "training_basis": "DECLARED",
+      "runtime_basis": "NOT_APPLICABLE",
+      "is_inherited": false,
+      "input_roles": [],
+      "path": [
+        "3138989d6498eebe307e50f68d71cefb",
+        "b235295638797050a50dba17965ef68a"
+      ],
+      "evidence_ids": [
+        "29451fe4aebc1ceb2bc051ab3cf3f869",
+        "749735d26c38f115e1fcb4046a2af0ba"
+      ],
+      "gap_codes": [
+        "USAGE_PARTIAL"
+      ]
+    }
+  ],
+  "coverage": {
+    "scope": "REGISTERED_EVIDENCE",
+    "native_backfill_state": "PARTIAL",
+    "usage": "partial",
+    "known_training_members": 1,
+    "confirmed_training_members": 1,
+    "unconfirmed_training_members": 0,
+    "reasons": [
+      "SYNTHETIC_NATIVE_PROJECTION",
+      "USAGE_PARTIAL"
+    ]
+  },
+  "counts": {
+    "nodes": 8,
+    "edges": 9,
+    "gaps": 1,
+    "impacts": 12
+  },
+  "truncated": false,
+  "truncation_reasons": []
+}

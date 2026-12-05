@@ -1,0 +1,9 @@
+{
+  "attempt": 1,
+  "lease_token": "synthetic-check-lease-token-000000001",
+  "state": "SUCCEEDED",
+  "response_model": "example-vision-fixed-001",
+  "latency_ms": 150,
+  "error_code": null,
+  "credential_generation": "deployment-fixture-001"
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "snapshot_id": "snapshot-native-adapters-001",
+  "synthetic_projection": true,
+  "episodes": [
+    {
+      "episode_id": "robot-native/batch-001/attempt-001",
+      "evidence_file": "evidence/episode-000000.json",
+      "evidence_sha256": "13db0b545a2c4d02b4db6eb1c3c77fab01c4373afbc77f655f880fb207a3defc"
+    }
+  ],
+  "splits_file": "splits.json",
+  "splits_sha256": "5871e6ff112060f387be671ea47b556e1baaffb94d8df5851d0e231727a0a916"
+}

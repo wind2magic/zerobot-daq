@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "service_run_id": "service-fixture-001",
+  "robot_id": "robot-fixture",
+  "deployment_id": "deployment-fixture-001",
+  "event_type": "loaded",
+  "event_seq": 2,
+  "observed_at": "2026-11-10T00:00:00Z",
+  "release_id": "release-fixture-001",
+  "runtime_id": "runtime-fixture-001",
+  "runtime_manifest_sha256": "9ebcb8486a890cd1b248d29076f99cab5042a08ec70c891fdc6020eb65bd859e",
+  "model_inventory_sha256": "0351b56c77bb0407eb3d89f6adb5982f00ec585a685a30dd7c88ba6cc99236c0",
+  "load_status": "succeeded",
+  "selftest": "passed",
+  "ready": true,
+  "failure_reason": null
+}

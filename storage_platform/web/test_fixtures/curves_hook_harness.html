@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>审核曲线 hook 渲染夹具</title>
+  </head>
+  <body>
+    <!-- 仅测试用：用真实 React 挂载 useReviewCurves，不启动整个应用/后端。
+         目的是观察"拦截态是否自激重渲染"与"身份切换是否遮蔽旧曲线"，
+         由 test_curves_hook_render.mjs 在真实 Chromium 里读取 window.__probe。 -->
+    <div id="root"></div>
+    <script type="module" src="./curves_hook_harness.tsx"></script>
+  </body>
+</html>

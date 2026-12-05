@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "record_type": "platform_package",
+  "native_id": "platform_package/dddddddddddddddddddddddddddddddd/v1/published",
+  "subject": {
+    "kind": "package",
+    "id": "dddddddddddddddddddddddddddddddd",
+    "version": 1,
+    "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "source_ref": null,
+  "native_ref": {
+    "kind": "PACKAGE_MANIFEST",
+    "package_id": "dddddddddddddddddddddddddddddddd",
+    "version": 1,
+    "manifest_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+    "sha256": "638d161dc12d838cc7515b985a037da9a91871896b1c68607f99a9636149f9ae"
+  },
+  "source": {
+    "path": "manifest.json",
+    "sha256": "638d161dc12d838cc7515b985a037da9a91871896b1c68607f99a9636149f9ae",
+    "locator": {
+      "kind": "json_pointer",
+      "value": ""
+    }
+  },
+  "links": [
+    {
+      "type": "stored_as",
+      "from": {
+        "kind": "episode",
+        "id": "robot-native/batch-001/attempt-001"
+      },
+      "to": {
+        "kind": "package",
+        "id": "dddddddddddddddddddddddddddddddd",
+        "version": 1,
+        "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "scope": "RECORD",
+      "input_roles": []
+    }
+  ],
+  "gaps": []
+}

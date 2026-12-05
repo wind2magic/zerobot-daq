@@ -1,0 +1,24 @@
+{
+  "attempt": 1,
+  "lease_token": "synthetic-only-lease-token-0000000001",
+  "outcome": "SUCCEEDED",
+  "call_id": "dddddddddddddddddddddddddddddddd",
+  "materialization_blob_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "output_blob_id": "ffffffffffffffffffffffffffffffff",
+  "response_metadata": {
+    "model": "example-vision-fixed-001",
+    "response_id": "fixture-response-001",
+    "request_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "response_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "http_status": 200,
+    "latency_ms": 150,
+    "parser_version": "ai-response@1.0.0",
+    "credential_generation": "deployment-fixture-001",
+    "provider_usage": {
+      "input_tokens": 120,
+      "output_tokens": 80,
+      "total_tokens": 200
+    }
+  },
+  "error_code": null
+}
