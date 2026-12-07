@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """统一定向运行本轮补齐的前端/后端测试程序。
 
-用途：新增测试分散在 pytest、C++ fuzz harness 与 8 个 Chromium 冒烟里；CI 的
+用途：新增测试分散在 pytest、C++ fuzz harness 与 10 个 Chromium 冒烟里；CI 的
 分 job 运行方式不适合本地一次性验收。本脚本按固定顺序串行执行，避免多个浏览器/
 编译进程互相抢资源，并在结尾给出 PASS/FAIL 清单与 JSON 汇总。
 
@@ -100,7 +100,6 @@ def _frontend(args: argparse.Namespace) -> list[dict]:
         ("perf-memory", "smoke_perf_memory.mjs",
          (["--record-only"] if args.record_only else [])),
         ("real-annotation", "smoke_real_annotation.mjs", []),
-        ("visual-pixels", "smoke_visual_pixels.mjs", []),
         ("real-conversions", "smoke_real_conversions.mjs", []),
     ]
     steps = []

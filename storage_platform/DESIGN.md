@@ -664,7 +664,9 @@ system-ui, sans-serif`
   + 测试契约 `test_design_tokens.mjs`（`--top-bar-h` 52px、`--track-h` 34px、字阶、
   `--event-font` 引用 `--type-aux-size`、`--radius-card` 10 / `--radius-pop` 12 /
   `--radius-control` 5、三级阴影存在性）与 `test_batch5_styles.mjs` 的行悬停断言
-  + 视觉基线 `test_fixtures/layout_baseline.json` 与 `visual_pixels/` 全量重录。
+  + 视觉基线 `test_fixtures/layout_baseline.json` 全量重录。（当时另有
+  `test_fixtures/visual_pixels/` 的 32 张 PNG 像素基线，已于 2026-12-07 连同
+  `smoke_visual_pixels.mjs` 一并移除，理由见 `docs/backend-regression-tests.md`。）
   保留项：信息架构、4px 间距基数、640/720/900 断点（+ 工作台 1180 例外）、动效预算、
   无障碍契约、`--track-h` / `--event-*` / `--ev-N` 事件几何。
 - **旧世界归档：纸面工作台（已废止）** —— 2026-11-09 至 2026-12-02。要点留档：

@@ -31,7 +31,6 @@ npm run test:cross-browser        # Chromium/Firefox+移动实跑；WebKit 缺�
 npm run test:components:browser   # CreatePackage/Transfers/Users/PackageDetail 真实 DOM
 npm run test:perf-memory:browser  # 首屏/DOM/heap 门禁（--record-only 只记录）
 npm run test:real-annotation:browser # 真实标注闭环：claim→draft→submit→review→刷新读回
-npm run test:visual-pixels        # 亮/暗主题 × 4 宽度像素基线（--update 重录）
 npm run test:real-conversions:browser # 真实 Worker 转换：浏览器创建→Worker 完成→产物下载
 npm run test:schema-contract      # docs/api.md ↔ handlers.cpp 路由/字段/错误码契约
 npm run test:upgrade-matrix       # 升级矩阵编排器单测（真实组合需 --release-dir）

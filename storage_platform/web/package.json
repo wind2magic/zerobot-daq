@@ -32,7 +32,6 @@
     "test:perf-memory:browser": "node smoke_perf_memory.mjs",
     "test:gap": "python3 ../scripts/run_gap_tests.py",
     "test:real-annotation:browser": "node smoke_real_annotation.mjs",
-    "test:visual-pixels": "node smoke_visual_pixels.mjs",
     "test:real-conversions:browser": "node smoke_real_conversions.mjs",
     "test:schema-contract": "python3 -m pytest ../python/tests/test_api_schema_contract.py -q",
     "test:upgrade-matrix": "python3 -m pytest ../python/tests/test_upgrade_matrix.py -q"

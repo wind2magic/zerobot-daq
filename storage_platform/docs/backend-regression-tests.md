@@ -359,8 +359,13 @@ sudo/netem、真实录制文件等），缺前置必须报 SKIP 或非零退出�
 - **64 并发 / 5 分钟 soak 与门禁**：`perf_gate.py` 只记录了 10s 与 c64 基线；c64 出现 559 个
   503（`service_unavailable`/`database_unavailable`），是背压还是写路径瓶颈尚未判定；没有
   5 分钟稳定基线，也未启用 `--gate`。
-- **像素基线可移植性**：`smoke_visual_pixels.mjs` 绑定 Chromium/字体/OS，换 CI runner 需重录；
-  它不是跨机器像素门禁。
+- **像素基线（已移除，2026-12-07）**：原 `web/smoke_visual_pixels.mjs` 与
+  `web/test_fixtures/visual_pixels/`（32 张 PNG，4 页 × 4 宽度 × 亮/暗）已从仓库删除。
+  原因：基线绑定 Chromium/字体/OS，换 runner 必须重录，从来不是跨机器门禁；而任何一次
+  可见的样式改动都要连带重录 32 张二进制图，评审里看不出改了什么。现在这一层由
+  `smoke_visual_layout.mjs`（18 页 × 4 宽度 = 72 个状态的几何基线，JSON、可 diff）承担
+  布局回归；配色、阴影、圆角与主题适配**不再有自动门禁**，改样式时按 `DESIGN.md` 的
+  对比度表与 §窄屏与触屏改编 人工核对。
 - **真实转换器**：标注 E2E 的 preview/QC 包由夹具经公开接口构造，未执行真实
   `lerobot-v3-preview`/`lerobot-event-qc`；真实 `jsonl-compact` Worker 已由转换 E2E 覆盖。
 - **真实介质 / 跨机**：IO 只覆盖只读目录与 RLIMIT_FSIZE，不含 EIO、掉电、跨机网络；netem
