@@ -1219,6 +1219,24 @@ input[type="checkbox"].switch:disabled::before {
   border: var(--hairline-width) solid var(--hairline);
   border-radius: var(--radius-control);
   background: var(--bg-sunken);
+  /* 四段中文标签在 320–390px 放不下一行。宁可让槽体本身横向滚动，也不让
+     "原始数据(1)" 折成两行——折行的分段会把槽体撑高，且同一控件内两种行高不齐。
+     滚动时槽体保留圆角与边框；末段可完整滚入（padding-inline 给末段留出贴边）。 */
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+
+.seg::-webkit-scrollbar,
+.segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.seg button,
+.segmented button {
+  white-space: nowrap;
+  flex: none;
 }
 
 .seg button,

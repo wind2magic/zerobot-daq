@@ -12,6 +12,7 @@
  */
 
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ApiClient } from "./api/client";
 import {
   getLeaveNotice,
@@ -33,9 +34,6 @@ import { ProjectPicker } from "./components/ProjectPicker";
 import { Sidebar } from "./components/Sidebar";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { usePopoverA11y } from "./components/usePopoverA11y";
-import { HomePage } from "./pages/Home";
-
-
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { LineagePageContext } from "./pages/lineage/shared";
 
@@ -43,6 +41,8 @@ import type { LineagePageContext } from "./pages/lineage/shared";
 // 才有意义的三条页面，改为按需加载，首屏只执行外壳与列表 / 详情页。
 // 加载期间由下方 Suspense 给出占位卡；chunk 拉取失败抛给外层 ErrorBoundary，
 // 与页面渲染异常走同一条恢复路径（切路由时随 resetKey 复位）。
+// 首页同样按路由加载：概览卡片与降级逻辑只在首页需要，不应计入外壳入口预算。
+const HomePage = lazy(() => import("./pages/Home").then((m) => ({ default: m.HomePage })));
 const AnnotationPage = lazy(() =>
   import("./pages/Annotation").then((m) => ({ default: m.AnnotationPage })),
 );
@@ -112,6 +112,10 @@ const LineageConflictsPage = lazy(() =>
 const LineageConflictDetailPage = lazy(() =>
   import("./pages/lineage/LineageConflicts").then((m) => ({ default: m.LineageConflictDetailPage })),
 );
+// 操作说明是纯静态长文档，按路由懒加载：不占首屏入口，只读用户也能直接打开。
+const OperationsManual = lazy(() =>
+  import("./help/OperationsManual").then((m) => ({ default: m.OperationsManual })),
+);
 
 export type Page =
   | "home"
@@ -135,6 +139,7 @@ export type Page =
   | "lineage-evidence"
   | "lineage-conflicts"
   | "lineage-conflict"
+  | "manual"
   | "invalid";
 
 /**
@@ -242,6 +247,8 @@ export function readHash(strHash: string): {
   if (hash === "users") return { page: "users" };
   if (hash === "ai-openai-settings") return { page: "ai-openai-settings" };
   if (hash === "status") return { page: "status" };
+  // 操作说明：纯静态说明页，不需要项目上下文。
+  if (hash === "manual") return { page: "manual" };
   // 血缘路由（§15.2）：所有详情 ID 都是平台不透明 32hex；非法段判 invalid，
   // 绝不把任意字符串拼进 API 路径再依赖编码兜底。
   if (hash === "lineage") return { page: "lineage" };
@@ -696,14 +703,24 @@ function Shell({
             {session.user.display_name || session.user.username}
           </span>
           <span className={`transfer-chip ${jsTransferCap.strTone}`} title={jsTransferCap.strTitle}>{jsTransferCap.strLabel}</span>
+          {/* 窄屏顶栏一行只放得下三项，这两项按钮在 ≤640px 收起为图标 +
+              读屏可达的完整名称（.visually-hidden 保留可访问名称，不删字）。 */}
           <button
             ref={settingsBtnRef}
+            className="topbar-action"
             aria-expanded={showSettings}
             onClick={() => setShowSettings((v) => !v)}
           >
-            连接…
+            <svg className="topbar-ico" width="16" height="16" viewBox="0 0 16 16" fill="none"
+              stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+              <path d="M2 5h12M2 11h12" />
+              <circle cx="10" cy="5" r="1.9" fill="var(--material-card)" />
+              <circle cx="6" cy="11" r="1.9" fill="var(--material-card)" />
+            </svg>
+            <span className="topbar-label">连接…</span>
           </button>
           <button
+            className="topbar-action"
             disabled={bNavBusy}
             onClick={() => {
               // 退出登录会卸载标注工作台，因此走导航事务：守卫检查与实际登出在同一事务里，
@@ -718,9 +735,17 @@ function Shell({
               });
             }}
           >
-            退出登录
+            <svg className="topbar-ico" width="16" height="16" viewBox="0 0 16 16" fill="none"
+              stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M6.5 3H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h2.5M10 5.5 12.5 8 10 10.5M12.2 8H6.2" />
+            </svg>
+            <span className="topbar-label">退出登录</span>
           </button>
-          {showSettings && (
+          {/* 连接配置挂在 body 上而不是 .topbar 里：顶栏是 sticky + backdrop-filter，
+              自建合成层并裁切内容，弹层若留在里面，手机端从顶栏底缘向下展开的浮层
+              会有一半被顶栏裁掉（平板/手机实测）。挂到 body 后仍靠 .settings 的
+              position: fixed 贴着触发按钮的顶栏定位，桌面外观不变。 */}
+          {showSettings && createPortal((
             <section className="settings" aria-label="连接配置" ref={settingsRef} role="dialog">
               <h2>连接配置</h2>
               <label>
@@ -774,7 +799,7 @@ function Shell({
                 </button>
               </div>
             </section>
-          )}
+          ), document.body)}
         </div>
       </header>
 
@@ -807,6 +832,8 @@ function Shell({
               api.isAdmin
                 ? <AiOpenAiSettingsPage key={`${strSessionKey}|ai-openai-settings`} api={api} />
                 : <NoPermission strLabel="管理员" />
+            ) : page.page === "manual" ? (
+              <OperationsManual />
             ) : !bHasProject ? (
               // 没有当前项目时不渲染数据页：先选项目（§6.3），不自动选择第一个项目。
               <ProjectPicker />

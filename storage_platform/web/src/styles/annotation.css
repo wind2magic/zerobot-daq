@@ -247,6 +247,17 @@ details.wb-banner > .wb-banner {
   backdrop-filter: blur(12px) saturate(140%);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
   white-space: nowrap;
+  /* 悬浮条挂的是 absolute 定位，宽度由内容撑开——不封顶时"播放 / AI 质检 /
+     未就绪 / 画面：完整 / 0 路相机 · 只读"这一排会直接伸出相机区，把整页横向撑开
+     （390px 实测 scrollWidth 509）。封顶后改为横向滚动，控制条仍是控制条。 */
+  max-width: calc(100% - 24px);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.cam-controls::-webkit-scrollbar {
+  display: none;
 }
 
 .cam-controls button {

@@ -11,6 +11,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+// 数据包表的窄屏读法（≤639px 记录行网格）与列集收敛的分界：见该文件的 Table Restack Rule。
+import "./PackageList.responsive.css";
 import { ApiClient, PackagePage, PackageSummary, SpApiError } from "../api/client";
 import { canDo } from "../auth/permissions";
 import { useConfirmAction } from "../components/ConfirmDialog";
@@ -619,20 +621,34 @@ export function PackageListPage({ api }: { api: ApiClient }) {
                     <span className="num">{item.entry_count ?? 0}</span>{" "}
                     <span className="unit">个文件</span>
                   </div>
-                  {/* 容器变窄后隐藏的列在这里补齐，读屏与窄屏用户不丢字段。 */}
+                  {/* 容器变窄后隐藏的列在这里补齐，读屏与窄屏用户不丢字段。
+                      宽屏（641px 起）用"·"把段串成一条；手机（≤639px）改用
+                      .package-sub-list 逐字段成行——手机把表格重排成记录行后，
+                      串行文字会折成一团，分字段才扫得动。非当前断点的段仍由
+                      .package-sub-narrow / .package-sub-tight 控制显隐。 */}
                   <div className="package-sub muted small">
                     <span className="package-sub-mid">
                       {"最新 v"}{item.latest_version}
-                      {" · 设备 "}{item.device ?? "-"}
-                      {" · 标签 "}{Object.entries(item.tags ?? {}).map(([k, v]) => `${k}=${v}`).join(", ") || "-"}
-                      {" · 发布 "}{item.published_at ?? "-"}
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">{"设备 "}{item.device ?? "-"}</span>
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">
+                        {"标签 "}{Object.entries(item.tags ?? {}).map(([k, v]) => `${k}=${v}`).join(", ") || "-"}
+                      </span>
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">{"发布 "}{item.published_at ?? "-"}</span>
                     </span>
                     <span className="package-sub-narrow">
-                      {" · "}{item.kind === "derived" ? "转换数据集" : "原始数据集"}
-                      {" · 任务 "}{item.task ?? "-"}
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">
+                        {item.kind === "derived" ? "转换数据集" : "原始数据集"}
+                      </span>
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">{"任务 "}{item.task ?? "-"}</span>
                     </span>
                     <span className="package-sub-tight">
-                      {" · 采集 "}{item.captured_at ?? "-"}
+                      <span className="package-sub-sep">{" · "}</span>
+                      <span className="package-sub-field">{"采集 "}{item.captured_at ?? "-"}</span>
                     </span>
                   </div>
                 </td>

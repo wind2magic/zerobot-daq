@@ -299,11 +299,16 @@
     top: 0;
     bottom: 0;
     z-index: 60;
-    /* 抽屉仍按桌面展开宽（220px）出；与折叠态无关，窄屏不进入图标折叠。 */
+    /* 抽屉仍按桌面展开宽（220px）出；与折叠态无关，窄屏不进入图标折叠。
+       安全带：底部 home indicator 区域留白，最后一项不被遮住。 */
     width: var(--sidebar-w);
+    height: 100dvh;
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
     transform: translateX(-100%);
     transition: transform var(--dur-panel) var(--ease-drawer);
     box-shadow: var(--shadow-pop);
+    /* 抽屉内部滚动到边界时不把滚动传给背后的页面（iOS 的滚动链）。 */
+    overscroll-behavior: contain;
   }
 
   /* 抽屉打开：挂 .open；窄屏不进入图标折叠态（空间本就有限） */
@@ -399,6 +404,22 @@
   }
 }
 
+/* 窄屏顶栏：与 side-brand 同一套内边距（12px），左缘对齐。
+   顶栏右侧只剩三项（项目切换 / 连接 / 账号），三项在 390px 下已放不下，
+   因此 ≤640px 用两段网格：项目切换独占一行并吃满宽度，连接与账号落在第二行右对齐。
+   代价是手机顶栏从 52px 长到约 111px（占 844px 视口的 13%）。因此手机上顶栏不再
+   贴顶（见下一条 position: static）：它有 111px 高，再 sticky 就等于把 13% 的视口
+   永久让给身份与出口，而手机上导航的出口是汉堡——那才是需要常驻的那个。
+   收窄它只能靠把项目切换或账号移进抽屉，但"我在哪个项目"与"退出"是这一层唯一的
+   身份与出口，不该藏进二级导航；两行各 44px 命中目标 + 8px 内边距已是下限。
+
+   ≤640px 顶栏不粘顶：随内容滚走，把高度还给列表。返回时用汉堡打开抽屉。
+   宽屏（641–900px）顶栏仍是单行 52px，粘顶代价可接受，保持真正 sticky。 */
+@media (max-width: 640px) {
+  .topbar {
+    position: static;
+  }
+}
 @media (max-width: 640px) {
   .transfer-chip {
     display: none;
@@ -406,31 +427,94 @@
 
   .topbar {
     padding: 8px 12px;
-    gap: 10px;
+    gap: 8px;
   }
 
-  /* 窄屏顶栏：项目名 + 连接 + 退出三项并排时宽度不够，允许换行会散成两行
-     且右缘参差。改为不换行 + 收缩到等宽，让三项始终在同一条线上。 */
+  /* 网格而不是 flex-wrap：三项 + 换行会让右缘参差，且项目名被压成"项目:测"。
+     第一行只有项目切换（它会自己撑满），第二行是连接与账号。 */
   .topbar-right {
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-    gap: 6px;
-    min-width: 0;
     flex: 1;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "project project"
+      ". account";
+    align-items: center;
+    gap: 6px 8px;
   }
 
-  /* 项目名承担识别信息，给足宽度；连接/退出是操作，够按即可。
-     三者不等分，避免"项目："被压成"项目;"。 */
+  /* 子元素按 DOM 顺序落位：项目切换 → 账号胶囊 → 连接 → 退出登录。
+     账号出现在第二行右端，操作按钮跟在它左边，重排后仍读作"我是谁，然后能做什么"。 */
+  .topbar-right > :nth-child(1) { grid-area: project; min-width: 0; }
+  .topbar-right > :nth-child(2) { grid-area: account; }
+  .topbar-right > :nth-child(3) { display: none; } /* transfer-chip：≤640 已有上面那条隐藏 */
+  .topbar-right > :nth-child(4) { grid-column: 1; grid-row: 2; justify-self: end; }
+  .topbar-right > :nth-child(5) { grid-column: 2; grid-row: 2; }
+
+  /* 项目名承担识别信息：单行省略，不折行；按钮不收缩。 */
   .topbar-right > * {
     min-width: 0;
-    flex: 0 1 auto;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  }
+
+  .topbar-right > button,
+  .topbar-right > .user-chip {
+    flex: none;
     white-space: nowrap;
   }
 
-  .topbar-right > :first-child {
-    flex: 1 1 auto;
+  /* 连接配置弹层：桌面是挂在按钮下方的 popover（top: 100%），手机上一行只放得下图标，
+     向下展开会被顶栏裁掉。手机上改为从按钮所在行向下铺满内容的浮层——宽度吃满
+     减两倍内边距，向上贴住顶栏底缘，不再依赖触发按钮的位置与宽度。 */
+  .settings {
+    position: fixed;
+    top: var(--top-bar-h);
+    right: var(--space-3);
+    left: var(--space-3);
+    width: auto;
+    max-height: calc(100dvh - var(--top-bar-h) - var(--space-4));
+    overflow-y: auto;
+    transform-origin: top center;
+  }
+
+  @starting-style {
+    .settings {
+      opacity: 0;
+      transform: scale(0.98) translateY(-4px);
+    }
+  }
+
+  /* 图标化：图标是 44px 的命中目标，完整名称进 .visually-hidden 保留可访问名称。
+     只收视觉，不收语义——读屏仍读到"连接…"与"退出登录"，测试的按名定位也照旧。 */
+  .topbar-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0;
+    width: var(--control-h-touch);
+    min-width: var(--control-h-touch);
+    color: var(--text-2);
+  }
+
+  .topbar-action:disabled {
+    color: var(--text-3);
+  }
+
+  .topbar-ico {
+    flex: none;
+  }
+
+  .topbar-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 }
 

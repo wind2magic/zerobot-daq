@@ -212,27 +212,31 @@
   table.package-table .package-sub-narrow { display: inline; }
 }
 
-@container package-table (max-width: 639px) {
-  /* 手机：名称 + 匹配版本 + 操作；采集时间进二级行。 */
-  table.package-table .col-time { display: none; }
-  table.package-table th.col-check { width: 36px; }
-  table.package-table th.col-name { width: auto; }
-  table.package-table th.col-ver-match { width: 82px; }
-  table.package-table th.col-actions { width: 84px; }
-  table.package-table th,
-  table.package-table td { padding: var(--space-2); }
-  table.package-table td.col-name .mono { display: none; }
-  table.package-table .package-sub-tight { display: inline; }
-}
-
 /* ---- 触屏目标 ---- */
 
 /* 触屏设备最小触控目标 44px，桌面保持紧凑的行高密度。 */
+/* 触屏档：命中目标一律 44px。顶栏同样适用——触屏笔记本与平板在 900px 以上
+   仍走桌面外壳，但输入方式是手指，汉堡与顶栏控件不能停在 34px。 */
 @media (pointer: coarse) {
-  .nav-burger { min-width: 44px; }
+  .nav-burger {
+    min-width: var(--control-h-touch);
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
+  }
+
+  /* 抽屉宽度：220px 在 320px 机上吃掉 69% 视口，屏幕再窄就没有"浮起"可言。
+     取 min(220px, 82vw) 并按安全区让位——刘海屏横向安全区不遮住第一列图标。 */
+  .sidebar {
+    width: min(var(--sidebar-w), 82vw);
+    padding-left: max(12px, env(safe-area-inset-left));
+  }
   table.package-table th.col-check { width: 60px; }
   table.package-table .col-check { padding: 0 8px; }
   .package-select-target {
+    /* 触屏档的命中框：单元格内 44×44 的可点区，框由行内 padding 对中。
+       box-sizing 必须压住，否则 44px 宽 + 14px padding 会算成 72px，
+       命中框溢出到相邻列下面，手指点在框右半时点到的是相邻格（实测）。 */
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -252,11 +256,6 @@
   .copy-btn {
     min-height: 44px;
     padding-block: 8px;
-  }
-
-  .nav-burger {
-    width: 44px;
-    height: 44px;
   }
 
   .nav-item,

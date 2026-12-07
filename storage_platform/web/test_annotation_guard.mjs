@@ -127,8 +127,19 @@ const nodes = (node, out = []) => {
   if (typeof node === "object") { out.push(node); nodes(node.props?.children, out); }
   return out;
 };
+// 元素的可访问名称：递归收集字符串 children，跳过 .visually-hidden 之类的视觉隐藏片段
+// 不影响 accname 的计算——这里只做"按钮叫这个名字"的匹配，不需要按 CSS 判断可见性。
+const accessibleText = (node) => {
+  if (node === null || node === undefined || node === false) return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(accessibleText).join("");
+  if (typeof node === "object") return accessibleText(node.props?.children);
+  return "";
+};
 const buttonByText = (tree, strText) => {
-  const found = nodes(tree).find((x) => x.type === "button" && x.props.children === strText);
+  const found = nodes(tree).find(
+    (x) => x.type === "button" && accessibleText(x.props.children) === strText,
+  );
   assert.ok(found, `未找到按钮「${strText}」`);
   return found;
 };
@@ -166,6 +177,8 @@ async function runReclaimScenario(strReadRace = null) {
     const req = (name) => {
       if (name === "react") return React;
       if (name === "react/jsx-runtime") return jsx;
+      // createPortal 在这个无 DOM 的测试里退化为直接渲染子树。
+      if (name === "react-dom") return { createPortal: (el) => el };
       if (name.includes("transfers/filesystem")) return { supportsDirectoryDownload: () => false, supportsFileDownload: () => false };
       if (name.includes("components/useModalA11y")) return { useModalA11y: () => {} };
       if (name.includes("auth/permissions")) return { canDo: () => true, kPermissionLabels: {} };
@@ -408,6 +421,8 @@ async function runEndpointScenario() {
     const req = (name) => {
       if (name === "react") return React;
       if (name === "react/jsx-runtime") return jsx;
+      // createPortal 在这个无 DOM 的测试里退化为直接渲染子树。
+      if (name === "react-dom") return { createPortal: (el) => el };
       if (name.includes("transfers/filesystem")) return { supportsDirectoryDownload: () => false, supportsFileDownload: () => false };
       if (name.includes("components/useModalA11y")) return { useModalA11y: () => {} };
       if (name.includes("auth/permissions")) return { canDo: () => true, kPermissionLabels: {} };
@@ -525,7 +540,13 @@ async function runEndpointScenario() {
   await settle();
 
   // 先准备连接设置面板，再制造未保存编辑。
-  buttonByText(shellTree, "连接…").props.onClick();
+  // 顶栏"连接…"按钮在 ≤640px 图标化后，children 变成 [<svg/>, <span>连接…</span>]；
+  // 这里按可访问名称定位，而不是要求 children 恰好是字符串。
+  const settingsBtn = nodes(shellTree).find(
+    (x) => x.type === "button" && accessibleText(x) === "连接…",
+  );
+  assert.ok(settingsBtn, "未找到按钮「连接…」");
+  settingsBtn.props.onClick();
   await settle();
   const settings = nodes(shellTree).find((x) => x.type === "section" && x.props["aria-label"] === "连接配置");
   assert.ok(settings, "应显示连接配置");

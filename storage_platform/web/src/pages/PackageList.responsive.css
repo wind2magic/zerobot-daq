@@ -1,0 +1,196 @@
+/* =============================================================================
+   数据包表的窄屏读法（≤639px，容器查询 container: package-table）
+   -----------------------------------------------------------------------------
+   从 dialog.css 移到这里，因为它有一条必须走查的约束：
+
+   **The Table Restack Rule.** ≤639px 时数据包表不再是一张表，而是"一条记录一行"：
+     勾选列 + 内容列；标题行（名称 + 匹配版本）→ 元数据逐字段成行 → 操作行；
+     表头视觉隐藏（clip-path），<table> 结构保留给读屏。
+   行是 CSS Grid，四个单元格都必须显式落位：
+     td.col-check → 列 1 行 1；td.col-name → 列 2 行 1；.package-sub → 列 2 行 2；
+     td.col-actions → 列 2 行 3。
+   漏掉任何一个，auto-placement 会把名称格塞进 44px 的勾选列，名称格（连同整个 <a>）
+   盖住复选框——手指点在框上点到的却是链接（实测），而且 320px 下名称会逐字竖排。
+
+   被隐藏的列必须在 .package-sub 里仍可读到（见 PackageList.tsx）：
+   手机显示时逐字段成行，宽屏用 "·" 串成一条，分隔符用 .package-sub-sep 控制。
+   ============================================================================= */
+
+@container package-table (max-width: 639px) {
+  /* 手机：表格改成"每行一条记录"。
+     390px 下 fixed 布局只剩 名称 102px + 匹配版本 82px + 操作 84px，名称被压成
+     "仓库采集 0921" 两行、二级行挤成一团。手机不是把 11 列硬塞进 390px，
+     而是换一种读法：表头像分组标题一样隐藏，每行是
+        [☐ 名称 —— v3 · 全部元数据]
+        [详情 · 转换]
+     名称与元数据左对齐占满一行，操作靠右落在同一行末端——一条记录只占两行，
+     且"数据包 / 匹配版本"这类只有宽屏才有意义的表头不再占据首屏。
+     读屏读到的字段与语义不变：<table> 结构保留，只是视觉上重排。 */
+  table.package-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  table.package-table,
+  table.package-table tbody {
+    display: block;
+  }
+
+  /* 两列：勾选列 + 内容列。宽屏那 11 列在手机只剩"一条记录"这一种读法，
+     再留三列会把名称挤成竖排（320px 实测"仓库采集0921"一列一个字）。
+     行 = 标题行（名称 + 匹配版本）→ 元数据 → 操作行。 */
+  table.package-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "check title"
+      ".     sub"
+      ".     actions";
+    grid-template-rows: auto auto auto;
+    align-items: baseline;
+    column-gap: 0;
+    row-gap: 6px;
+    padding: 14px var(--space-3) 14px var(--space-2);
+  }
+
+  table.package-table tbody tr + tr {
+    border-top: var(--hairline-width) solid var(--hairline);
+  }
+
+  table.package-table tbody td {
+    display: block;
+    border: none;
+    padding: 0;
+  }
+
+  /* 勾选列：16px 的框画在 44px 的命中区里，与操作按钮同一触控口径。
+     框对齐名称行（title 行），不随元数据块下沉。 */
+  table.package-table tbody td.col-check {
+    grid-area: check;
+    align-self: start;
+    /* 只在右侧留出命中区余量，不向行外溢出：向左 vent 会让 44px 的可点区压到
+       名称格下面，框本身于是被相邻单元格盖住、点不到（实测 tap 被 col-name 拦截）。 */
+    width: var(--control-h-touch);
+    min-width: var(--control-h-touch);
+  }
+
+  /* 框画在命中框正中。命中框是 44px，所以用 padding 对中而不是再嵌一层 flex：
+     嵌一层会让 44px 的 label 从单元格右缘溢出、压到名称格下面（实测 tap 被
+     col-name 拦截）。外面仍由 dialog.css 的 .package-select-target 给尺寸。 */
+  table.package-table tbody td.col-check .package-select-target {
+    display: block;
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
+    padding: 14px;
+  }
+
+  /* 标题行是一个子网格：名称在左、匹配版本贴右，二者同基线。 */
+  table.package-table tbody td.col-name {
+    grid-area: title;
+    max-width: none;
+    font-weight: var(--type-body-weight);
+    font-size: var(--type-body-size);
+  }
+
+  /* 名称指针句：文件名太长时按任意处断行，不让单行撑出视口。 */
+  table.package-table tbody td.col-name > a {
+    overflow-wrap: anywhere;
+  }
+
+  /* 完整 32 位 ID 留给详情页。 */
+  table.package-table tbody td.col-name .mono {
+    display: none;
+  }
+
+  /* 二级行：宽屏被隐藏的列在这里补齐。手机上一个字段一段，不再用"·"串成
+     一整段折行文字；每段以字段名开头，扫读时能直接找到设备/标签/时间。
+     每段是 .package-sub-field，分隔符 .package-sub-sep 在手机隐藏。 */
+  table.package-table .package-sub {
+    display: grid;
+    gap: 3px;
+    margin-top: 6px;
+    font-size: var(--type-callout-size);
+    line-height: var(--type-callout-lh);
+    color: var(--text-2);
+  }
+
+  table.package-table .package-sub-mid,
+  table.package-table .package-sub-narrow,
+  table.package-table .package-sub-tight {
+    display: contents;
+  }
+
+  table.package-table .package-sub-field {
+    display: block;
+  }
+
+  table.package-table .package-sub-sep {
+    display: none;
+  }
+
+  /* 匹配版本是单个数字，手机并进标题行右端；宽屏它自成一列。 */
+  table.package-table tbody td.col-ver-match {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    padding-left: var(--space-2);
+    text-align: right;
+    white-space: nowrap;
+    color: var(--text-2);
+  }
+
+  /* 名称与匹配版本同占标题行：名称撑满，版本贴右。 */
+  /* 名称格显式落在内容列：grid-area: title 在 ≤640 已被重写成两列命名区域，
+     这里必须再钉一次列行，否则 auto-placement 会把名称塞进 44px 的勾选列，
+     让名称格（连同整个 <a>）盖住复选框，手指点在框上点到的却是链接。 */
+  table.package-table tbody td.col-name {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  /* 行内在的二级行占据内容列（第 2 列）的元数据行。 */
+  table.package-table .package-sub {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  /* 操作行：★★ 是记录的主操作，收成实心按钮；其余是次级链接。
+     两个文字链接并排时中间那个"·"分隔符没有位置，直接删掉（真实操作按钮不是装饰）。 */
+  table.package-table tbody td.col-actions {
+    grid-column: 2;
+    grid-row: 3;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: var(--space-3);
+    margin-top: 2px;
+    text-align: left;
+    white-space: nowrap;
+    font-size: 0;
+  }
+
+  /* 44px 命中目标：操作在本行是主操作，给实心底，手指不用瞄准文字。 */
+  table.package-table tbody td.col-actions > a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--control-h-touch);
+    padding-inline: 16px;
+    border-radius: var(--radius-control);
+    font-size: var(--type-body-size);
+    text-decoration: none;
+  }
+
+  table.package-table tbody td.col-actions > a:first-child {
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+
+  table.package-table tbody td.col-actions > a:not(:first-child) {
+    color: var(--blue);
+  }
+}

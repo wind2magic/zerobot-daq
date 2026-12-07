@@ -2,7 +2,11 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover：让 env(safe-area-inset-*) 在刘海/home indicator 机型上生效，
+         抽屉与顶栏据此让位（没有这一条时 env() 恒为 0）。 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- 亮/暗两套外观都跟随系统：浏览器 UI（地址栏、表单控件）与页面同色，不影响主题层。 -->
+    <meta name="color-scheme" content="light dark" />
     <title>采集数据存储平台</title>
   </head>
   <body>
