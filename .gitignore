@@ -21,6 +21,7 @@ node_modules/
 /storage_platform/build/
 /storage_platform/build-*/
 /storage_platform/dist-release/
+/storage_platform/tmp/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -48,4 +49,5 @@ cmake_install.cmake
 .DS_Store
 
 # Local orchestration state
+/.impeccable/
 .slim/deepwork/

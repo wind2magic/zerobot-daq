@@ -11,7 +11,7 @@
 - C++20 服务的实现和头文件分别在 `src/`、`include/`。HTTP 网关通过 `StorageEngine` 访问存储。涉及 Raft 和 RocksDB 时，结合 `docs/store-architecture.md` 核对重放、快照和故障恢复语义。
 - 修改 HTTP 接口时同步检查 `docs/api.md`、`python/sp_client/` 和 `web/src/api/`。节点 RPC 契约在 `proto/engine.proto`。
 - 统一命令 `sp` 和管理命令 `sp-admin` 分别位于 `python/sp_cli/` 和 `python/sp_admin/`，使用说明见 `docs/cli.md`。转换和质检逻辑位于 `worker/sp_worker/` 和 `worker/qc/`。
-- React、TypeScript 和 Vite 前端位于 `web/`。保持现有中文界面和交互约定。构建会重写 `web/dist/` 中已跟踪的文件，验证前检查差异，必要时使用独立输出目录。
+- React、TypeScript 和 Vite 前端位于 `web/`。保持现有中文界面和交互约定。构建产物 `web/dist/` 和中间产物 `build*/`、`tmp/` 仅保留在本地，部署时从源码构建。
 
 ## 常用验证
 
