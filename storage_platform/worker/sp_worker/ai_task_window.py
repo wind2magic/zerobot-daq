@@ -207,6 +207,7 @@ def _build_annotation_window(
     *,
     rule_findings: Any,
     input_gaps: Collection[str],
+    unevidenced_tail_us: int = 0,
 ) -> Any:
     _require_empty_collection(rule_findings, k_err_invalid_input)
     allowed_labels: Dict[str, Collection[str]] = {
@@ -223,6 +224,7 @@ def _build_annotation_window(
         allowed_limitations=input_gaps,
         allowed_arms=plan.arms,
         label_names=dict(plan.label_names),
+        unevidenced_tail_us=unevidenced_tail_us,
     )
     return bundle, allowed_labels, None
 
@@ -233,6 +235,7 @@ def _build_qc_window(
     *,
     rule_findings: Any,
     input_gaps: Collection[str],
+    unevidenced_tail_us: int = 0,
 ) -> Any:
     v_segments = [
         {
@@ -436,6 +439,7 @@ def build_task_window(
     *,
     rule_findings: Sequence[Mapping[str, Any]] = (),
     input_gaps: Collection[str] = (),
+    unevidenced_tail_us: int = 0,
 ) -> BuiltTaskWindow:
     """构造单窗口 `PreparedPromptWindow` 与 `PinnedEvidenceRefs`。
 
@@ -446,6 +450,8 @@ def build_task_window(
             evidence_id 排序。
         rule_findings: QC 任务可选规则发现；标注任务必须为空。
         input_gaps: 调用方实际记录的输入缺口限制。
+        unevidenced_tail_us: 标注整集末尾真实的未采样 metadata 尾部长度；
+            只写入标注 Prompt 供模型知悉，QC 路径忽略。
 
     Returns:
         `BuiltTaskWindow`；`prepared` 可直接交给
@@ -477,7 +483,8 @@ def build_task_window(
     try:
         bundle, allowed_labels, expected_event_ids = fn_build(
             plan, result,
-            rule_findings=rule_findings, input_gaps=input_gaps)
+            rule_findings=rule_findings, input_gaps=input_gaps,
+            unevidenced_tail_us=unevidenced_tail_us)
     except prompts.AiPromptError:
         raise AiTaskWindowError(k_err_prompt) from None
 

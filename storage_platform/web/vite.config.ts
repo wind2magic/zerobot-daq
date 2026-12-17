@@ -1,5 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import {
+  createAiLocalDispatchPlugin,
+  isAiLocalDispatchConfigured,
+} from "./ai-local-dispatch.mjs";
 
 // Web UI 与 C++ 后端代码完全分离：开发/预览时把 API 请求代理到后端，
 // 浏览器始终同源访问，避免跨域；生产部署由受控 Web 服务器承担同样的转发。
@@ -10,6 +14,16 @@ const proxy = {
   "/v1": kBackend,
   "/health": kBackend,
 };
+
+// 本机 AI 派发只挂在 preview 上（不是 dev），且必须 SP_AI_DISPATCH_DIR 与
+// SP_AI_DISPATCH_PROJECT_ID 同时显式设置；SP_AI_SYNTHETIC_PACKAGES_FILE 可选——
+// 省略即不做包限制，配置后必须精确命中 {package_id, source_version,
+// source_manifest_digest} pin，缺失/空/不安全一律 fail closed。
+// 未启用时 plugins 与改动前完全一致。
+const vPlugins = [react()];
+if (isAiLocalDispatchConfigured(process.env)) {
+  vPlugins.push(createAiLocalDispatchPlugin({ env: process.env }));
+}
 
 // 代码分割（P1-10）：
 // - vendor-react：react/react-dom/scheduler 是体积最大且几乎不变的部分，单独成 chunk
@@ -32,7 +46,7 @@ const manualChunks = (id: string): string | undefined => {
 };
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: vPlugins,
   // 上传首次使用哈希 Worker 时再发现依赖会触发整页重载，导致文件句柄和作业中断。
   optimizeDeps: { include: ["hash-wasm"] },
   build: {

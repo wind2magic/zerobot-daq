@@ -114,9 +114,21 @@ console.log("P1-10 时间轴：pointermove 经 requestAnimationFrame 按帧合�
   check(/onSelect\(/.test(strEventDown) && /onRevealEvent\?\.\(/.test(strEventDown) &&
         !/setMenu\(/.test(strEventDown),
         "onEventDown 选中事件并定位画面，不弹菜单");
-  check(/onDoubleClick=/.test(strTsx) && /onContextMenu=/.test(strTsx) &&
+  check(/e\.preventDefault\(\)[\s\S]*?e\.currentTarget\.focus\(\{ preventScroll: true \}\)/.test(strEventDown),
+        "指针选中事件时保留键盘焦点但不滚动时间轴");
+  check(/current\.kind === "move" && !current\.bMoved\)\) return/.test(strEventMove),
+        "事件指针未越过拖动阈值时不改动事件几何（避免点击定位后的映射变化误拖）");
+  // 新契约：事件条是自由文本，点击/双击事件条直接编辑备注；标签菜单只由
+  // 右键、条上 caret 或 Shift+Enter 等显式动作打开，不再由双击触发。
+  check(/onDoubleClick=\{\(e\) => \{[\s\S]{0,240}?fnOpenEditor\(/.test(strTsx),
+        "双击事件条打开文字编辑（不再弹标签菜单）");
+  check(/onContextMenu=\{\(e\) => \{[\s\S]{0,240}?fnOpenMenu\(/.test(strTsx) &&
         /className="event-caret"/.test(strTsx),
-        "标签菜单由双击、右键或条上 caret 显式打开");
+        "标签菜单只由右键或条上 caret 等显式动作打开");
+  check(/el\.focus\(\{ preventScroll: true \}\)/.test(strTsx),
+        "打开事件行内编辑器时不触发时间轴滚动");
+  check(/event-editor/.test(strTsx),
+        "事件条文字用行内输入框编辑（自由文本，不再列预设标签按钮）");
   check(/trackRef\.current/.test(strEventDown) && /setPointerCapture\(e\.pointerId\)/.test(strEventDown) &&
         /dragRef\.current = \{[\s\S]*?kind: "move"/.test(strEventDown),
         "onEventDown 启动平移手势，指针捕获挂在轨道容器（事件块重排不丢捕获）");
@@ -160,6 +172,22 @@ console.log("缩放方向、总览与事件导航");
   check(/上一事件/.test(strTsx) && /下一事件/.test(strTsx) &&
         /个事件在窗口外/.test(strTsx),
         "提供上一/下一事件与窗口外事件提示");
+}
+
+console.log("行内文字编辑：输入法组合与点事件字幕");
+{
+  // 中文标注词在候选未上屏时按 Enter/Escape 属于候选确认/取消，不能提交或关闭编辑器。
+  check(/e\.nativeEvent\.isComposing \|\| e\.keyCode === 229/.test(strTsx),
+        "编辑器按键处理先判输入法组合（isComposing / keyCode 229）再处理 Enter/Escape");
+  check(/e\.key === "Enter" && !e\.shiftKey/.test(strTsx),
+        "Enter 提交、Shift+Enter 换行仍然保留");
+  // 瞬时事件只有 18px 命中区，字幕必须显示在菱形旁而不是被隐藏。
+  check(!/\.event\.point \.event-text \{\s*display: none;/.test(strCss),
+        "点事件不再隐藏字幕");
+  check(/\.event\.point \.event-text \{[\s\S]*?position: absolute;/.test(strCss),
+        "点事件字幕绝对定位在菱形旁，不改变命中区与布局");
+  check(/point-label-left/.test(strTsx) && /\.event\.point\.point-label-left \.event-text/.test(strCss),
+        "靠右边界时字幕翻到菱形左侧，避免被轨道裁掉");
 }
 
 console.log(nFailed === 0 ? "\n时间轴定位与合并契约全部通过" : `\n存在失败：${nFailed} 项`);

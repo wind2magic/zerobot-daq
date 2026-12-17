@@ -43,6 +43,16 @@ const kItems: { key: Page; label: string; icon: ReactNode }[] = [
     ),
   },
   {
+    key: "feedback-receipts",
+    label: "线上反馈",
+    icon: (
+      <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+        <path d="M3 2.5h10v11l-2-1.2-3 1.2-3-1.2-2 1.2v-11Z" />
+        <path d="M5.5 5.5h5M5.5 8h5" />
+      </svg>
+    ),
+  },
+  {
     key: "lineage",
     label: "血缘",
     icon: (
@@ -124,14 +134,16 @@ const kItems: { key: Page; label: string; icon: ReactNode }[] = [
       </svg>
     ),
   },
+  { key: "manual", label: "操作说明", icon: <span aria-hidden="true">▤</span> },
 ];
 
-// 一级项按使用顺序分 3 组：找包/传输/转换 → 标注/审核/抽样/训练 → 系统。
+// 一级项按使用顺序分 4 组：数据查找与交接 → 标注/审核/抽样/训练 → 系统 → 帮助。
 // 分组只建立视觉结构，不增加项数；首页独立成组，是总览入口，不属任何工作流。
 const kGroups: { label: string; keys: Page[] }[] = [
-  { label: "数据", keys: ["packages", "transfers", "conversions"] },
+  { label: "数据", keys: ["packages", "transfers", "conversions", "feedback-receipts", "lineage"] },
   { label: "质量", keys: ["annotation", "review", "sampling", "training", "active-learning", "collection-tasks"] },
   { label: "系统", keys: ["status", "users", "ai-openai-settings"] },
+  { label: "帮助", keys: ["manual"] },
 ];
 
 /**

@@ -10,12 +10,17 @@ import { useCallback, useEffect, useState } from "react";
 
 import { AnnotationLabel, SpApiError } from "../../api/client";
 
+export interface LabelSetView {
+  labels: AnnotationLabel[];
+  revision: number;
+}
+
 /**
  * 维护当前包版本的标签预设与版本号。
  *
  * @param api     标签读写接口，由调用方注入以便替换。
  * @param setNote 提示文案出口。
- * @returns 标签列表、版本号与保存函数；保存成功后列表与版本号一起更新。
+ * @returns 标签列表、版本号、保存函数，以及外部编排写入标签集合的入口。
  */
 export function useLabels(
   api: { listAnnotationLabels: () => Promise<{ labels: AnnotationLabel[]; revision: number }>;
@@ -40,6 +45,12 @@ export function useLabels(
     void loadLabels();
   }, [loadLabels]);
 
+  /** 外部编排（如 promoteClipLabel）已写入标签集合：同步本地状态，不再发 PUT。 */
+  const applyLabelSet = useCallback((res: LabelSetView) => {
+    setLabels(res.labels);
+    setLabelRevision(res.revision);
+  }, []);
+
   const saveLabels = useCallback(
     async (next: AnnotationLabel[]) => {
       try {
@@ -59,5 +70,5 @@ export function useLabels(
     [api, labelRevision, loadLabels, setNote],
   );
 
-  return { labels, labelRevision, saveLabels };
+  return { labels, labelRevision, saveLabels, applyLabelSet, refreshLabels: loadLabels };
 }

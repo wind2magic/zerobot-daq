@@ -144,7 +144,12 @@ class LineageClient:
     # ------------------------------------------------------------------
 
     def capability(self) -> dict:
-        """GET /v1/lineage/capability：开关、限制、登记水位与补登记状态。"""
+        """GET /v1/lineage/capability：开关、限制、登记水位与补登记状态。
+
+        Note:
+            响应原样返回。旧服务端可能不含可选字段 ``atomic_outbox``；新服务端在全局
+            lineage feature 上返回该标记，调用方不得把它当作每个项目的独立开关。
+        """
 
         return self.m_transport.request_json("GET", "/v1/lineage/capability")
 
@@ -544,15 +549,21 @@ class LineageClient:
         b_enabled: bool,
         *,
         opt_idempotency_key: Optional[str] = None,
+        opt_atomic_outbox: Optional[bool] = None,
     ) -> dict:
         """POST /v1/admin/features/lineage：以 CAS revision 开关血缘能力（管理员）。
 
         Note:
             关闭阻止新导入/查询/决定，但保留历史读取、取消与报告清理；重复开关由服务端按
             expected_revision 裁决，过期返回 409 lineage_revision_conflict。
+            ``opt_atomic_outbox`` 是全局 feature 上的可选原子 outbox 激活标记：缺省时
+            **不发送**该字段（兼容旧服务端），显式布尔值才进入请求体。标记只升不降；
+            旧服务端响应可能不含该字段，客户端按可选处理。
         """
 
         js_body = {"expected_revision": int(n_expected_revision), "enabled": bool(b_enabled)}
+        if opt_atomic_outbox is not None:
+            js_body["atomic_outbox"] = bool(opt_atomic_outbox)
         return self.m_transport.request_json(
             "POST",
             "/v1/admin/features/lineage",

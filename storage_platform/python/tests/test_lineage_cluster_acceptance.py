@@ -711,6 +711,9 @@ class _FakeClusterOrchestration:
         self.v_stopped: list[str] = []
         self.v_requests: list[str] = []
         self.v_lifecycle: list[tuple[str, str]] = []
+        # 换主模型：node-1 是初始 Leader；它被停机后 Leader 稳定交给 node-2，
+        # 重启只作为 follower 回归，不得把 Leader 再换回 node-1。
+        self.str_leader = "node-1"
 
     # -- 现场 ------------------------------------------------------------
     def bootstrap_all(self) -> None:
@@ -721,10 +724,14 @@ class _FakeClusterOrchestration:
 
     def start(self, str_node: str) -> None:
         self.v_lifecycle.append(("start", str_node))
+        if str_node in self.v_stopped:
+            self.v_stopped.remove(str_node)
 
     def stop(self, str_node: str) -> None:
         self.v_stopped.append(str_node)
         self.v_lifecycle.append(("stop", str_node))
+        if str_node == self.str_leader:
+            self.str_leader = next(n for n in self.k_nodes if n != str_node)
 
     def stop_all(self) -> None:
         self.v_requests.append("stop_all")
@@ -743,11 +750,10 @@ class _FakeClusterOrchestration:
         return True
 
     def wait_leader(self, v_nodes, n_timeout: float = 90.0):
-        return "node-1"
+        return self.str_leader if self.str_leader in v_nodes else None
 
     def probe_membership(self, str_node: str, str_as: str | None = None):
-        # node-1 是（已知的）旧 Leader；即使它被停掉也照旧返回，模拟竞态。
-        return {"leader_id": "node-1"}
+        return {"leader_id": self.str_leader}
 
 
 class _FakeClock:
@@ -968,12 +974,14 @@ def _fact_record_id(js_training_run, str_tag):
     return f"{js_training_run['run_id']}/{str_tag}/training/r1"
 
 
-def _fact_record_identity(js_training_run, str_tag, str_episode_id):
+def _fact_record_identity(js_training_run, str_tag, str_episode_id, js_checkpoint=None):
     """种子包产出的**真实记录身份**（对齐 `_build_seed_package` 的 records 形状）。
 
     - episode_summary：`record_id = robot-007/{tag}/attempt-001/summary/r1`；
     - training_run（可选）：`record_id = {run_id}/{tag}/training/r1`；只有 payload 的
       `initialization` 非 null 时解析器才产出 `initialized_from` 边，故在此一并记录。
+    - checkpoint（可选）：把 initialized_from 的端点登记为 KNOWN，使 impact 可反查；
+      `record_id = {checkpoint.run_id}/{tag}/checkpoint/r1`。
     """
     v_records = [{"record_type": "episode_summary",
                   "record_id": f"robot-007/{str_tag}/attempt-001/summary/r1",
@@ -983,6 +991,10 @@ def _fact_record_identity(js_training_run, str_tag, str_episode_id):
     if js_training_run is not None:
         v_records.append({"record_type": "training_run",
                           "record_id": _fact_record_id(js_training_run, str_tag),
+                          "record_sha256": _K_SHA_A})
+    if js_checkpoint is not None:
+        v_records.append({"record_type": "checkpoint",
+                          "record_id": f"{js_checkpoint['run_id']}/{str_tag}/checkpoint/r1",
                           "record_sha256": _K_SHA_A})
     return v_records
 
@@ -1126,12 +1138,13 @@ def _install_main(monkeypatch, tmp_path, v_events, cluster_ref):
     monkeypatch.setattr(smoke.sp_server, "server_bin", lambda *a, **k: path_bin)
     monkeypatch.setattr(smoke.subprocess, "run", lambda *a, **k: None)
     # 真实 `_build_seed_package` 会走 StorageClient 上传（真网络），编排测试必须桩掉。
-    # 签名必须与脚本一致（含 `js_training_run`）：`_seed_lineage` 以关键字传入它。
+    # 签名必须与脚本一致（含 `js_training_run` / `js_checkpoint`）：`_seed_lineage`
+    # 以关键字传入它们。
     # 桩只**记录**本次 transfer 的真实身份（records/record_id + training_run 的
     # initialization ref），**不**在此登记任何 root——登记只发生在导入 SUCCEEDED 时
     # （`_commit_transfer`），与服务端"导入成功才落盘/才推进水位"一致。
     def _seed_package_stub(cluster, map_headers, str_tag, str_episode_id, str_node,
-                           js_training_run=None):
+                           js_training_run=None, js_checkpoint=None):
         str_transfer_id = f"transfer-failover-{str_tag}"
         cluster_ref.setdefault("seeds", {})[str_transfer_id] = {
             "str_tag": str_tag, "str_node": str_node,
@@ -1139,9 +1152,11 @@ def _install_main(monkeypatch, tmp_path, v_events, cluster_ref):
             # `main` 随后就从这个 episode 根做 trace（smoke:1241-1243）。
             "str_episode_id": str_episode_id,
             "js_training_run": js_training_run,
+            "js_checkpoint": js_checkpoint,
             "v_records": None, "committed": False}
         js_seed = cluster_ref["seeds"][str_transfer_id]
-        js_seed["v_records"] = _fact_record_identity(js_training_run, str_tag, str_episode_id)
+        js_seed["v_records"] = _fact_record_identity(js_training_run, str_tag, str_episode_id,
+                                                     js_checkpoint)
         return {"transfer_id": str_transfer_id, "source_ref": {}}
 
     monkeypatch.setattr(smoke, "_build_seed_package", _seed_package_stub)
@@ -1261,6 +1276,35 @@ def test_main_requests_never_target_stopped_leader_after_failover(monkeypatch, t
                       if js_event.get("kind") == "request"
                       and js_event.get("url", "").endswith("/v1/lineage/imports")]
     assert v_import_nodes == ["node-1", "node-2"], v_import_nodes
+
+    # 严格全员门控：旧 Leader 回归事件必须早于第二次导入。缺少已确认成员容量时
+    # 不得提交写，更不能把离线期间的读通过冒充成写入成功。
+    b_rejoined = False
+    v_import_after_rejoin = []
+    for js_event in v_events:
+        if js_event.get("kind") == "start" and js_event.get("node") == "node-1":
+            b_rejoined = True
+        elif (js_event.get("kind") == "request"
+              and js_event.get("url", "").endswith("/v1/lineage/imports")):
+            v_import_after_rejoin.append(b_rejoined)
+    assert v_import_after_rejoin == [False, True], v_import_after_rejoin
+
+
+def test_main_rejects_old_leader_reacquiring_after_restart(monkeypatch, tmp_path):
+    """旧 Leader 重启后若重新当选，换主要求的"新 Leader 仍 distinct"即失效，必须失败。"""
+    v_events: list = []
+    cluster_ref: dict = {}
+
+    def _wait_leader(self, v_nodes, n_timeout: float = 90.0):
+        # 停机时 v_rest 不含 node-1 → 报 node-2；重启后全集群含 node-1 且未停机 →
+        # 模拟旧 Leader 复位。main 必须拒绝这种"换主后又回到旧 Leader"的结果。
+        if "node-1" in v_nodes and "node-1" not in self.v_stopped:
+            return "node-1"
+        return "node-2"
+
+    monkeypatch.setattr(_FakeClusterOrchestration, "wait_leader", _wait_leader)
+    _install_main(monkeypatch, tmp_path, v_events, cluster_ref)
+    assert smoke.main() == 1
 
 
 def test_main_stops_cluster_even_if_bootstrap_user_fails(monkeypatch, tmp_path):

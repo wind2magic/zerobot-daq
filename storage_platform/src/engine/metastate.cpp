@@ -630,6 +630,12 @@ bool MetaState::putGenericBatch(
         return true;
     }
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    if (m_upImpl->m_bFailNextBatch) {
+        // 测试缝（同 applyBatch）：整批拒绝，不构造/写入底层批，也不推进命令版本水位
+        // 或内存镜像。生产不设置该标记。
+        m_upImpl->m_bFailNextBatch = false;
+        return false;
+    }
     rocksdb::WriteOptions options;
     options.sync = true;
     rocksdb::WriteBatch batch;
@@ -679,6 +685,11 @@ bool MetaState::deleteRaw(const std::string &strCf, const std::string &strKey) {
 std::optional<std::string> MetaState::readRaw(const std::string &strCf,
                                               const std::string &strKey) {
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    if (!m_upImpl->m_strFailNextReadPrefix.empty() &&
+        strKey.rfind(m_upImpl->m_strFailNextReadPrefix, 0) == 0) {
+        m_upImpl->m_strFailNextReadPrefix.clear();
+        throw std::runtime_error("RocksDB 读取失败: injected read failure");
+    }
     std::string strValue;
     const rocksdb::Status status =
         m_upImpl->m_upDb->Get(rocksdb::ReadOptions(), handleFor(strCf), strKey, &strValue);

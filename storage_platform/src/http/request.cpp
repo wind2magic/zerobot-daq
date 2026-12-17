@@ -92,6 +92,15 @@ bool HttpRequest::hasHeader(std::string_view vName) const {
     return findHeader(vName) != nullptr;
 }
 
+int HttpRequest::headerCount(std::string_view vName) const {
+    const std::string strLowered = toLower(vName);
+    int nCount = 0;
+    for (const auto &[strKey, strValue] : m_vHeaders) {
+        if (strKey == strLowered) ++nCount;
+    }
+    return nCount;
+}
+
 std::optional<std::string> HttpRequest::joinedHeader(std::string_view vName) const {
     const std::string strLowered = toLower(vName);
     std::string strJoined;

@@ -146,6 +146,16 @@ def test_capability_is_a_read_without_write_headers():
     _assert_read_call(fake, "GET", "/v1/lineage/capability")
 
 
+def test_capability_optional_atomic_outbox_is_passed_through():
+    """新服务端的全局标记原样返回；旧响应不含该键也保持原样。"""
+
+    fake = _FakeTransport(
+        _StubResponse(js_body={"enabled": True, "atomic_outbox": True})
+    )
+    assert _client(fake).capability() == {"enabled": True, "atomic_outbox": True}
+    _assert_read_call(fake, "GET", "/v1/lineage/capability")
+
+
 def test_parsers_is_a_read_without_write_headers():
     """GET parsers：注册表全表不分页，因此不发送 limit/cursor。"""
 
@@ -654,6 +664,40 @@ def test_set_feature_sends_feature_write():
         "/v1/admin/features/lineage",
         {"expected_revision": 4, "enabled": True},
         "feature-1",
+    )
+
+
+@pytest.mark.parametrize("b_atomic", [True, False])
+def test_set_feature_sends_optional_atomic_outbox_when_explicit(b_atomic):
+    """显式给出的全局标记进入请求体；缺省路径由下一个用例证明不发送。"""
+
+    fake = _FakeTransport(_StubResponse(js_body={"revision": 5, "enabled": True}))
+    _client(fake).set_feature(
+        4,
+        True,
+        opt_idempotency_key="feature-atomic",
+        opt_atomic_outbox=b_atomic,
+    )
+    _assert_write_call(
+        fake,
+        "POST",
+        "/v1/admin/features/lineage",
+        {"expected_revision": 4, "enabled": True, "atomic_outbox": b_atomic},
+        "feature-atomic",
+    )
+
+
+def test_set_feature_omits_atomic_outbox_when_not_provided():
+    """缺省不发送 atomic_outbox，保持旧服务端请求体兼容。"""
+
+    fake = _FakeTransport(_StubResponse(js_body={"revision": 5, "enabled": True}))
+    _client(fake).set_feature(4, True, opt_idempotency_key="feature-default")
+    _assert_write_call(
+        fake,
+        "POST",
+        "/v1/admin/features/lineage",
+        {"expected_revision": 4, "enabled": True},
+        "feature-default",
     )
 
 

@@ -1120,7 +1120,217 @@ void testAdminQueuePromotionWaitsForCatchUp(const fs::path &pathRoot) {
     }
 }
 
+void testAdminQueueMembershipHandoffValidationAndIdempotency(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    sp::Config config = makeEngineConfig(pathRoot / "admin-queue-handoff");
+    fs::remove_all(config.m_pathRoot);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    setAdminQueueDrainPausedForTest(engine, true);
+    check(engine.start(), "handoff unit: engine starts");
+    waitAdminQueueLeaderForTest(engine, "handoff unit");
+
+    const MembershipConfView conf = engine.onMembershipConf();
+    // 1) Invalid op shape -> non-retryable rejection.
+    MembershipHandoffRequest invalidReq;
+    invalidReq.m_strAdminOpId = "op-invalid-1";
+    invalidReq.m_strOp = "unknown_op";
+    invalidReq.m_vVoters = {"node-1"};
+    const MembershipHandoffResponse invalidRes = engine.onHandoffMembership(invalidReq);
+    check(!invalidRes.m_bAccepted && !invalidRes.m_bRetryable &&
+              invalidRes.m_strErrorCode == "membership_handoff_invalid",
+          "handoff unit: invalid op rejected deterministically");
+
+    // 2) Stale expected_conf_index -> non-retryable rejection.
+    MembershipHandoffRequest staleReq;
+    staleReq.m_strAdminOpId = "op-stale-1";
+    staleReq.m_strOp = "cluster_change_membership";
+    staleReq.m_vVoters = {"node-1"};
+    staleReq.m_vLearners = {"node-2"};
+    staleReq.m_bHasExpectedConfIndex = true;
+    staleReq.m_u64ExpectedConfIndex = conf.m_u64CommittedConfIndex + 999;
+    const MembershipHandoffResponse staleRes = engine.onHandoffMembership(staleReq);
+    check(!staleRes.m_bAccepted && !staleRes.m_bRetryable &&
+              staleRes.m_strErrorCode == "membership_handoff_stale",
+          "handoff unit: stale expected_conf_index rejected deterministically");
+
+    // 3) Valid handoff adding learner node-2 -> accepted & proposed; replay is idempotent.
+    MembershipHandoffRequest addReq;
+    addReq.m_strAdminOpId = "op-handoff-add-learner";
+    addReq.m_strOp = "cluster_change_membership";
+    addReq.m_vVoters = {"node-1"};
+    addReq.m_vLearners = {"node-2"};
+    addReq.m_bHasExpectedConfIndex = conf.m_bAvailable;
+    addReq.m_u64ExpectedConfIndex = conf.m_u64CommittedConfIndex;
+    const MembershipHandoffResponse firstRes = engine.onHandoffMembership(addReq);
+    check(firstRes.m_bAccepted && firstRes.m_u64ConfIndex > 0,
+          "handoff unit: leader proposes valid handoff: " + firstRes.m_strErrorCode);
+
+    const MembershipHandoffResponse replayRes = engine.onHandoffMembership(addReq);
+    check(replayRes.m_bAccepted && replayRes.m_u64ConfIndex >= firstRes.m_u64ConfIndex,
+          "handoff unit: same admin_op_id and payload is idempotent");
+
+    // 4) Reusing admin_op_id with altered payload -> non-retryable conflict.
+    MembershipHandoffRequest conflictReq = addReq;
+    conflictReq.m_vLearners = {"node-3"};
+    const MembershipHandoffResponse conflictRes = engine.onHandoffMembership(conflictReq);
+    check(!conflictRes.m_bAccepted && !conflictRes.m_bRetryable &&
+              conflictRes.m_strErrorCode == "membership_handoff_conflict",
+          "handoff unit: reused admin_op_id with different target rejected as conflict");
+
+    // 5) already_committed handoff is also recorded durably before restart.
+    const MembershipConfView confNow = engine.onMembershipConf();
+    MembershipHandoffRequest alreadyReq;
+    alreadyReq.m_strAdminOpId = "op-handoff-already-committed";
+    alreadyReq.m_strOp = "cluster_change_membership";
+    alreadyReq.m_vVoters = confNow.m_vVoters;
+    alreadyReq.m_vLearners = confNow.m_vLearners;
+    alreadyReq.m_bHasExpectedConfIndex = true;
+    alreadyReq.m_u64ExpectedConfIndex = confNow.m_u64CommittedConfIndex;
+    const MembershipHandoffResponse alreadyRes = engine.onHandoffMembership(alreadyReq);
+    check(alreadyRes.m_bAccepted && !alreadyRes.m_bRetryable,
+          "handoff unit: already committed request accepted before restart");
+
+    engine.stop();
+
+    // 6) Restart durability (P2-01): admin_op_id replay/conflict detection survives engine restart.
+    {
+        DistributedEngine restarted(config, manualMetricsComponentsForTest());
+        setAdminQueueDrainPausedForTest(restarted, true);
+        check(restarted.start(), "handoff unit: engine restarts");
+        waitAdminQueueLeaderForTest(restarted, "handoff unit restart");
+
+        const MembershipHandoffResponse afterReplay = restarted.onHandoffMembership(addReq);
+        check(afterReplay.m_bAccepted && !afterReplay.m_bRetryable,
+              "handoff unit: same admin_op_id remains idempotent after restart: " +
+                  afterReplay.m_strErrorCode);
+
+        const MembershipHandoffResponse afterConflict = restarted.onHandoffMembership(conflictReq);
+        check(!afterConflict.m_bAccepted && !afterConflict.m_bRetryable &&
+                  afterConflict.m_strErrorCode == "membership_handoff_conflict",
+              "handoff unit: conflicting admin_op_id rejected after restart: " +
+                  afterConflict.m_strErrorCode);
+
+        MembershipHandoffRequest alreadyConflict = alreadyReq;
+        alreadyConflict.m_vLearners = {"node-9"};
+        const MembershipHandoffResponse afterAlreadyConflict =
+            restarted.onHandoffMembership(alreadyConflict);
+        check(!afterAlreadyConflict.m_bAccepted && !afterAlreadyConflict.m_bRetryable &&
+                  afterAlreadyConflict.m_strErrorCode == "membership_handoff_conflict",
+              "handoff unit: already_committed admin_op_id conflict rejected after restart");
+
+        restarted.stop();
+    }
+}
+
+void testAdminQueueLocalStaleConfBlockedAndLegacyCompat(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    sp::Config config = makeEngineConfig(pathRoot / "admin-queue-local-stale-conf");
+    fs::remove_all(config.m_pathRoot);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+
+    {
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        setAdminQueueDrainPausedForTest(engine, true);
+        check(engine.start(), "local stale conf: engine starts");
+        waitAdminQueueLeaderForTest(engine, "local stale conf");
+
+        std::string strErr;
+        const auto optConf1 = engine.changeMembership({"node-1"}, {"node-2"}, strErr);
+        check(optConf1.has_value(), "local stale conf: add node-2 learner: " + strErr);
+        if (!optConf1.has_value()) {
+            engine.stop();
+            return;
+        }
+        const uint64_t u64StaleIndex = *optConf1;
+        for (int nWait = 0; nWait < 100; ++nWait) {
+            if (engine.onMembershipConf().m_u64CommittedConfIndex >= u64StaleIndex) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        const auto optConf2 = engine.changeMembership({"node-1"}, {"node-2", "node-3"}, strErr);
+        check(optConf2.has_value(), "local stale conf: add node-3 learner: " + strErr);
+        if (!optConf2.has_value()) {
+            engine.stop();
+            return;
+        }
+        const uint64_t u64CurrentIndex = *optConf2;
+        for (int nWait = 0; nWait < 100; ++nWait) {
+            if (engine.onMembershipConf().m_u64CommittedConfIndex >= u64CurrentIndex) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(engine.onMembershipConf().m_u64CommittedConfIndex == u64CurrentIndex &&
+                  u64CurrentIndex > u64StaleIndex,
+              "local stale conf: conf index advanced past stale baseline");
+
+        // 1) Stale local queue entry trying to drop node-3 must be rejected deterministically.
+        const std::string strStaleCmd = sp::dumpJson(sp::Json{
+            {"op", "cluster_change_membership"},
+            {"voters", {"node-1"}},
+            {"learners", {"node-2"}},
+            {"admin_op_id", "op-local-stale-drop-node3"},
+            {"expected_conf_index", u64StaleIndex}});
+        check(putAdminQueueEntryForTest(engine, 1, strStaleCmd),
+              "local stale conf: seed seq 1");
+        drainAdminQueueOnceForTest(engine);
+
+        const auto optDiag1 = adminQueueStatusJsonForTest(config, 1);
+        check(optDiag1.has_value() &&
+                  optDiag1->value("state", std::string()) == "blocked" &&
+                  optDiag1->value("code", std::string()) == "membership_handoff_stale",
+              "local stale conf: stale local command blocked as membership_handoff_stale");
+        const MembershipConfView confAfter1 = engine.onMembershipConf();
+        check(confAfter1.m_u64CommittedConfIndex == u64CurrentIndex &&
+                  confAfter1.m_vLearners == std::vector<std::string>({"node-2", "node-3"}),
+              "local stale conf: learner node-3 preserved and conf index unchanged");
+        check(removeAdminQueueEntryAndStatusForTest(engine, 1),
+              "local stale conf: clear seq 1");
+
+        // 2) Even if target sets match current committed sets, stale expected_conf_index is rejected.
+        const std::string strStaleSameSets = sp::dumpJson(sp::Json{
+            {"op", "cluster_change_membership"},
+            {"voters", {"node-1"}},
+            {"learners", {"node-2", "node-3"}},
+            {"admin_op_id", "op-local-stale-same-sets"},
+            {"expected_conf_index", u64StaleIndex}});
+        check(putAdminQueueEntryForTest(engine, 2, strStaleSameSets),
+              "local stale conf: seed seq 2");
+        drainAdminQueueOnceForTest(engine);
+        const auto optDiag2 = adminQueueStatusJsonForTest(config, 2);
+        check(optDiag2.has_value() &&
+                  optDiag2->value("state", std::string()) == "blocked" &&
+                  optDiag2->value("code", std::string()) == "membership_handoff_stale",
+              "local stale conf: stale command matching current sets still blocked");
+        check(removeAdminQueueEntryAndStatusForTest(engine, 2),
+              "local stale conf: clear seq 2");
+
+        // 3) Legacy queued command without expected_conf_index still executes cleanly.
+        const std::string strLegacyCmd = sp::dumpJson(sp::Json{
+            {"op", "cluster_change_membership"},
+            {"voters", {"node-1"}},
+            {"learners", {"node-2", "node-3", "node-4"}},
+            {"admin_op_id", "op-local-legacy-add-node4"}});
+        check(putAdminQueueEntryForTest(engine, 3, strLegacyCmd),
+              "local stale conf: seed seq 3");
+        setAdminQueueDrainPausedForTest(engine, false);
+        (void)drainAdminQueueForTest(engine);
+        check(!adminQueuePendingForTest(engine),
+              "local stale conf: legacy entry without expected_conf_index drained cleanly");
+        check(engine.onMembershipConf().m_vLearners ==
+                  std::vector<std::string>({"node-2", "node-3", "node-4"}),
+              "local stale conf: legacy entry committed learner node-4");
+
+        engine.stop();
+    }
+    fs::remove_all(config.m_pathRoot);
+}
+
 int runEngineAdminQueueUnitTests(const fs::path &pathRoot) {
+    testAdminQueueMembershipHandoffValidationAndIdempotency(pathRoot);
+    testAdminQueueLocalStaleConfBlockedAndLegacyCompat(pathRoot);
     testAdminQueuePromotionWaitsForCatchUp(pathRoot);
     testAdminQueueDrainAndReadiness(pathRoot);
     // B4-R08 §10.1：离线管理队列的消费规则、blocked 诊断与 readiness。

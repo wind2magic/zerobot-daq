@@ -228,6 +228,29 @@ private:
 };
 
 /** @brief 块的本地存储：落盘、校验、隔离、删除与逐代退役。 */
+/** @brief 报告 Blob typed stage 物理写的显式分类；fresh 与 durable 不混同。 */
+enum class StageChunkWriteStatus {
+    kDurableExisting,      // 同内容、精确 generation 的既有副本：可计 durable，不是 fresh
+    kDurableFresh,         // 块锁内观察无既有文件/tag 后新建并核验：fresh proof
+    kConflict,             // 歧义/旧/新/不精确代际：不写、不覆盖
+    kInsufficientStorage,  // 507
+    kIoError,              // 其它落盘/校验失败
+};
+
+struct StageChunkWriteResult {
+    StageChunkWriteStatus m_eStatus = StageChunkWriteStatus::kIoError;
+    bool m_bDurable = false;
+    bool m_bFreshCreationProven = false;
+    bool m_bObservedUnderPhysicalLock = false;
+    bool m_bNoExistingFileOrTagBeforeCreate = false;
+    bool m_bFreshCreate = false;
+    bool m_bBytesVerified = false;
+    std::string m_strChunkId;
+    uint64_t m_u64Generation = 0;
+    uint64_t m_u64Length = 0;
+    std::string m_strDetail;
+};
+
 class ChunkStore {
 public:
     explicit ChunkStore(Config pConfig);
@@ -293,6 +316,19 @@ public:
      */
     ChunkIoResult writeChunk(const std::string &strRequestId, const std::string &strChunkId,
                              const char *pData, uint64_t u64Length, uint64_t u64Generation = 0);
+    /**
+     * @brief 报告 Blob typed stage 的副本物理写；同一按块锁内完成全部判断。
+     *
+     * - 既有同内容且侧车 tag **精确等于** generation：`kDurableExisting`（可计 durable，
+     *   但 `m_bFreshCreationProven=false`）。
+     * - 无既有文件且无 tag：落盘后核验 tag/length/SHA，返回 `kDurableFresh` 与完整 proof。
+     * - 文件/tag 任一存在但不精确相等、缺失 tag、内容校验失败：`kConflict`，绝不覆盖。
+     * - 容量不足：`kInsufficientStorage`（507）。
+     * - 本方法只写本地文件与 sidecar tag，不写任何 MetaState/对象/块元数据。
+     */
+    StageChunkWriteResult writeStageChunk(const std::string &strRequestId,
+                                          const std::string &strChunkId, const char *pData,
+                                          uint64_t u64Length, uint64_t u64Generation);
     /**
      * @brief 修复用强制写入：即使目标文件已存在也覆盖。
      *

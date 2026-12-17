@@ -14,8 +14,8 @@
  *     当前配置 revision + 规范配置 SHA、R4 具名端点上精确的 `chat_completions` /
  *     `prompt_json` / `max_tokens` 契约、已由服务端验证的专用 ai_worker 登记
  *     ID/revision/credential generation、单相机、显式标签白名单、实际窗口与限制
- *     （窗口 ≤5 秒、仅图像输入、每次尝试最多 1 次调用、输出 token ≤256；256 是显式的小
- *     范围上线限制，不是成功试验结论）以及 `enabled` 外发开关。实际凭据的账户/权限/会话
+ *     （标注窗口 ≤60 秒、仅图像输入、每次尝试最多 1 次调用、输出 token ≤4096）以及
+ *     `enabled` 外发开关。实际凭据的账户/权限/会话
  *     复核由网关调用 `resolveAiWorkerCredential` 完成；本门禁只把激活重新绑定到同一登记
  *     revision 与 credential generation，不替代凭据解析。
  *   - 证据是**本地管理员预置的显式 operator declaration**：`attested_by`、起止时间、
@@ -109,13 +109,24 @@ inline constexpr std::size_t kAiProjectActivationMaxRecordBytes = 16384;
 inline constexpr std::size_t kAiProjectActivationFieldMaxBytes = 200;
 /** @brief 标签白名单条目上限。 */
 inline constexpr std::size_t kAiProjectActivationMaxLabels = 64;
-/** @brief 首批窗口上限：5 秒。 */
+/**
+ * @brief 首批 QC 短窗上限：5 秒。
+ *
+ * 该常量仍用于 QC 短窗/整集分类与 opt-in 阈值；标注窗口使用
+ * `kAiProjectActivationAnnotationMaxWindowUs`，不要混用。
+ */
 inline constexpr std::uint64_t kAiProjectActivationMaxWindowUs = 5000000ULL;
+/**
+ * @brief 标注授权/任务窗口上限：60 秒。
+ *
+ * 仅用于标注记录校验与标注任务窗口范围；QC 的 5 秒/20 秒阈值保持不变。
+ */
+inline constexpr std::uint64_t kAiProjectActivationAnnotationMaxWindowUs = 60000000ULL;
 /** @brief 首批每次尝试最多一次外发调用。 */
 inline constexpr std::uint64_t kAiProjectActivationMaxCallsPerAttempt = 1ULL;
-/** @brief 标注首批单次输出 token 硬上限；不是模型上下文长度，也不是自动放大预算。 */
-inline constexpr std::uint64_t kAiProjectActivationMaxOutputTokens = 256ULL;
-/** @brief QC 首批单次输出 token 硬上限（QC 结果更结构化，独立于标注 256）。 */
+/** @brief 标注单次输出 token 硬上限；不是模型上下文长度，也不是自动放大预算。 */
+inline constexpr std::uint64_t kAiProjectActivationMaxOutputTokens = 4096ULL;
+/** @brief QC 首批单次输出 token 硬上限（QC 结果更结构化，独立于标注预算）。 */
 inline constexpr std::uint64_t kAiProjectActivationQcMaxOutputTokens = 4096ULL;
 /** @brief QC 首批单窗最多复核的冻结 segment 数；不是 HTTP 调用次数。 */
 inline constexpr std::size_t kAiProjectActivationQcMaxSegments = 3;
@@ -389,6 +400,17 @@ std::string aiProjectActivationPolicyDigest(
     const AiProjectActivationRecord &record,
     AiProjectActivationPurpose ePurpose = AiProjectActivationPurpose::kAnnotation,
     bool bAllowQcEpisode = false, bool bAllowQcSyncEpisode = false);
+
+/**
+ * @brief 标注任务窗口是否落在批准记录与集时长内。
+ *
+ * 要求记录为标注 purpose、批准窗口 1..60 秒，且
+ * `0 <= start < end <= episode_duration`、`end - start <= 批准窗口`。该函数只做
+ * 窗口范围判定，不要求窗口等于整集，也不改写历史短窗任务。
+ */
+bool aiProjectActivationAnnotationWindowValid(
+    const AiProjectActivationRecord &record, std::uint64_t u64StartUs,
+    std::uint64_t u64EndUs, std::uint64_t u64EpisodeDurationUs);
 
 /** @brief 严格记录校验；失败原因写入有界 message。 */
 bool validateAiProjectActivationRecord(

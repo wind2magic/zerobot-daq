@@ -55,7 +55,10 @@ export interface AnnotationEventAttrs {
 export interface AnnotationEvent {
   event_id: string;
   kind: AnnotationEventKind;
-  label_id: string;
+  // 标签可缺省：片段标签（clip label）就是事件自己的 `note`。缺省时提交会被服务端
+  // 以 `label_not_promoted` 拒绝，直到客户端把 note 提升为项目标签并回绑本事件。
+  // 存在时仍必须是 32 位小写十六进制。
+  label_id?: string;
   // 读取已发布 JSONL 时服务端附带固化名称；草稿事件可缺省。
   label_name?: string;
   start_us: number;

@@ -540,6 +540,19 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="输出打包与核验报告 JSON（机器可读）")
     p_feedback_pack.set_defaults(fn="cmd_feedback_pack")
 
+    from .feedback_aggregate import add_aggregate_arguments
+    from .recorder_facts import add_recorder_facts_arguments
+
+    p_recorder_facts = feedback_sub.add_parser(
+        "recorder-facts", help="由 recorder 明示事实生成离线采集和反馈描述")
+    add_recorder_facts_arguments(p_recorder_facts)
+    p_recorder_facts.set_defaults(fn="cmd_recorder_facts")
+
+    p_feedback_aggregate = feedback_sub.add_parser(
+        "aggregate", help="按固定时间窗汇总线上尝试，仅用于诊断")
+    add_aggregate_arguments(p_feedback_aggregate)
+    p_feedback_aggregate.set_defaults(fn="cmd_feedback_aggregate")
+
     # Raft 成员配置：入队成功不等于已生效。四组语义见
     # docs/distributed-operations.md 的「成员变更运维」：status 只读；add-learner /
     # promote / remove / set 一律入队，由节点启动后的消费器经 Raft 提交。
@@ -661,7 +674,7 @@ def _read_password_once() -> str:
 k_handler_modules = ("projects", "users", "feature", "adminqueue", "gc", "backup",
                      "cluster", "export_training", "topology", "lineage", "collection",
                      "collection_capture", "collection_export", "feedback",
-                     "feedback_pack")
+                     "feedback_pack", "recorder_facts", "feedback_aggregate")
 
 
 def resolve_handler(str_fn: str):

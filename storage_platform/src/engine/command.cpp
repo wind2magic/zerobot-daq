@@ -1344,6 +1344,31 @@ std::string encodeAdminEnableSafeBlobGc(const AdminEnvelope &env) {
     return dumpJson(withAdminEnvelopeVersion(std::move(js), env, kBlobGcCommandVersion));
 }
 
+std::string encodeLineageReportBlobRetireGateActivate(
+    const std::string &strExpectedMode, const std::string &strExpectedValue,
+    const std::string &strActivationId, const std::string &strFingerprint,
+    int64_t i64NowMs, uint64_t u64Term, uint64_t u64LeaderEpoch,
+    uint64_t u64ConfIndex, const std::string &strIdemTenant,
+    const std::string &strIdemKey) {
+    Json js = {{"op", kLineageReportBlobRetireGateActivateV1},
+               {"cv", kReportBlobCommandVersion},
+               {"expected_mode", strExpectedMode},
+               {"activation_id", strActivationId},
+               {"activation_fingerprint", strFingerprint},
+               {"now_ms", i64NowMs},
+               {"leader_term", u64Term},
+               {"leader_epoch", u64LeaderEpoch},
+               {"expected_conf_index", u64ConfIndex}};
+    if (!strExpectedValue.empty()) {
+        js["expected_value"] = strExpectedValue;
+    }
+    if (!strIdemTenant.empty() && !strIdemKey.empty()) {
+        js["idempotency_tenant"] = strIdemTenant;
+        js["idempotency_key"] = strIdemKey;
+    }
+    return encodeCommand(js);
+}
+
 std::string encodeAdminEnableChunkRefIndex(const AdminEnvelope &env) {
     Json js = {{"op", kAdminEnableChunkRefIndex}};
     return dumpJson(withAdminEnvelopeVersion(std::move(js), env, kAdminIndexCommandVersion));
@@ -1479,6 +1504,80 @@ std::string encodeLineageAdmin(bool bEnabled, uint64_t u64ExpectedRevision,
         js["idempotency_status"] = 200;
     }
     return encodeCommand(js);
+}
+
+std::string encodeLineageAtomicOutboxActivate(
+    bool bEnabled, uint64_t u64ExpectedRevision, const std::string &strUpdatedAt,
+    int64_t i64NowMs, uint64_t u64LeaderTerm, uint64_t u64LeaderEpoch,
+    uint64_t u64ExpectedConfIndex, const std::string &strIdempotencyTenant,
+    const std::string &strIdempotencyKey, const std::string &strIdempotencyFingerprint) {
+    // 显式 cv45；不能依赖 minimumCommandVersionForOp 的回退，也不能让普通 lineage_admin
+    // 借用该版本。Leader 身份/配置索引随命令固化，供最终 append 围栏复核。
+    Json js = {{"op", kLineageAtomicOutboxActivateV1},
+               {"cv", kAtomicOutboxCommandVersion},
+               {"enabled", bEnabled},
+               {"expected_revision", u64ExpectedRevision},
+               {"atomic_outbox", true},
+               {"updated_at", strUpdatedAt},
+               {"now_ms", i64NowMs},
+               {"leader_term", u64LeaderTerm},
+               {"leader_epoch", u64LeaderEpoch},
+               {"expected_conf_index", u64ExpectedConfIndex}};
+    if (!strIdempotencyTenant.empty() && !strIdempotencyKey.empty()) {
+        js["idempotency_tenant"] = strIdempotencyTenant;
+        js["idempotency_key"] = strIdempotencyKey;
+        js["idempotency_fingerprint"] = strIdempotencyFingerprint;
+        js["idempotency_status"] = 200;
+    }
+    return encodeCommand(js);
+}
+
+std::string encodeLineageReportBlobGateActivate(
+    const std::string &strExpectedMode, const std::string &strExpectedValue,
+    const std::string &strActivationId, const std::string &strFingerprint, int64_t i64NowMs,
+    uint64_t u64LeaderTerm, uint64_t u64LeaderEpoch, uint64_t u64ExpectedConfIndex,
+    const std::string &strIdempotencyTenant, const std::string &strIdempotencyKey) {
+    Json js = {{"op", kLineageReportBlobGateActivateV1},
+               {"cv", kLineageReportBlobCommandVersion},
+               {"expected_mode", strExpectedMode},
+               {"activation_id", strActivationId},
+               {"activation_fingerprint", strFingerprint},
+               {"now_ms", i64NowMs},
+               {"leader_term", u64LeaderTerm},
+               {"leader_epoch", u64LeaderEpoch},
+               {"expected_conf_index", u64ExpectedConfIndex}};
+    if (!strExpectedValue.empty()) {
+        js["expected_value"] = strExpectedValue;
+    }
+    if (!strIdempotencyTenant.empty() && !strIdempotencyKey.empty()) {
+        js["idempotency_tenant"] = strIdempotencyTenant;
+        js["idempotency_key"] = strIdempotencyKey;
+    }
+    return encodeCommand(js);
+}
+
+std::string encodeLineageReportBlobStage(Json jsFields) {
+    jsFields["op"] = kLineageReportBlobStageV1;
+    jsFields["cv"] = kLineageReportBlobCommandVersion;
+    return encodeCommand(jsFields);
+}
+
+std::string encodeLineageReportBlobChunkCommit(Json jsFields) {
+    jsFields["op"] = kLineageReportBlobChunkCommitV1;
+    jsFields["cv"] = kLineageReportBlobCommandVersion;
+    return encodeCommand(jsFields);
+}
+
+std::string encodeLineageReportBlobPublish(Json jsFields) {
+    jsFields["op"] = kLineageReportBlobPublishV1;
+    jsFields["cv"] = kLineageReportBlobCommandVersion;
+    return encodeCommand(jsFields);
+}
+
+std::string encodeLineageReportBlobPurge(Json jsFields) {
+    jsFields["op"] = kLineageReportBlobPurgeV1;
+    jsFields["cv"] = kLineageReportBlobCommandVersion;
+    return encodeCommand(jsFields);
 }
 
 std::string encodeLineageIngest(const std::string &strProjectId, const std::vector<Json> &vFacts,
@@ -1675,6 +1774,42 @@ std::string encodeLineageQueryPurgeV2(const std::string &strProjectId,
                           {"expected_revision", u64ExpectedRevision},
                           {"reason", strReason},
                           {"purged_at", strPurgedAt}});
+}
+
+std::string encodeLineageReportBlobAdoptScan(uint64_t u64Limit) {
+    return encodeCommand({{"op", kLineageReportBlobAdoptScan}, {"limit", u64Limit}});
+}
+
+std::string encodeLineageReportBlobRetireScan(uint64_t u64Limit, int64_t i64NowMs) {
+    return encodeCommand({{"op", kLineageReportBlobRetireScan},
+                          {"limit", u64Limit},
+                          {"now_ms", i64NowMs}});
+}
+
+std::string encodeLineageReportBlobRetire(const std::string &strProjectId,
+                                          const std::string &strQueryId,
+                                          const std::string &strBlobId, int64_t i64NowMs) {
+    return encodeCommand({{"op", kLineageReportBlobRetire},
+                          {"project_id", strProjectId},
+                          {"query_id", strQueryId},
+                          {"blob_id", strBlobId},
+                          {"now_ms", i64NowMs}});
+}
+
+std::string encodeLineageReportBlobRetireComplete(
+    const std::string &strProjectId, const std::string &strBlobId,
+    const std::string &strChunkId, uint64_t u64ChunkGeneration,
+    uint64_t u64OwnerGeneration, const std::string &strExpectedRetireValue,
+    const std::string &strExpectedOwnerValue, const std::vector<Json> &vReplicaOutcomes) {
+    return encodeCommand({{"op", kLineageReportBlobRetireComplete},
+                          {"project_id", strProjectId},
+                          {"blob_id", strBlobId},
+                          {"chunk_id", strChunkId},
+                          {"chunk_generation", u64ChunkGeneration},
+                          {"owner_generation", u64OwnerGeneration},
+                          {"expected_retire_value", strExpectedRetireValue},
+                          {"expected_owner_value", strExpectedOwnerValue},
+                          {"replica_outcomes", vReplicaOutcomes}});
 }
 
 std::string encodeLineageReconcileReportQuota(const std::string &strProjectId,

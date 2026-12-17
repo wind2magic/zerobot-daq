@@ -727,6 +727,20 @@ class WindowBeginCallPort:
             request_digest=request_digest, evidence_receipt=self.m_proof)
 
 
+def _build_request_for_capacity_check(
+    profile: executor.FrozenPromptProfile,
+    prepared: executor.PreparedPromptWindow,
+) -> bytes:
+    """用宽上限构造一次 wire 以取得真实字节长度；调用方再按冻结上限判定。
+
+    仍然只做一次序列化；宽上限只避免 builder 在返回字节前提前抛出容量错误，
+    使拒绝路径也能记录准确的请求字节数。发送/收据仍使用同一确定性字节。
+    """
+    permissive = replace(
+        profile, max_payload_bytes=protocol.k_max_payload_bytes)
+    return executor.build_prepared_request_body(permissive, prepared)
+
+
 def build_sync_window_receipt(
     result: Any, prepared: executor.PreparedPromptWindow,
     pinned: evidence_receipt.PinnedSyncEvidenceRefs,
@@ -743,11 +757,13 @@ def build_sync_window_receipt(
             protocol.k_max_payload_bytes:
         raise AiWorkerPortError(k_err_begin_request)
     try:
-        b_wire = executor.build_prepared_request_body(profile, prepared)
+        b_wire = _build_request_for_capacity_check(profile, prepared)
     except Exception:
         raise AiWorkerPortError(k_err_begin_request) from None
     if not isinstance(b_wire, (bytes, bytearray, memoryview)):
         raise AiWorkerPortError(k_err_begin_request)
+    executor.log_request_final(
+        len(b_wire), getattr(prepared, "fallback_level", 0))
     if len(b_wire) > profile.max_payload_bytes:
         raise AiWorkerPortError(k_err_begin_request)
     try:
@@ -772,11 +788,13 @@ def build_window_receipt(
             protocol.k_max_payload_bytes:
         raise AiWorkerPortError(k_err_begin_request)
     try:
-        b_wire = executor.build_prepared_request_body(profile, prepared)
+        b_wire = _build_request_for_capacity_check(profile, prepared)
     except Exception:
         raise AiWorkerPortError(k_err_begin_request) from None
     if not isinstance(b_wire, (bytes, bytearray, memoryview)):
         raise AiWorkerPortError(k_err_begin_request)
+    executor.log_request_final(
+        len(b_wire), getattr(prepared, "fallback_level", 0))
     if len(b_wire) > profile.max_payload_bytes:
         raise AiWorkerPortError(k_err_begin_request)
     try:

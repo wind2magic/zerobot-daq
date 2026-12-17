@@ -77,6 +77,178 @@
 - legacy 任务（无冻结正文/时间基准）不生成证据，`evidence_index` 为空并写 limitation，
   不伪造时间基准。
 
+## P4 现有证据与下一步提案
+
+### 现有 P4 证据（与本提案分开，本轮未重跑）
+
+下表只并列交接中已有的 P4 定向证据；它们不验证下一节的登记/心跳设计，也不把
+`worker_readiness` 从未知升级为已知。三节点 presence 与真实曲线在本文件前文已有记录，
+此处不改写原条目。
+
+| 证据 | 结果 | 边界 |
+|---|---|---|
+| 三节点 `worker_presence` | 1/1 | `python/tests/test_quality_worker_presence.py`（既有日志 `qc-presence.tdMiXo.log`）：项目内去重、暂停时兼容数为 `null`、恢复后恢复计数、声明截断、Follower 不可见、换主重置。它仍是 Leader 本地 300s claim poll 观察，不是注册表。 |
+| 真实整集曲线 | 1/1 | 可选 `SP_REAL_CURVES_HDF5` 用例：真实 Worker 转换、三路预览、新版 QC 报告与曲线；478 帧，机器结论 `REVIEW`，未提交人工批准。不验证本提案。 |
+| Python 质量故障注入 | 12/12（基线套件） | 沿用既有基线记录；本轮未重跑，不作为发布验收。 |
+
+### CV48：受控 QC Worker 就绪
+
+> **状态**：当前工作树已接入 **CV48**（`set_qc_worker_readiness_v1` /
+> `qc_worker_heartbeat_v1` 精确 cv48，管理员 GET/PUT
+> `/v1/admin/projects/{id}/qc-worker-readiness` 与
+> `POST /v1/quality/worker-heartbeat`）。统一原生和本地三节点门禁仍待验证。
+> `worker_presence` 与新计数独立；未启用登记的项目仍返回 `worker_readiness.known=false`。
+
+#### 目标与不变量
+
+- **范围**：为项目提供可选的、管理员登记的“最近上报的兼容 Worker 账户数”，只用于运维
+  观测；不改变领取、调度、激活、审核或训练判定。
+- **身份**：仅接受既有的、项目绑定的 `session_kind=program` Bearer；账户必须是已存在的
+  非管理员且仍有该项目 `data.convert`。不新增第七项项目权限，不创建新的凭据种类。
+- **不写 claim 路径**：领取轮询（含 204）不写入本登记/心跳；`worker_presence` 的语义、
+  300s 窗口、Leader 本地内存与去重逻辑全部不变。`worker_presence` 和
+  `worker_readiness` 是两个不同字段，不能互相推导。
+- **不信任客户端身份/时间**：心跳正文只允许 `capabilities`；不接受 `project_id`、
+  `user_id`、`account_id`、`worker_id`、`session_digest`、`now_ms`、`term`、
+  `observed_at` 或凭据到期。项目/账户来自服务端会话，时刻/任期/凭据到期来自服务端。
+- **失败关闭**：任何无法可靠解释的状态返回 unknown，绝不把读不到、暂停、换主或损坏当作 0。
+
+#### 管理员登记
+
+- `GET /v1/admin/projects/{id}/qc-worker-readiness`：管理员会话读取当前登记
+  `{project_id, enabled, generation, account_ids}`；不返回 Bearer、会话摘要或心跳正文。
+- `PUT /v1/admin/projects/{id}/qc-worker-readiness`：管理员会话；Cookie 写请求仍过 CSRF；
+  请求 `{expected_generation, enabled, account_ids}`，沿用现有管理写入口的幂等键与
+  `expected_*` CAS 风格。服务端把新代次固定为 `expected_generation + 1`，不接受客户端
+  自报新代次。
+- **账户集合**：最多 16 个唯一账户；每个账户必须已存在、非管理员、未禁用，并在 apply
+  时仍有该项目 `data.convert`。整个更新原子校验，任一账户不合格则整体拒绝，不做部分登记。
+- **opt-in 与空集**：`enabled=false` 必须带空 `account_ids`，表示未 opt-in/已停用；
+  `enabled=true` 且空列表表示“已启用、当前没有在册账户”，读数为已知 0，两者不可混同。
+  每次启用/停用/账户集合变化都前进 generation 并删除该项目全部旧心跳行；相同目标的
+  幂等重放不二次前进，也不产生新写。
+- **权限**：平台管理员；不要求当前项目，也不使用项目 `data.manage` 作为替代。
+- **apply**：再次核对管理员身份、期望代次、账户存在/非管理员/未禁用/项目授权，冻结
+  目标代次与账户集合；不读客户端时钟。
+
+#### Worker 侧 opt-in
+
+- `SP_QC_READINESS_HEARTBEAT=1` 才启用，默认关闭；必须同时具备用户名/密码
+  `client=program` 登录与现有的会话续期回调。没有 program 登录、用旧项目 Token、
+  专用 AI 凭据或静态令牌时不启用。
+- 不提供项目/用户覆盖参数；项目来自程序会话当前绑定项目。首次立即发送，之后每 31s
+  （默认；下限 30s）发送一次；正文只含 `capabilities`，来自本进程可信的能力构建，
+  不夹带项目/用户/worker ID/时间。
+- 服务端返回 404/405 视为旧服务端没有该端点，本进程停用就绪心跳，不影响任务处理；
+  其它失败只做有界原因日志，不阻塞转换。Worker 侧改动尚未提交、尚无本提案的验收证据。
+
+#### 心跳入口与写入顺序
+
+`POST /v1/quality/worker-heartbeat`
+
+- **认证**：恰好一个 `Authorization: Bearer`；会话必须是 `session_kind=program` 且已绑定
+  项目。仅接受 Bearer 身份；Cookie、旧项目 Token、`ai_worker` 专用会话或其它 kind
+  一律拒绝，不把它们当作备选身份。请求不得带项目覆盖、查询串身份或客户端时间。
+- **未绑定覆盖头严格拒绝**：`headerCount("Authorization")` 必须恰为 1，多值不选任一个；
+  任何 `Cookie`、`X-Project-ID`、`X-User-ID` 头（即使值为空）或非空查询串一律拒绝。
+  该判断与正文尺寸/白名单先于任何会话读取；`Authorization` 含逗号/多值或非 `Bearer`
+  形状返回 401。项目、账户与时间只取服务端会话/时钟，不接受未绑定到该路由的覆盖头。
+- **正文**：只允许 `{"capabilities": {…}}` 对象，能力 JSON ≤16 KiB；多余字段、非对象、
+  超限即 400，不进入存储或 Raft。
+- **无 touch 认证读**：该入口使用不续期 `last_seen` 的会话读取（不调用通用 `webSession`
+  的 touch 路径），先得到项目、账户、会话摘要、凭据绝对到期与当前项目 `data.convert`
+  判定；不在准入前产生任何 Raft 追加。
+- **先准入，后追加**：顺序固定为
+  1. 解析/尺寸/字段白名单；
+  2. 唯一 Bearer + 无 touch 认证读；
+  3. Leader 判定；
+  4. 读当前登记与该账户最后一条心跳；同一 Leader 任期、同一登记代次内，两次被接受
+     心跳至少间隔 30s（含 30s）；不足 30s 返回 429，不追加。跨任期/跨代次的单调
+     时刻不可比，允许立即覆盖，由读路径按任期/代次过滤；
+  5. Leader 本地准入：全局 burst 8、refill 4/s，并维护 ≤256 个最近账户的有界表；
+     同账户 30s 内重复只拒绝、不消耗令牌；表满只回收已过期行，不驱逐仍在窗口内的
+     活行，无法回收则 429 失败关闭；被拒绝请求不消耗令牌、不记账；
+  6. 冻结命令并提交 Raft。提议结果未知/超时时不得假设准入已释放，记账保留到 30s
+     自然过期。
+  普通会话 touch 若未来复用到该入口，必须排在上述准入之后；准入失败时零追加。
+- **apply 复核**：用命令冻结的账户、会话摘要、登记代次、Leader 任期、观测单调时刻、
+  wall-clock 当前时刻、凭据到期与能力正文，复核当前任期、登记启用/代次/账户在册、
+  会话未撤销、项目 `data.convert` 仍在、观测不晚于命令时钟、凭据到期晚于命令时钟。
+  apply 不读本机时钟/配置，不写 TTL 到期墓碑、不做后台过期删除；只有一条
+  “每账户最后一条已接受心跳”的覆盖写。
+- **请求结果**：接受/相同内容重放返回 `204`，无正文；未启用/不在册/代次不符/内容冲突/
+  时刻回退等 4xx；准入或 30s 内过快 429。准入前拒绝不产生 Raft 追加；若登记或授权在提议
+  后变化，apply 复核可拒绝已追加的命令，不改变已有心跳。
+
+#### 读取、计数与未知原因
+
+- **Leader-only**：`GET /v1/quality/capability` 的 `worker_readiness` 只在 Leader 完成
+  新鲜读屏障（读取索引不低于开始时的 committed index）并用一致快照读取登记 + ≤16 条
+  心跳后返回 known。Follower、读屏障失败、快照失败或任期未定返回 unknown；不返回旧缓存
+  或上一任期的 known。
+- **计数**：`compatible_workers` 是 0..16 的整数，按已登记账户去重；同一账户多个会话/
+  多次心跳只算 1。只有“当前任期、未过 90s、未过凭据绝对到期、当前项目授权仍有效、
+  能力与当前激活配置兼容”的心跳才计数。已知撤销/停用/无授权/不兼容是确定排除；
+  认证/能力/时钟无法解释则整个结果 unknown。
+- **0 的含义**：已知 0 只表示“没有最近上报的、已登记且兼容的账户”，**不表示集群里
+  没有 Worker**，也不表示调度不可用。`enabled=true` 的空登记也会得到已知 0；
+  `enabled=false` 是 unknown，不是 0。
+- **不合并 presence**：`worker_presence` 仍只观测 300s 内 Leader 受理的 claim poll；
+  本计数只来自显式心跳，二者不互相替代。
+
+未知原因（`known=false`、`compatible_workers=null`）使用稳定码：
+
+| 原因码 | 含义 |
+|---|---|
+| `worker_readiness_disabled` | 未 opt-in / 已停用；不是已知 0 |
+| `worker_readiness_paused` | 项目提交暂停；就绪不可用 |
+| `worker_readiness_config_invalid` | 当前激活配置非法 |
+| `worker_readiness_config_mismatch` | 激活/配置/能力要求不一致 |
+| `worker_readiness_enrollment_invalid` | 登记损坏、超 16、重复或非法 |
+| `worker_readiness_leader_unresolved` | 非 Leader、任期 0 或 Leader 未定 |
+| `worker_readiness_clock_unresolved` | 单调/wall 时钟缺失、非正或前后矛盾 |
+| `worker_readiness_state_unresolved` | 读屏障/一致快照失败、存储损坏、其它不可解释状态 |
+| `worker_readiness_term_transition` | 新任期仍有上一任期心跳，且未满足恢复条件 |
+| `worker_readiness_auth_unresolved` | 心跳会话认证状态无法解析 |
+| `worker_readiness_capability_unresolved` | 能力声明无法解析/匹配 |
+
+**换主、时钟与任期**：
+
+- 每条心跳持久化 `leader_term` 与 `observed_monotonic_ms`；比较顺序是登记代次 → 任期 →
+  当前 Leader 单调时钟。跨主机/跨任期的单调 tick 不可比，绝不互相减。
+- Leader 本地准入表按实际任期重置：首次观测到更高任期时清空旧预算与账户记账；更低
+  任期或单调时钟回退不能重置预算，只按失败关闭拒绝。
+- 新任期忽略上一任期心跳；只要还有上一任期行，返回 unknown `term_transition`，直到
+  （a）所有在册账户都被当前任期心跳重新观测（等价于不再有任何上一任期行；从未上报的
+  账户不构成旧证据，按“未上报”处理），或（b）当前 Leader 单调时钟从本任期起点起已
+  过去完整 90s。达到任一条件后只统计当前任期行；旧行即使仍在也不计数。
+- 90s 是当前任期的最大报告寿命；凭据绝对到期是 wall-clock 上限，可更短。两者都按
+  “恰好到期即失效”。不写到期记录，计数可在无写的情况下下降。
+- 任期超前、观测时刻回退、同观测时刻不同内容、30s 内重复分别按冲突/未知处理，不覆盖。
+- 8/4/s 与 256 是初始值；只有本地测量/故障证据才能调整，调整需重新评审并补测试。
+
+#### 拟议验收（尚未执行）
+
+本提案实现后，至少通过以下本地证据才能去掉“仅设计”标签；任一未过则不宣称实现或发布：
+
+| 层 | 验收 |
+|---|---|
+| 纯决策/存储单测 | 合成到期/竞态：30s 含界、90s 含界、凭据 wall 上限、上一任期忽略、全部重观测提前恢复、90s 后恢复、代次变化删旧行、enabled 空集 vs disabled、撤销/无权/不兼容排除、未知认证/能力/时钟 unknown、>16/重复账户拒绝、记录不含 Bearer、相同重放不写、时刻回退/冲突拒绝。 |
+| 限流/竞态 | burst 8/refill 4/s、≤256 账户表满失败关闭；两个并发心跳/登记更新只有一个按预期写；拒绝路径零 Raft 追加（含普通 touch）。 |
+| 真实本地换主 | 三本地节点：旧 Leader 接收心跳 → 选新主 → 旧任期心跳不计数且读为 `term_transition`；所有仍有旧行的在册账户在新 Leader 重报后读回 known；旧任期提交被拒/忽略；Follower 读为 unknown；新鲜读屏障后读到的计数与提交顺序一致。 |
+| API/身份 | Cookie/旧 Token/`ai_worker` 会话拒绝；请求带项目/用户/worker/时间字段 400；只含 capabilities 的 program Bearer 成功；`worker_presence` 不变；claim poll 不写入。 |
+| 范围 | 本地合成数据和已有录制验收；登记默认关闭，不作为调度/激活依据。 |
+
+#### CV48 集成与待验收项
+
+- 命令固定 cv48；管理员登记 GET/PUT、唯一 program Bearer 心跳、读屏障/快照读取、apply
+  复核与 `worker_readiness` 读取已接入。心跳先验证最多 16 KiB 的正文，仅允许
+  `capabilities`；拒绝任何 Cookie、身份覆盖头及非空查询串，认证不续期 `last_seen`。
+- 待验收：完整构建、本地三节点换主、429/30s/90s 边界、Follower 读及拒绝路径零追加。
+- 未启用、无可用时钟或读屏障失败等条件返回 `known=false`；只有可靠观测无兼容心跳才返回已知 0。
+- CV47 报告 Blob Phase A/B 已应用在共享工作树，是与本计数独立的另一条契约；本文只
+  记录 readiness，不把两者合并。
+
 ## 运维指标（§12.2，QC）
 
 计数器沿用 `Metrics` 的无标签命名（同一事件只用一个名字）；JSON 字段里的模式、配置 ID
@@ -169,11 +341,11 @@
 1. **整集运动曲线的验收范围**：首版仅供审核，按[曲线附件契约](ai-annotation-qc-evidence-contract.md#8-整集审核曲线schema2-可选)
    读取当轮 QC 固定版本。真实录制已验证同一预览时间轴上的曲线定位，冻结索引与校验清单不收录曲线正文；
    规范时钟同步和真实采样缺口需另用匹配的录制验证。
-2. **Worker 就绪观测**：没有集群级 Worker 注册表，`worker_readiness{known:false,
-   reason:"worker_registry_unavailable", compatible_workers:null}` 保持未知。另加的
+2. **Worker 就绪观测验收**：CV48 项目级登记/心跳已接入，仍待统一原生及三节点换主验收。
    `worker_presence` 只统计当前 Leader 最近收到的自报 claim poll，有固定观察窗、去重/容量边界及
-   leader-local scope，不用于调度/激活，也不代表集群全量就绪。三节点回归覆盖 204、去重、能力匹配、
-   会话切换后的项目 scope、Follower 不可见、换主重置和容量截断，定向用例已通过。
+   leader-local scope，不用于调度/激活，也不代表集群全量就绪。三节点回归覆盖 204、
+   去重、能力匹配、会话切换后的项目 scope、Follower 不可见、换主重置和容量截断，
+   定向用例已通过；这些不验证 CV48 心跳。详见上文“CV48：受控 QC Worker 就绪”。
 3. **包级索引分块**：单集分块和包级 `issue_summaries[]` 逐集摘要（`counts.version=1`）已实现
    （`worker/qc/pipeline.py` 在包级报告后写入，完整问题留在单集报告与 `qc/issues/**` 分片）。
    包级汇总及超 4 MiB 索引分片仍需要独立契约，最终形状留 task-39（B3/B4），本文不冻结。

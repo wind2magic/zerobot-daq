@@ -20,6 +20,7 @@
 #include <set>
 #include "common/annotation.h"
 #include "common/crypto.h"
+#include "common/log.h"
 #include "common/metrics.h"
 #include "engine/annotationrec.h"
 #include "engine/lineage.h"
@@ -43,6 +44,7 @@ std::string pinKey(const std::string &strPackage, uint64_t u64Version) {
 std::string evidenceKey(const std::string &strProject, const std::string &strId) {
     return "training/snapshot-evidence/" + encodeSegment(strProject) + encodeSegment(strId);
 }
+
 }
 // 按 operation 分派训练交付清单的写操作。
 //
@@ -511,12 +513,26 @@ std::string DistributedEngine::applyTrainingWorkflow(const Json &jsCmd) {
                                                         {"size", iterFile.value().get<std::string>().size()}};
                     jsSnapshot["files_index"] = jsFilesIndex;
                     // 血缘 outbox：冻结成功后由后台投影 snapshot 事实（§10.2 platform_snapshot）。
-                    // 与业务写入同批，etcd 重放确定性；投影失败不影响冻结。
+                    // 与业务写入同批，etcd 重放确定性。cv45 marker 激活后，enabled=true 时
+                    // 事实是冻结成功的必要条件；enabled=false 时不处理/不累积 outbox。
                     {
+                        lineage::AtomicOutboxGateState lineageGate;
+                        std::string strLineageGateError;
+                        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+                            return applyStorageFailureResult(strLineageGateError);
+                        }
+                        const bool bCv45 =
+                            commandVersionOf(jsCmd) >= cmd::kAtomicOutboxCommandVersion;
+                        if (lineageGate.m_bMarker && !bCv45) {
+                            return fnFail(lineage::kAtomicOutboxRequiredCode,
+                                          "原子 outbox 已激活，snapshot-freeze 必须使用精确 cv45");
+                        }
+                        if (!lineageGate.m_bMarker && bCv45) {
+                            return fnFail(lineage::kAtomicOutboxRequiredCode,
+                                          "原子 outbox 尚未激活，拒绝 cv45 snapshot-freeze");
+                        }
                         lineage::LineageStore lineageStore(*m_meta);
-                        lineage::FeatureState lineageFeature;
-                        if (lineageStore.readFeature(lineageFeature) &&
-                            lineageFeature.m_bEnabled) {
+                        if (lineageGate.m_bEnabled) {
                             lineage::AdapterContext lineageCtx;
                             for (auto iterFile = jsFiles.begin(); iterFile != jsFiles.end();
                                  ++iterFile) {
@@ -583,20 +599,34 @@ std::string DistributedEngine::applyTrainingWorkflow(const Json &jsCmd) {
                             lineageCtx.m_jsEvidenceRefs = jsRefs;
                             Json jsFact;
                             std::string strAdapterError;
-                            if (lineage::projectPlatformSnapshot(jsManifest, jsSplits, lineageCtx,
-                                                                 jsFact, strAdapterError)) {
-                                std::string strFactError;
-                                if (lineage::validateNativeFact(jsFact, strFactError)) {
-                                    const std::string strOutboxId =
-                                        sha256Hex(canonicalJson(jsFact)).substr(0, 32);
-                                    vWrites.push_back(MetaState::rawPut(
-                                        MetaState::cfMeta(),
-                                        "lineage/outbox/" + encodeSegment(strProject) + "/" +
-                                            strOutboxId,
-                                        dumpJson({{"outbox_id", strOutboxId},
-                                                  {"fact", jsFact},
-                                                  {"created_at", strCreated}})));
-                                }
+                            const bool bProjected =
+                                lineage::projectPlatformSnapshot(jsManifest, jsSplits,
+                                                                  lineageCtx, jsFact,
+                                                                  strAdapterError);
+                            std::string strFactError;
+                            const bool bValid =
+                                bProjected &&
+                                lineage::validateNativeFact(jsFact, strFactError);
+                            if (bValid) {
+                                const std::string strOutboxId =
+                                    sha256Hex(canonicalJson(jsFact)).substr(0, 32);
+                                vWrites.push_back(MetaState::rawPut(
+                                    MetaState::cfMeta(),
+                                    "lineage/outbox/" + encodeSegment(strProject) + "/" +
+                                        strOutboxId,
+                                    dumpJson({{"outbox_id", strOutboxId},
+                                              {"fact", jsFact},
+                                              {"created_at", strCreated}})));
+                            } else if (lineageGate.m_bMarker) {
+                                return fnFail(
+                                    "lineage_projection_required",
+                                    "冻结成功但 platform_snapshot 事实生成失败: " +
+                                        (bProjected ? strFactError : strAdapterError));
+                            } else {
+                                logWarn("engine.lineage_snapshot_projection_failed",
+                                        {{"project_id", strProject},
+                                         {"snapshot_id", strId},
+                                         {"error", bProjected ? strFactError : strAdapterError}});
                             }
                         }
                     }

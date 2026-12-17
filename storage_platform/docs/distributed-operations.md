@@ -375,6 +375,7 @@ kill 到经新 Leader 完成 create+put+complete 全流程"，包含客户端重
 | `CLUSTER_CA_CERT` / `NODE_CERT` / `NODE_KEY` | 节点间双向 TLS；`NODE_CERT`/`NODE_KEY` 成对，配了证书必须有 CA | 空（仅回环下明文） |
 | `SP_RPC_CERT_IDENTITY_MODE` | 对端证书身份绑定策略：`enforce`（证书 SAN/CN 必须等于请求头 `node_id`）或 `warn`（仅存量证书轮换期：非回环绑定失败只告警放行，不降级其它校验） | `enforce` |
 | `REPAIR_BANDWIDTH_BYTES_PER_SEC` | 修复后台带宽上限，0=不限 | 0（范围 0–2^50） |
+| `PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC` | 自动 Placement 总预算；0=关闭自动放置。生效带宽 = floor(预算×30/100)，且仅当修复上限 >0 时与修复上限取较小值；手动迁移不受影响 | 0（范围 0–2^50） |
 | `SCRUB_BANDWIDTH_BYTES_PER_SEC` | 周期 scrub（本地副本强制整块校验）的读取带宽上限，与修复带宽独立；不提供不限速 | 16777216（范围 1–2^50） |
 | `CHUNK_VERIFY_CACHE_TTL_SECONDS` | 已校验缓存（按文件身份 dev/ino/size/mtime/ctime 命中）存活秒数；命中即跳过整块 SHA | 300（1–86400） |
 | `CHUNK_VERIFY_CACHE_ENTRIES` | 已校验缓存条目上限（有界 LRU，避免无界内存） | 4096（1–1048576） |
@@ -1436,6 +1437,45 @@ status 的 processed 是已扫描块数；retire_pending_sample 最多200，trun
 
 本实现持久化节点集合和逐块副本，不物化4096 PG，不自动重平衡，也不提供无写暂停迁移；
 待评审 Placement 草案的其它阶段仍未交付。与旧后端的数据迁移是不同功能，后者仍无CLI。
+
+### 自动 Placement（P3，默认关闭）
+
+`PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC=0`（默认）时自动放置完全不启动，手动
+`sp-admin placement migrate` 与既有 `REPAIR_BANDWIDTH_BYTES_PER_SEC` 语义不变。
+
+开启后，Leader 只从**全部已提交 voter** 采集容量（Membership 扩展字段，响应方自报
+node_id，Leader 用单调时钟给接收时刻盖章；每次采集阶段 ≤5s）。目标集合是已用比例严格
+<80% 的 voter（`used=capacity-available`），按节点 ID 升序。主机 CPU 只用于观测：
+`sp_host_cpu_busy_ratio` 持续 5 分钟严格高于 70% 发出告警，未知样本不触发；它不参与放置、
+限速或拒写。
+
+自动尝试使用 cv44 的 `placement_auto_begin/start/abort`。begin 用命令冻结源节点
+（不写本机 CLUSTER_NODES 默认值）并进入 `PLANNING`，暂停所有新块登记（preflight 与
+apply 都拒绝 put_chunk/put_chunk_v3）。Leader 先用持久化目标集合完整扫描 committed 块
+（安全上限 1,000,000 块；超限/读错误/坏记录/溢出都 abort），再重新采样、要求目标集合
+不变并复核 leader term/配置未变；worker 会重写每个目标副本，因此按 `groupForPg` 对每个
+目标计入一次块长（缺失=新增，已存在=临时覆盖峰值），不把已记录副本当免费，再校验投影
+严格 <80% 且可用/容量 ≥ `MIN_FREE_RATIO`。start 持久化 post-scan 样本摘要；生效带宽必须
+>0 且不超过 30% 预算（预算 1–3 的 floor=0 不得启动或变成不限速）。通过后才 RUNNING；
+任一失败都回到 prior IDLE/COMPLETE 且活动节点不变。abort 后 `plan_seq` 防止迟到重复 begin
+重开同一计划；扫描期间删除只会减少投影。
+
+自动迁移复用既有迁移/退休 worker，但使用独立限速器：换 Leader/重启后以**冻结计划
+预算**和**当前 Leader 的** `REPAIR_BANDWIDTH_BYTES_PER_SEC` 重算本地 cap =
+floor(预算×30/100)，仅当当前修复上限 >0 时再取较小值；不沿用前任更严格的 repair 派生
+值，持久化 effective cap 只作为计划证据。等待令牌按最多一秒额度分段，每段复核运行状态
+与当前 Leader 任期，完成后写文件前再复核一次，避免低带宽下停机/换主后继续复制。
+COMPLETE/abort 后释放；手动迁移继续使用修复限速器。
+
+abort 的提交版本门控是窄例外：只有**已持久化 CV44 计划且水位>=44** 时，未知能力的已提交
+成员可按“此前完整成员集已通过 CV44 门控 + 准入水位”证明支持计票，使多数派能在 peer
+离线时清除 PLANNING；显式低版本报告仍拒绝，begin/start 不放宽。
+
+观测：`sp_placement_auto_planning`、`sp_placement_auto_running`、
+`sp_placement_auto_effective_bandwidth_bytes_per_sec`、
+`sp_placement_auto_begin_total`、`sp_placement_auto_start_total`、
+`sp_placement_auto_abort_total`、`sp_placement_auto_scanned_chunks`。成员变更在
+PLANNING/RUNNING/RETIRING 仍被拒绝。
 
 ### 修复续传与人工处置
 

@@ -1963,6 +1963,11 @@
           "maxItems": 128,
           "uniqueItems": true
         },
+        "note": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "标注候选的自由文本标注词（仅 ANNOTATION_CANDIDATE；QC 候选不接受该键）。它就是该 clip 自己的标签：不再需要预设标签，label_id 可省略；仅当本次激活批准了标签时才出现可选的 label_id。服务端按合法 UTF-8 且不超过 512 字节校验，不拒绝控制字符；新结果必须提供且去空白后非空，携带 label_id 的旧结果可以省略。导入时写入事件的 note 并参与溯源摘要。复制重放的结果校验固定使用 512 字节上限以保持确定性；导入时再按命令携带的 max_note_bytes 复核，因此把 ANNOTATION_MAX_NOTE_BYTES 配得低于 512 时，结果可能被接受而导入被拒绝。"
+        },
         "rationale": {
           "anyOf": [
             {
@@ -1990,13 +1995,13 @@
       },
       "required": [
         "kind",
-        "label_id",
         "start_us",
         "end_us",
         "attrs",
         "evidence_ids",
         "rationale",
-        "confidence"
+        "confidence",
+        "note"
       ],
       "additionalProperties": false
     },
@@ -2224,7 +2229,6 @@
       },
       "required": [
         "kind",
-        "label_id",
         "start_us",
         "end_us",
         "attrs",

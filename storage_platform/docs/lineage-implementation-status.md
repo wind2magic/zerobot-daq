@@ -21,7 +21,7 @@
 | 能力 | 落点 | 证据 |
 | --- | --- | --- |
 | 身份/规范化/分片（native@1） | `include/engine/lineage.h`、`src/engine/lineage.cpp` | 规范向量摘要逐字节一致；`engine-lineage-unit` |
-| cv=11 命令（**共 12 条**：`lineage_admin`/`ingest`/`import_commit`/`conflict_resolve`/`rebuild`/`backfill_task`/`outbox_ack`/`review_drain`/`import_state`/`import_transition`/`query_publish`/`query_purge`） | `include/engine/command.h`（`s_mapMinVersion` 逐条登记为 `kLineageCommandVersion=11`）、`engine_apply.cpp` | `engine-command_version-unit`；最高版本 11。**历史歧义**：旧稿在 :43 列"五项 getter"、:82 列"四项"并称"应区分历史 cv11 import_state"，均系同一批 12 条的**分组列举**而非完整清单；现行以源码 12 条为准 |
+| cv=11 命令（**共 12 条**：`lineage_admin`/`ingest`/`import_commit`/`conflict_resolve`/`rebuild`/`backfill_task`/`outbox_ack`/`review_drain`/`import_state`/`import_transition`/`query_publish`/`query_purge`） | `include/engine/command.h`（`s_mapMinVersion` 逐条登记为 `kLineageCommandVersion=11`）、`engine_apply.cpp` | `engine-command_version-unit`；血缘命令族自身固定为 CV11（12 条登记 op，不随二进制上限漂移）。共享工作树的全局上限 `kCurrentCommandVersion` 为 **CV48**（QC Worker 就绪；截至 2026-12-07）。**历史歧义**：旧稿在 :43 列"五项 getter"、:82 列"四项"并称"应区分历史 cv11 import_state"，均系同一批 12 条的**分组列举**而非完整清单；现行以源码 12 条为准 |
 | 规范存储、事实身份去重、矛盾组、登记序号 | `src/engine/lineage_store.cpp` | 原子批次；“同身份异摘要”生成冲突 |
 | 六个内部适配器 | `src/engine/lineage_adapters.cpp` | 六份示例 native_fact 逐字节一致；336 项 |
 | 十二类外部解析器 | `src/engine/lineage_external.cpp` | 422 项；示例交付 9/9 解析 |
@@ -29,7 +29,7 @@
 | 固定水位 trace/impact、报告发布/续页/JSON/CSV/清理 | `lineage_query.cpp`、`engine_lineage.cpp` | 查询核心 720 项；导出含逐证据可读性覆层 |
 | 证据查询、矛盾列表/详情/人工决定 | `engine_lineage.cpp` | 代码落点；冲突闭环/旧 revision 409 未经真实 HTTP 验收（历史"真实 HTTP 冲突闭环"仅弱 smoke 口径，见 §历史结果） |
 | 补登记（已发布包）与索引重建 | `engine_lineage.cpp` | HTTP 202：BACKFILL/REBUILD 任务可读回 |
-| outbox（包发布）与转换补偿登记 | `engine_gc_chunk.cpp`、`engine_package.cpp` | 发布命令与 outbox 同批落盘；提交后投影并确认；转换成功后补偿登记 |
+| outbox（包发布）与转换登记 | `engine_gc_chunk.cpp`、`engine_package.cpp` | 发布命令与 outbox 同批落盘；CV26 转换/QC `lineage_facts` 由 apply 并入同一写批（2026-12-07 静态源码复核，见 §首版实现与限制 1） |
 | 血缘 HTTP 路由 | `src/api/handlers.cpp`、`gateway.cpp` | 能力/解析器/导入/查询/导出/证据/矛盾/补登记/重建/开关 |
 | 离线 check/pack、Python SDK | `python/sp_admin/lineage.py`、`python/sp_client/lineage.py` | 24 + 40 项 |
 | Web 页面与侧栏入口 | `web/src/pages/lineage/**`、`Sidebar.tsx` | 211 项 node 测试；tsc 通过 |
@@ -59,7 +59,7 @@
 | 项目配额：报告数 10000、活动导入 1000 | 已实现 | `lineage_quota_exceeded` |
 | 导入任务状态机：QUEUED/epoch/attempt/lease 字段 | 已实现 | `lineage_import_state`、`lineage_import_commit(expected_epoch)` |
 | 导入取消/重试：epoch CAS、attempt 上限、状态校验 | 已实现 | `lineage_import_transition` |
-| 导入后台恢复（ticker 每 2s 领取弃置 QUEUED，解析并推进终态） | 已实现 | `lineageImportSweep` + `materializeImportTask` |
+| 导入后台恢复（独立 worker 每 2s 领取 QUEUED（最小年龄 1s），解析并推进终态） | 已实现 | `lineageImportSweep` + `materializeImportTask` |
 | 导入纯异步：创建只入队返回 202，后台 claim/解析/finish | 已实现 | `lineageImportSweep`；单测口径（真实 HTTP 轮询未在新证据中单列） |
 | 实体状态修订链（PENDING→KNOWN 追加，按 as_of 回溯） | 已实现（仅该转移单测覆盖） | `revisions` 数组；查询按水位取最后状态；未见跨水位多翻转契约验收 |
 | 导入任务严格契约 + 内部状态独立记录 | 已实现 | `lineage/import_meta/` 存 epoch/lease/路径 |
@@ -72,9 +72,9 @@
 | 导入领取与租约：claim 置 RUNNING、epoch+1、attempt+1、lease 60s | 已实现 | `lineage_import_state(action=claim)` |
 | 导入 RUNNING 超时接管：sweep 先 claim 再执行/失败 | 已实现 | `lineageImportSweep` |
 | outbox 接入 snapshot 冻结（同批写条目，后台投影） | 已实现 | `engine_training.cpp` + 上下文形状单测 |
-| QC 完成自动登记（补偿：核验通过后投影 platform_qc） | 已实现 | `engine_package.cpp`；适配器形状单测 |
+| QC 完成自动登记（CV26 同批写 `lineage_facts`，apply 内投影 platform_qc） | 已实现（静态源码复核，pending 全量回归） | `engine_package.cpp`；适配器形状单测 |
 | review 追加 → outbox（同批写条目，QC 摘要取自已登记实体） | 已实现 | `engine_workflow.cpp`；形状单测 |
-| 正式 submit 自动登记（补偿：提交成功后投影 platform_annotation） | 已实现 | `engine_annotation_api.cpp`；形状单测 |
+| 正式 submit 自动登记（CV26 同批写 `lineage_facts`，apply 内投影 platform_annotation） | 已实现（静态源码复核，pending 全量回归） | `engine_annotation_api.cpp`；形状单测 |
 | 登记后自动排空待复核队列 | 已实现 | `lineage_ingest` 响应含 `reviewed` |
 | 并行更正进 `PARALLEL_CORRECTION` 冲突组 | 已实现 | `correctionIndexKey` + 冲突组（两条分支均不作为依据） |
 | 矛盾决定投影到边可见区间（SELECT/REJECT_ALL） | 已实现 | 决策同批写 `valid_to_seq`/`valid_from_seq`；查询按区间过滤 |
@@ -90,24 +90,42 @@
 
 ## 首版实现与限制（cv11 历史口径）
 
-本节保留 `cv11` 的历史实现说明。报告配额、导入租约和暂存索引回收的现状见下文
+本节保留 `cv11` 的历史实现说明（第 1 条 outbox 已按 2026-12-07 静态源码复核更新为当前口径，
+其余仍为历史说明）。报告配额、导入租约和暂存索引回收的现状见下文
 「P2 cv24 维护族」，其中未覆盖的线上切代、主索引及 Blob 生命周期仍按限制处理。
 
-1. **outbox 覆盖**：六类平台记录**均有登记点**，分两种口径，勿混读为"全部同批原子"。
-   - **同批写条目**（与业务同一次 apply 落盘）：package 发布（`engine_package.cpp:392`）、
-     review 追加（`engine_workflow.cpp:2374`）、snapshot 冻结（`engine_training.cpp:562`）。
-   - **补偿式**（业务已提交后才登记，非原子；失败只记日志，由 backfill/重试兜底）：
-     QC 完成（`engine_package.cpp:1458`）、正式 submit（`engine_annotation_api.cpp:2020`）、
-     conversion（`engine_lineage.cpp:1025`）。
+1. **outbox 覆盖（2026-12-07 静态源码复核）**：六类平台记录**均有登记点**，且当前源码显示
+   **六类都在同一次 apply 写批内落盘**，不再有"补偿式"分支：
+   - package 发布：Leader 在提交前物化 `lineage_outbox`（`engine_package.cpp:645-684`），
+     apply 在 `applyBatch` 前把条目并入 `vWrites`（`engine_gc_chunk.cpp:1715-1728`）。
+   - QC 完成 / conversion：完成回报携带 CV26 `lineage_facts`（`engine_package.cpp:2102-2163`）；
+     apply 的 `applyLineageConversionOutbox` 在 `applyBatch` 前追加 `vWrites`
+     （`engine_gc_chunk.cpp:2077-2127`）。
+   - 正式 submit：CV26 同批写入（`engine_annotation_api.cpp:2891-2893`）。
+   - review 追加：`vWrites` 追加 outbox 后统一 `applyBatch`（`engine_workflow.cpp:2621-2641`）。
+   - snapshot 冻结：`vWrites` 追加 outbox（`engine_training.cpp:590-613`）。
+   提交后的立即排空失败不去除 outbox，保留给维护 sweep 重试
+   （`engine_annotation_api.cpp:2891-2893`）。
    版本删除/停用不产生新 native_fact（设计只定义六类平台记录），其可读性由导出 overlay 表达。
-   **未验收**：补偿式三类的"业务已提交但登记失败"窗口与 backfill 兜底未做契约验收。
+   **混跑缺口（2026-12-07 Oracle 复核，未关闭）**：上述“同批落盘”只是**当前源码在生产者本身
+   已提供 outbox 载荷时**的事实，**不是混合版本下的完整性/安全性保证**。`publish_version_v3`
+   的最低版本仍为 **CV6**（`include/engine/command.h:418`）、`quality_workflow` 普通写仍以
+   **CV10** 发令（`kQualityWorkflowWriteCommandVersion=10`）、`lineage_admin` 仍为
+   **CV11**（`kLineageCommandVersion`）。因此旧二进制可发出**不带血缘载荷的低 CV 命令**，新版
+   apply 仍会按旧语义提交业务状态、却不补写该 outbox，且不会因版本门控被拒。故当前同批写
+   **不构成混跑完整性**。待办（未关闭 P2）：按特性补齐版本门控/激活语义，并证明启用后旧
+   Leader 被阻止；**当前无证据**表明启用后旧 Leader 不再提案低 CV 命令。
+   **陈旧口径**：旧稿"3 类同批 + 3 类补偿式、补偿失败仅记日志并由 backfill/重试兜底"与当前源码
+   不符，仅作历史说明保留，不得再作为当前状态引用。
+   **状态**：以上仅为静态源码复核，**pending 全量回归与集群验证**，不构成测试或集群验收关闭，
+   也不构成混跑完整性或旧 Leader 阻止证据。
 2. **导入后台执行**：**创建只入队**——`lineageCreateImport` 只写 `state=QUEUED` 并返回 202，
-   请求期内不解析任何材料（`engine_lineage.cpp:3256` 注释与实现一致）。后台 claim
+   请求期内不解析任何材料（`engine_lineage.cpp::lineageCreateImport` 注释与实现一致）。后台 claim
    （epoch/attempt/60s 租约）→ 解析 → finish，逐项状态在后台预判
    （accepted/already_received/conflict）；解析已抽成 `materializeImportTask` 供创建与后台共用。
-   ticker 每 2 秒由 Leader 领取 **QUEUED 超过 30 秒**的弃置任务并推进终态（成功/失败），覆盖崩溃恢复。
-   租约为一次性 60 秒、无续期；没有多 worker 竞争（单 Leader 串行，每轮最多 3 个任务）；
-   后台已能接管 QUEUED（1 秒宽限）与 RUNNING 租约过期。
+   独立导入 worker 每 2 秒由 Leader 领取 QUEUED（最小年龄 1 秒）或租约过期的 RUNNING
+   任务并推进终态（成功/失败），覆盖崩溃恢复；正常入队任务在下一轮扫描即可被领取。
+   租约为一次性 60 秒、无续期；没有多 worker 竞争（单 Leader 串行，每轮最多 3 个任务）。
    **历史歧义**：旧稿 :157 "创建请求内仍同步解析"与源码冲突，已按源码删除；
    `lineageImportSweep` 的"每轮最多 3 个"属实现参数，未做契约验收。
 3. **索引 generation**：active 代记录、按代写入、查询按 active 过滤、
@@ -135,9 +153,10 @@
    （§新证据 U3 的 409 为契约桩，不证服务器 CAS）。
 7. **外部验收**：真实旧二进制兼容、**真实换主新写**、真机数据交接均**未执行**。
    本机三节点快照安装（§新证据 S1）**不是换主验收**，且不证明快照数据来源。
-8. **自动登记覆盖**：六类平台记录均有登记点，其中 package 发布、review 追加、snapshot 冻结为同批
-   写条目，QC 完成、正式 submit、conversion 为补偿式（逐条见 §未实现 1）。**未验收**的是补偿式
-   三类的失败窗口与 backfill 兜底，不是“未接入”。
+8. **自动登记覆盖（2026-12-07 静态源码复核）**：六类平台记录均有登记点；当前源码显示六类均为
+   同一 apply 写批内落盘（逐条见 §首版实现与限制 1）。旧稿"3 类同批 + 3 类补偿式"为历史/陈旧
+   口径，与当前源码不符。**未验收**的是全量回归与集群验证尚未重跑；静态源码复核不关闭测试或
+   集群验收，也不是"未接入"。
 
 ## 历史结果（各轮原结论，保留原文口径并按时间/范围标注）
 
@@ -210,7 +229,7 @@
 
 | 能力 | 落点 | 证据 | 能证明 | 不能证明 / 保留 |
 | --- | --- | --- | --- | --- |
-| cv24 维护族与清理 v2 | `command.h`（`kLineageMaintenanceCommandVersion=24`、`lineage_maintenance_v1`、`lineage_query_purge_v2`）、`command.cpp`、`engine_apply.cpp` | 同下三套件 | 版本精确 24 的 apply 门控；旧 cv11 op 登记与字节语义未抬高 | 真实混跑矩阵由验收方执行；`kCurrentCommandVersion` 现由 cv25 面抬到 25，cv24 仍固定 24 |
+| cv24 维护族与清理 v2 | `command.h`（`kLineageMaintenanceCommandVersion=24`、`lineage_maintenance_v1`、`lineage_query_purge_v2`）、`command.cpp`、`engine_apply.cpp` | 同下三套件 | 版本精确 24 的 apply 门控；旧 cv11 op 登记与字节语义未抬高 | 真实混跑矩阵由验收方执行；共享工作树全局上限为 CV48，cv24 仍固定 24 |
 | 报告配额恢复 | `engine_lineage.cpp` v2 purge：墓碑 + `reports` 递减 + 幂等回执同一 `applyBatch`（跨 `cfMeta`/`cfIdempotency`）；cv11 purge 保持只写墓碑 | `engine-lineage-unit` 1593/1593 | 同键同请求回执重放不二次递减；幂等键按项目+报告派生隔离；损坏配额 fail closed 且不写墓碑 | 只承诺**逻辑可见报告数**；Blob 物理删除/引用保护/GC 未做 |
 | 首次配额校正 | `reconcile_report_quota`：1024 键/页、独立 `lineage/quota_reconcile/<project>` 标记、`IN_PROGRESS` 期间 publish/purge 围栏、命令携带实际 apply 索引做崩溃重放无操作、维护扫描续页 | `engine-lineage-unit` 1593/1593（含 1025 键两页 + 同索引重放 + 页间 cv11 purge 拒绝） | 单副本重放同一 Raft 条目不会多推进一页；分页间可见集合冻结；DONE 后迟到 cv11 purge 返回 `lineage_purge_upgrade_required`（409） | 不证明跨节点同时重放；不删除历史墓碑；未做全量性能验收 |
 | 导入租约续期/终结 | `renew_import_lease`（120s，距到期 <=30s 才续，最多 3 次）、`complete_import_lease`（epoch/attempt/term/签发截止时间围栏）；旧 cv11 claim 仍 60s 一次性 | `engine-lineage-unit` 1593/1593 | `now==deadline` 与 claim 过期边界一致；不严格延长/低任期/次数耗尽/截止不符均确定性拒绝；同命令重放不重复累加计数 | 窄心跳为 15s 一轮、最坏约 330s 租约窗口；真实长阻塞 IO 与多 worker 竞争未验收 |
@@ -229,6 +248,18 @@
 **升级证据**：`cv23→cv24/cv25` 本机三节点回环通过，参见[发布验收](release-acceptance.md#p2-血缘维护与线上原始包去重升级)。矩阵验证报告清理和原始包预留的版本门，不外推为导入或索引切代的混跑验证。
 
 **明确保留**：主实体和主边旧键清理、在线切代与追平、Blob 生命周期、多执行者导入竞争及真机容量尚未验收。
+
+### CV45–CV48 集成状态（2026-12-07，未改变上文历史结论）
+
+下表记录当前工作树已应用的 CV45–CV48 及本地阶段证据。统一冻结候选的原生与集群门禁仍待完成。
+
+| 版本/能力 | 当前落点与契约 | 状态与边界 |
+| --- | --- | --- |
+| **CV45 原子 outbox** | `lineage_atomic_outbox_activate_v1` 精确 cv45；`POST /v1/admin/features/lineage` 的 `atomic_outbox=true`；marker 单调、与幂等回执/命令版本水位同批；旧 cv11 producer 在 marker 后返回 `lineage_atomic_outbox_required` | 本地阶段制品通过同版三节点激活；本机三节点重跑中同版 stage gate 通过。等待集群达到 CV39 后，真实 CV44 voter 和 learner 的拒绝用例通过，二者均返回 `503 cluster_version_too_old`；同一 Leader 任期的追加计数与已应用版本水位均不变，升级后原 CAS 可激活。`enabled=false` 保留 marker，停用期间事实不回填。 |
+| **CV46 读投影重建** | `lineage_projection_v1` 精确 cv46（begin/page/finish/retire）；公开重建返回 202 + 严格 `kind=REBUILD` 的 12 字段 `maintenance_task`；内部 `PROJECTION_REBUILD`/retire 记录独立命名空间；严格 selector 永久围栏旧 cv11/cv24 重建；canonical 实体/边与 active/building 投影同批镜像；查询在同一快照读 selector+登记水位+投影行 | 本机三节点完成两轮 stage 重建；三节点水位由 CV39 达到 CV46。精确闭区间 `valid_to_seq=6` 与稳定导出的用例通过；新 Leader 后以绑定 Bearer 重跑通过，旧 Leader 回归后历史报告与导出仍可读（`cv46-retest/three-node-bound-auth.log`）。最终 frozen gate 与换主复跑仍 pending。 |
+| **CV47 报告 Blob Phase A** | 固定 cv47 gate + `POST /v1/admin/lineage/report-blob-gate/enable`；门控缺失保持 cv11/24 旧路径，启用后 trace/impact 走 stage/chunk-commit/publish、purge 只做逻辑清理；要求当前 Leader 与全部已提交 voter/learner cv47 | 已应用。Phase A publish 用实际物理 durable quorum（`min(kMinDurableReplicas=2, target_count)`）；只有 `kDurableFresh` 携带 fresh 位，`kDurableExisting` 计入 quorum 但不授权 fresh/gc。native 三节点 stage/publish/purge、容量 507/quorum 与换主未执行。 |
+| **CV47 报告 Blob Phase B** | 独立 `POST /v1/admin/lineage/report-blob-retire-gate/enable`；额外前置 Phase A gate + `chunk_gc_v2`；维护扫描提交 `lineage_report_blob_retire_scan`，无公开 retire 端点 | 已应用。退役要求**每个冻结目标**都有物理锁内 affirmative fresh-creation 证明；缺任一证明保留对象/hold，**不按 quorum 降级删除**。同批交换 `chunkgc`/`max_gc`/`pending` 并删 object/holds/refs，owner `RETIRING`→`RETIRED` 需逐目标确认且 pending 清空。Legacy adoption 只写 `adopted=true`/`gc_eligible=false`/`HELD`，不改记录/配额、永不授权 GC。真实逐副本 retirement、崩溃/换主未执行。 |
+| **CV48 QC Worker readiness** | 固定 cv48 的 `set_qc_worker_readiness_v1`/`qc_worker_heartbeat_v1`；管理员 GET/PUT `/v1/admin/projects/{id}/qc-worker-readiness`；`POST /v1/quality/worker-heartbeat` 唯一 program Bearer、无 touch、请求体仅 capabilities 且总计 ≤16 KiB、成功 204、30s 频率、90s TTL、最多 16 账户 | 已接入当前工作树；三节点换主、请求限流、Follower 读与统一原生门禁待验证。`worker_readiness` 的未知结果与已知 0 含义不同。 |
 
 ### 必须保留的未证范围（不得因上述局部 PASS 关闭）
 
@@ -250,8 +281,14 @@
 
 ## 目标未达成项（如实）
 
-1. **outbox**：六类均有登记点，其中 3 类同批、3 类补偿式（逐条见 §未实现 1）。
-   未达成的是**补偿式三类的失败窗口与 backfill 兜底验收**，不是"未接入"。
+1. **outbox**：六类均有登记点，当前源码显示六类均为同一 apply 写批内落盘（逐条见
+   §首版实现与限制 1；2026-12-07 静态源码复核）。旧稿"3 类同批、3 类补偿式"为历史/陈旧口径。
+   本轮未做全量回归与集群验证，故 outbox 相关的测试/集群验收仍记为未闭环，不是"未接入"。
+   **开放 P2（混跑门控/激活与旧 Leader 阻止）**：同批写仅对“当前生产者已提供载荷”成立，
+   **不代表混跑完整性/安全**。`publish_version_v3` 仍为 CV6、`quality_workflow` 普通写仍为
+   CV10、`lineage_admin` 仍为 CV11；旧二进制可不带 lineage 载荷发低 CV 命令，新 apply 会提交
+   业务状态而不写 outbox。待办：按特性补齐版本门控与激活条件，并取得**启用后旧 Leader 无法继续
+   提案低 CV 命令**的证据（当前无此类证据）。
 2. **generation**：building 代双写及 `cv24` 暂存副本回收已有实现。主实体和主边索引仍保留；
    追平、原子在线切代及切代期读写一致性尚未验收。
 3. **导入**：创建只入队并返回 202。`cv24` 已覆盖续期和迟到终结的聚焦回归；多执行者竞争、

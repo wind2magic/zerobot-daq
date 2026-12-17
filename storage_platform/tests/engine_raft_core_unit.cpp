@@ -554,6 +554,65 @@ void testRaftProposeFailsIfLeadershipChangesMidReplication(const fs::path &pathR
     node.stop();
 }
 
+void testRaftAppendIdentityRejectsStale(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path pathNode = pathRoot / "raft-append-identity";
+    fs::remove_all(pathNode);
+    sp::Config config = makeEngineConfig(pathNode);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+
+    RaftNode node(config, "node-1", nullptr,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  []() { return std::string(); },
+                  [](const std::string &) { return true; });
+    node.setPeers({"node-1"});
+    node.start();
+    for (int nWaited = 0; nWaited < 4000 && !node.isLeader(); nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(node.isLeader(), "追加身份：单节点选举出 Leader");
+    for (int nWaited = 0; nWaited < 4000 && node.appliedIndex() < 1; nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const RaftNode::LineageAppendContext ctx = node.lineageAppendContext();
+    check(ctx.m_bIsLeader && ctx.m_confCommitted.m_bSeeded,
+          "追加身份：Leader 身份与已提交配置可见");
+    const RaftNode::AppendIdentity identity{
+        ctx.m_u64Term, ctx.m_u64LeaderEpoch,
+        ctx.m_confCommitted.m_u64CommittedIndex};
+    const uint64_t u64Before = node.lastLogIndexForTest();
+
+    RaftNode::AppendIdentity staleTerm = identity;
+    staleTerm.m_u64Term = identity.m_u64Term + 1;
+    const auto optStaleTerm =
+        node.propose(R"({"op":"identity_term_probe"})", nullptr, false, &staleTerm);
+    check(!optStaleTerm.has_value() && node.lastLogIndexForTest() == u64Before,
+          "追加身份：旧 term 不占索引");
+
+    RaftNode::AppendIdentity staleEpoch = identity;
+    staleEpoch.m_u64LeaderEpoch = identity.m_u64LeaderEpoch + 1;
+    const auto optStaleEpoch =
+        node.propose(R"({"op":"identity_epoch_probe"})", nullptr, false, &staleEpoch);
+    check(!optStaleEpoch.has_value() && node.lastLogIndexForTest() == u64Before,
+          "追加身份：旧领导代际不占索引");
+
+    RaftNode::AppendIdentity staleConf = identity;
+    staleConf.m_u64ConfIndex = identity.m_u64ConfIndex + 1;
+    const auto optStaleConf =
+        node.propose(R"({"op":"identity_conf_probe"})", nullptr, false, &staleConf);
+    check(!optStaleConf.has_value() && node.lastLogIndexForTest() == u64Before,
+          "追加身份：配置索引不符不占索引");
+
+    const auto optOk =
+        node.propose(R"({"op":"identity_ok_probe"})", nullptr, false, &identity);
+    check(optOk.has_value() && node.lastLogIndexForTest() == u64Before + 1,
+          "追加身份：匹配的 term/epoch/conf 才追加");
+    node.stop();
+}
+
 void testRaftProposeAppendDispositionAndReconcile(const fs::path &pathRoot) {
     using namespace sp::engine;
     const fs::path pathNode = pathRoot / "raft-propose-disposition";
@@ -4420,6 +4479,7 @@ int runEngineRaftCoreUnitTests(const fs::path &pathRoot) {
     testRaftProposeWaitsForSlowReplicationPeer(pathRoot);
     testRaftReplicationCatchupDoesNotRequireTicker(pathRoot);
     testRaftLeaderAppendsNoopOnElection(pathRoot);
+    testRaftAppendIdentityRejectsStale(pathRoot);
     testRaftLeaderUnlocksOldTermEntries(pathRoot);
     testRaftStaleCandidateCannotPostponeElection(pathRoot);
     testRaftReadIndexWaitsForApplyBoundary(pathRoot);

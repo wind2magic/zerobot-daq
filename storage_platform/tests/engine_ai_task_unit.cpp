@@ -546,6 +546,14 @@ void testFrozenDescriptorValidation() {
     check(!validateAiFrozenDescriptor(missingName, strMessage),
           "描述符校验：label_names 未覆盖标签 ID");
 
+    // 空标签集与空 label_names 合法（未提升 clip 标签以 note 表达）；arms 仍必须非空。
+    AiFrozenExecutionDescriptor noLabels = descriptor;
+    noLabels.m_vIntervalLabelIds.clear();
+    noLabels.m_vPointLabelIds.clear();
+    noLabels.m_vLabelNames.clear();
+    check(validateAiFrozenDescriptor(noLabels, strMessage),
+          "描述符校验：标注接受空标签与空 label_names");
+
     AiFrozenExecutionDescriptor noArms = descriptor;
     noArms.m_vArms.clear();
     check(!validateAiFrozenDescriptor(noArms, strMessage),

@@ -419,8 +419,15 @@ def pb_first_varint(by_message: bytes, n_field: int):
 
 
 def pb_membership_nodes(by_message: bytes) -> dict:
-    """解析 MembershipResponse：leader_id、command_version、nodes/voters 列表。"""
-    js_out = {"leader_id": "", "command_version": 0, "voters": [], "nodes": []}
+    """解析 MembershipResponse：leader_id、command_version、nodes/voters 与容量采样。
+
+    P3 自动 Placement 新增字段：12=capacity_node_id、13=capacity_available_bytes、
+    14=capacity_capacity_bytes、15=capacity_valid。旧二进制不填时保持默认 0/false。
+    """
+    js_out = {"leader_id": "", "command_version": 0, "voters": [], "nodes": [],
+              "capacity_node_id": "", "capacity_available_bytes": 0,
+              "capacity_capacity_bytes": 0, "capacity_valid": False,
+              "capacity_filesystem_id": ""}
     for n_field, n_wire, value in pb_parse(by_message):
         if n_field == 3 and n_wire == 2:
             js_out["leader_id"] = value.decode()
@@ -438,6 +445,16 @@ def pb_membership_nodes(by_message: bytes) -> dict:
             js_out["nodes"].append(js_node)
             if js_node["voter"]:
                 js_out["voters"].append(js_node["node_id"])
+        elif n_field == 12 and n_wire == 2:
+            js_out["capacity_node_id"] = value.decode()
+        elif n_field == 13 and n_wire == 0:
+            js_out["capacity_available_bytes"] = value
+        elif n_field == 14 and n_wire == 0:
+            js_out["capacity_capacity_bytes"] = value
+        elif n_field == 15 and n_wire == 0:
+            js_out["capacity_valid"] = bool(value)
+        elif n_field == 16 and n_wire == 2:
+            js_out["capacity_filesystem_id"] = value.decode()
     js_out["voters"].sort()
     return js_out
 
@@ -1009,7 +1026,8 @@ def run_scenario_a9(path_root, path_bin, fn_check, map_extra_env=None) -> None:
         res_append = cl.probe_append_entries_raw("node-2", "node-3", n_high_term)
         check(res_append is None,
               f"A9 从 node-3 身份发起的 AppendEntries(term={n_high_term}) 被拒绝（无业务应答）")
-        res_propose = cl.probe_propose_raw(str_cur_leader or "node-1", "node-3",
+        str_propose_target = str_cur_leader or "node-1"
+        res_propose = cl.probe_propose_raw(str_propose_target, "node-3",
                                            b'{"op":"noop"}')
         check(res_propose is None,
               f"A9 从 node-3 身份发起的 Propose 被拒绝（无业务应答）")
@@ -1021,9 +1039,9 @@ def run_scenario_a9(path_root, path_bin, fn_check, map_extra_env=None) -> None:
         check(bool(v_append_events),
               f"A9 node-2 日志含来自 node-3 的 AppendEntries 身份层拒绝"
               f"（{len(v_append_events)} 条）")
-        v_propose_events = non_member_events(cl, "node-1", "Propose", "node-3")
+        v_propose_events = non_member_events(cl, str_propose_target, "Propose", "node-3")
         check(bool(v_propose_events),
-              f"A9 node-1 日志含来自 node-3 的 Propose 身份层拒绝"
+              f"A9 {str_propose_target} 日志含来自 node-3 的 Propose 身份层拒绝"
               f"（{len(v_propose_events)} 条，样本 "
               f"{json.dumps(v_propose_events[0] if v_propose_events else {}, ensure_ascii=False)}）")
 

@@ -15,7 +15,8 @@
  *     `event_id` 重新出现才恢复 ATTACHED（撤销场景）。改名为新 `event_id` 视为删除旧来源
  *     加新增人工事件，绝不把旧来源挂到新 id 上。
  *   - 内容比较使用同一套归一化：只取 kind/label_id/start_us/end_us/attrs/note，忽略显示名；
- *     attrs 缺省/null 等价空对象，null 成员省略；note 缺省/null 等价空串。
+ *     attrs 缺省/null 等价空对象，null 成员省略；note 缺省/null 等价空串；`label_id`
+ *     缺省/空串表示 clip 标签尚未提升，归一化时不写该键。
  *   - 编辑理由只在其记录时的内容摘要仍等于当前内容摘要时保留；内容再次变化而又没有新理由
  *     的来源标为 `review_required`（允许保存草稿，但提交必须失败）。理由必须是合法 UTF-8
  *     且 ≤512 字节；理由指向不存在的事件或没有来源的事件一律拒绝。

@@ -1125,13 +1125,21 @@ void Server::serveConnection(int hFd, const std::string &strPeer, const std::str
                         ctxRequest.m_request.m_bHasBody) {
                         throw err::invalidRequest("该接口不接受请求体");
                     }
+                    const bool bBufferedRouteLimit =
+                        ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kBuffered &&
+                        ctxRequest.m_pRoute->m_u64MaxBody > 0;
                     const uint64_t u64Limit =
                         ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kStreamed
                             ? ctxRequest.m_pRoute->m_u64MaxBody
                             : (ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kBuffered
-                                   ? m_config.m_nMaxJsonBytes
+                                   ? (bBufferedRouteLimit
+                                          ? ctxRequest.m_pRoute->m_u64MaxBody
+                                          : m_config.m_nMaxJsonBytes)
                                    : 0);
                     if (ctxRequest.m_request.m_u64ContentLength > u64Limit) {
+                        if (bBufferedRouteLimit) {
+                            throw err::invalidRequest("请求体超过该路由上限");
+                        }
                         throw err::requestTooLarge("请求体超过上限");
                     }
                     if (ctxRequest.m_pRoute->m_eBodyMode != BodyMode::kNone &&
@@ -1139,27 +1147,9 @@ void Server::serveConnection(int hFd, const std::string &strPeer, const std::str
                         throw err::invalidRequest("请求体不能为空");
                     }
 
-                    if (ctxRequest.m_pRoute->m_bRequireAuth) {
-                        m_pPipeline.authenticate(ctxRequest);
-                    }
-                    m_pPipeline.acquirePermit(ctxRequest);
-
-                    if (ctxRequest.m_pRoute->m_eBodyMode != BodyMode::kNone) {
-                        const std::string *pExpect = ctxRequest.m_request.findHeader("expect");
-                        // 大小写无关、容忍参数：把 "100-Continue" 与
-                        // "100-continue; foo" 都当作 100-continue。
-                        // - 大写形式若被静默忽略，客户端与服务端会互等到请求超时。
-                        // - 其它 Expect 取值按 RFC 允许的方式忽略，不回 417。
-                        if (pExpect != nullptr && is100ContinueExpect(*pExpect)) {
-                            const std::string strContinue = "HTTP/1.1 100 Continue\r\n\r\n";
-                            const auto tpDirect =
-                                std::chrono::steady_clock::now() +
-                                std::chrono::seconds(std::min(
-                                    m_config.m_nResponseTimeoutSeconds,
-                                    m_config.m_nHeaderTimeoutSeconds));
-                            upTransport->writeAll(strContinue.data(), strContinue.size(), tpDirect);
-                        }
-                    }
+                    const bool bReadBodyBeforeAuth =
+                        ctxRequest.m_pRoute->m_bReadBodyBeforeAuth &&
+                        ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kBuffered;
 
                     auto fnApplyBodyTimeout = [hFd, tpRequestDeadline]() {
                         const int nLeft = remainingSecondsTo(tpRequestDeadline);
@@ -1169,17 +1159,43 @@ void Server::serveConnection(int hFd, const std::string &strPeer, const std::str
                         setSocketTimeout(hFd, nLeft);
                         return true;
                     };
-                    setSocketTimeout(hFd, remainingSecondsTo(tpRequestDeadline) > 0
-                                               ? remainingSecondsTo(tpRequestDeadline)
-                                               : 1);
 
-                    if (ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kBuffered) {
+                    auto fnPrepareBodyRead = [&]() {
+                        if (ctxRequest.m_pRoute->m_eBodyMode != BodyMode::kNone) {
+                            const std::string *pExpect =
+                                ctxRequest.m_request.findHeader("expect");
+                            if (pExpect != nullptr && is100ContinueExpect(*pExpect)) {
+                                const std::string strContinue =
+                                    "HTTP/1.1 100 Continue\r\n\r\n";
+                                const auto tpDirect =
+                                    std::chrono::steady_clock::now() +
+                                    std::chrono::seconds(std::min(
+                                        m_config.m_nResponseTimeoutSeconds,
+                                        m_config.m_nHeaderTimeoutSeconds));
+                                upTransport->writeAll(strContinue.data(), strContinue.size(),
+                                                      tpDirect);
+                            }
+                        }
+                        setSocketTimeout(hFd,
+                                         remainingSecondsTo(tpRequestDeadline) > 0
+                                             ? remainingSecondsTo(tpRequestDeadline)
+                                             : 1);
+                    };
+
+                    auto fnReadBufferedBody = [&]() {
                         // BodyStream 接管当前缓冲（正文 + 可能的后续请求字节）。
                         BodyStream stream(*upTransport, std::move(strBuf),
                                           ctxRequest.m_request.m_u64ContentLength,
                                           fnApplyBodyTimeout);
                         strBuf.clear();
-                        const size_t nMemLimit = m_config.m_nBodyMemoryLimit;
+                        const bool bRouteBounded =
+                            ctxRequest.m_pRoute->m_bReadBodyBeforeAuth;
+                        const uint64_t u64ReadLimit =
+                            bRouteBounded ? ctxRequest.m_pRoute->m_u64MaxBody
+                                          : m_config.m_nMaxJsonBytes;
+                        const size_t nMemLimit =
+                            bRouteBounded ? static_cast<size_t>(u64ReadLimit)
+                                          : m_config.m_nBodyMemoryLimit;
                         ctxRequest.m_strBody.reserve(
                             static_cast<size_t>(std::min<uint64_t>(
                                 ctxRequest.m_request.m_u64ContentLength, nMemLimit)));
@@ -1199,7 +1215,10 @@ void Server::serveConnection(int hFd, const std::string &strPeer, const std::str
                                     break;
                                 }
                                 u64TotalRead += nBytes;
-                                if (u64TotalRead > m_config.m_nMaxJsonBytes) {
+                                if (u64TotalRead > u64ReadLimit) {
+                                    if (bRouteBounded) {
+                                        throw err::invalidRequest("请求体超过该路由上限");
+                                    }
                                     throw err::requestTooLarge("请求体超过上限");
                                 }
                                 if (!ctxRequest.m_bBodySpilled &&
@@ -1255,6 +1274,27 @@ void Server::serveConnection(int hFd, const std::string &strPeer, const std::str
                         Metrics::instance().increment(
                             "sp_bytes_received_total",
                             static_cast<int64_t>(u64TotalRead));
+                    };
+
+                    if (bReadBodyBeforeAuth) {
+                        fnPrepareBodyRead();
+                        fnReadBufferedBody();
+                    }
+
+                    if (ctxRequest.m_pRoute->m_bRequireAuth) {
+                        m_pPipeline.authenticate(ctxRequest);
+                    }
+                    m_pPipeline.acquirePermit(ctxRequest);
+
+                    if (ctxRequest.m_pRoute->m_eBodyMode != BodyMode::kNone &&
+                        !bReadBodyBeforeAuth) {
+                        fnPrepareBodyRead();
+                    }
+
+                    if (ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kBuffered) {
+                        if (!bReadBodyBeforeAuth) {
+                            fnReadBufferedBody();
+                        }
                     } else if (ctxRequest.m_pRoute->m_eBodyMode == BodyMode::kStreamed) {
                         BodyStream stream(*upTransport, std::move(strBuf),
                                           ctxRequest.m_request.m_u64ContentLength,

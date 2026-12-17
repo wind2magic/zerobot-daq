@@ -384,6 +384,20 @@ std::size_t aiProjectActivationQcMaxSegments(
                : kAiProjectActivationQcMaxSegments;
 }
 
+bool aiProjectActivationAnnotationWindowValid(
+    const AiProjectActivationRecord &record, std::uint64_t u64StartUs,
+    std::uint64_t u64EndUs, std::uint64_t u64EpisodeDurationUs) {
+    if (record.m_strProfileKind != kAiProjectActivationProfileKindAnnotation) {
+        return false;
+    }
+    if (record.m_window.m_u64WindowUs == 0 ||
+        record.m_window.m_u64WindowUs > kAiProjectActivationAnnotationMaxWindowUs) {
+        return false;
+    }
+    if (u64StartUs >= u64EndUs || u64EndUs > u64EpisodeDurationUs) return false;
+    return u64EndUs - u64StartUs <= record.m_window.m_u64WindowUs;
+}
+
 std::string aiProjectConfigDigest(const AiProjectConfigSnapshot &config) {
     Json js = {
         {"base_url", config.m_strBaseUrl},
@@ -628,11 +642,9 @@ bool validateAiProjectActivationRecord(const AiProjectActivationRecord &record,
         setMessage(strMessage, "必须选择单个合法相机");
         return false;
     }
-    if (record.m_vLabels.size() > kAiProjectActivationMaxLabels ||
-        (ePurpose == AiProjectActivationPurpose::kAnnotation && record.m_vLabels.empty())) {
-        setMessage(strMessage, ePurpose == AiProjectActivationPurpose::kQc
-                                   ? "标签白名单不超过上限"
-                                   : "标签白名单非空且不超过上限");
+    // 标注白名单可为空（未提升 clip 标签以 note 表达）；QC 规则不变，均受上限约束。
+    if (record.m_vLabels.size() > kAiProjectActivationMaxLabels) {
+        setMessage(strMessage, "标签白名单不超过上限");
         return false;
     }
     for (std::size_t nIndex = 0; nIndex < record.m_vLabels.size(); ++nIndex) {
@@ -660,8 +672,10 @@ bool validateAiProjectActivationRecord(const AiProjectActivationRecord &record,
     const std::uint64_t u64QcMaxWindowUs =
         bQcWideWindowAllowed ? kAiProjectActivationQcEpisodeMaxWindowUs
                              : kAiProjectActivationMaxWindowUs;
+    const std::uint64_t u64MaxWindowUs =
+        bQcPurpose ? u64QcMaxWindowUs : kAiProjectActivationAnnotationMaxWindowUs;
     if (record.m_window.m_u64WindowUs == 0 ||
-        record.m_window.m_u64WindowUs > u64QcMaxWindowUs) {
+        record.m_window.m_u64WindowUs > u64MaxWindowUs) {
         setMessage(strMessage,
                    bQcPurpose
                        ? (bSyncPolicy
@@ -669,7 +683,7 @@ bool validateAiProjectActivationRecord(const AiProjectActivationRecord &record,
                               : (bAllowQcEpisode
                                      ? "QC 整段策略窗口必须为正且不超过 20 秒"
                                      : "QC 窗口必须为正且不超过 5 秒"))
-                       : "窗口必须为正且不超过 5 秒");
+                       : "标注窗口必须为正且不超过 60 秒");
         return false;
     }
     if (record.m_window.m_strInputMode != kAiProjectActivationInputModeImage) {

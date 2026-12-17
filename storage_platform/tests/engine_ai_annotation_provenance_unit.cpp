@@ -177,6 +177,36 @@ void testUnchangedAndAttrsNormalization() {
           "空 attrs 与 missing/null 等价");
 }
 
+void testNoteContentRevision() {
+    const Json jsOriginal =
+        makeEvent(kEvent1, "interval", 100, 200, Json::object(), "原始备注");
+    const Json jsSource = makeSourceOfEvent(jsOriginal);
+    check(jsSource.at("source_event").value("note", std::string()) == "原始备注" &&
+              jsSource.value("source_event_digest", std::string()) ==
+                  coreDigestOf(jsOriginal),
+          "note：源事件与摘要携带文本");
+
+    // 仅改 note 也是内容修订：ATTACHED 且需要当前修订的理由。
+    Json jsNoted = jsOriginal;
+    jsNoted["note"] = "新备注";
+    const AiProvenanceReconciliation res = reconcileAiAnnotationProvenance(
+        Json::array({jsSource}), Json::array({jsNoted}));
+    check(res.m_eStatus == AiProvenanceStatus::kOk && res.m_jsSources.size() == 1,
+          "note：改动对账成功");
+    check(res.m_jsSources[0].value("state", std::string()) == "ATTACHED" &&
+              res.m_jsSources[0].value("review_required", false),
+          "note：仅改文本也要求理由");
+    check(res.m_mapEvents.at(kEvent1).m_bAltered, "note：改动标记内容已改");
+
+    // 相同 note 仍视为未改动。
+    const AiProvenanceReconciliation same = reconcileAiAnnotationProvenance(
+        Json::array({jsSource}), Json::array({jsOriginal}));
+    check(same.m_eStatus == AiProvenanceStatus::kOk &&
+              !same.m_jsSources[0].value("review_required", true) &&
+              !same.m_mapEvents.at(kEvent1).m_bAltered,
+          "note：相同文本保持未改");
+}
+
 void testMoveAdjustReason() {
     const Json jsOriginal = makeEvent(kEvent1, "interval", 100, 200);
     const Json jsSource = makeSourceOfEvent(jsOriginal);
@@ -477,6 +507,7 @@ int main() {
     };
 
     runStage("testUnchangedAndAttrsNormalization", testUnchangedAndAttrsNormalization);
+    runStage("testNoteContentRevision", testNoteContentRevision);
     runStage("testMoveAdjustReason", testMoveAdjustReason);
     runStage("testDeleteRestoreAndRename", testDeleteRestoreAndRename);
     runStage("testReadOnlyInputs", testReadOnlyInputs);

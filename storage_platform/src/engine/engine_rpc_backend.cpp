@@ -12,16 +12,23 @@
  */
 #include "engine/distributed_engine.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <string>
 
+#include "common/crypto.h"
 #include "common/error.h"
+#include "common/fsutil.h"
 #include "common/jsonutil.h"
 #include "common/log.h"
 #include "common/metrics.h"
 #include "engine/command.h"
 #include "engine/engine_internal.h"
+#include "engine/lineage_report_blob.h"
+#include "engine/lineage_report_ownership.h"
 #include "engine/snapshotchunk.h"
 
 namespace sp {
@@ -197,6 +204,253 @@ ReplicaWriteStatus DistributedEngine::onStoreReplicaChunk(const std::string &str
         return ReplicaWriteStatus::kUnavailable;
     }
     return ReplicaWriteStatus::kDurable;
+}
+
+ReportBlobStageWriteResult DistributedEngine::onStoreReportBlobStageChunk(
+    const ReportBlobStageWriteRequest &request) {
+    ReportBlobStageWriteResult result;
+    result.m_strChunkId = request.m_strChunkId;
+    result.m_u64Generation = request.m_u64Generation;
+    result.m_u64Length = request.m_u64Length;
+    const auto reject = [&result](const std::string &strDetail) {
+        result.m_eStatus = ReportBlobStageWriteStatus::kConflict;
+        result.m_strDetail = strDetail;
+        result.m_bDurable = false;
+        result.m_bFreshCreationProven = false;
+        result.m_bFreshCreate = false;
+        result.m_bBytesVerified = false;
+        return result;
+    };
+    if (m_store == nullptr || m_meta == nullptr) {
+        result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+        result.m_strDetail = "engine_not_ready";
+        return result;
+    }
+    if (!lineage_report_ownership::detail::isHex32(request.m_strProjectId) ||
+        !lineage_report_ownership::detail::isHex32(request.m_strQueryId) ||
+        !lineage_report_ownership::detail::isHex32(request.m_strBlobId) ||
+        !lineage_report_ownership::detail::isBoundedText(
+            request.m_strRequestId, 128) ||
+        request.m_u64StageGeneration == 0 || !isHexSha256(request.m_strChunkId) ||
+        request.m_u64Generation == 0 || request.m_u64Length == 0 ||
+        request.m_u64Length > lineage_report_ownership::kReportMaxBytes ||
+        request.m_u64Length != request.m_strData.size() ||
+        sha256Hex(request.m_strData) != request.m_strChunkId ||
+        request.m_strPlacementState.empty() ||
+        request.m_strPlacementState.size() > 32 ||
+        request.m_vFrozenTargets.empty() ||
+        request.m_vFrozenTargets.size() >
+            lineage_report_ownership::kMaxReplicasPerBlock) {
+        return reject("invalid_report_blob_stage_write");
+    }
+    for (std::size_t nIndex = 0; nIndex < request.m_vFrozenTargets.size(); ++nIndex) {
+        if (!lineage_report_ownership::detail::isBoundedText(
+                request.m_vFrozenTargets[nIndex],
+                lineage_report_ownership::kMaxReplicaIdBytes) ||
+            std::find(request.m_vFrozenTargets.begin(),
+                      request.m_vFrozenTargets.begin() +
+                          static_cast<std::ptrdiff_t>(nIndex),
+                      request.m_vFrozenTargets[nIndex]) !=
+                request.m_vFrozenTargets.begin() +
+                    static_cast<std::ptrdiff_t>(nIndex)) {
+            return reject("invalid_frozen_targets");
+        }
+    }
+    if (std::find(request.m_vFrozenTargets.begin(), request.m_vFrozenTargets.end(),
+                  m_config.m_strNodeId) == request.m_vFrozenTargets.end()) {
+        return reject("local_node_not_frozen_target");
+    }
+
+    // 权威 placement 上下文：请求必须等于本节点当前 replicated placement state。
+    // 屏障前后复用同一校验（epoch/state 相等、写暂停集合），避免两处规则漂移。
+    const auto fnLivePlacementReject = [&]() -> std::optional<std::string> {
+        const Json jsLivePlacement = placementState();
+        if (jsLivePlacement.value("epoch", uint64_t{0}) != request.m_u64PlacementEpoch ||
+            jsLivePlacement.value("state", std::string()) != request.m_strPlacementState) {
+            return std::string("placement_context_mismatch");
+        }
+        if (request.m_strPlacementState == "PLANNING" ||
+            request.m_strPlacementState == "RUNNING" ||
+            request.m_strPlacementState == "RETIRING") {
+            return std::string("placement_write_paused");
+        }
+        return std::nullopt;
+    };
+    if (const auto optPreflightPlacement = fnLivePlacementReject();
+        optPreflightPlacement.has_value()) {
+        return reject(*optPreflightPlacement);
+    }
+
+    // durable stage + hold + stage fence：同一 checked read snapshot，不写任何元数据。
+    //
+    // Follower 上三行同时缺席可能是 STAGE 已提交但本机尚未 apply（commitIndex 已前进、
+    // 状态机滞后）。这属于“落后/未证实”，不能直接当成永久冲突：先做一次有界 ReadIndex
+    // 等本机 appliedIndex 追平 Leader 当次已提交索引，再重新取快照执行完全相同的精确
+    // 校验。只有三者在同一快照里同时缺席才走这条屏障；部分记录、损坏与读错误保持原判定。
+    // 快照句柄在循环外持有：最后一次读取的快照要一直活到精确校验与物理写完成
+    // （MetaStateReadSnapshot 固定 DB/CF 生命周期，close 会等它释放）；仅在屏障等待前
+    // 显式重置为默认，等待期间不持有任何快照。
+    const bool bFollower = (m_raft != nullptr && !m_raft->isLeader());
+    std::string strStageRaw;
+    std::string strHoldRaw;
+    std::string strFenceRaw;
+    MetaStateReadSnapshot::LookupStatus eStage = MetaStateReadSnapshot::LookupStatus::kAbsent;
+    MetaStateReadSnapshot::LookupStatus eHold = MetaStateReadSnapshot::LookupStatus::kAbsent;
+    MetaStateReadSnapshot::LookupStatus eFence = MetaStateReadSnapshot::LookupStatus::kAbsent;
+    MetaStateReadSnapshot snapshot;
+    for (int nPass = 0; nPass < 2; ++nPass) {
+        try {
+            snapshot = m_meta->beginReadSnapshot();
+        } catch (const std::exception &) {
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            result.m_strDetail = "stage_snapshot_failed";
+            return result;
+        }
+        if (!snapshot.valid()) {
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            result.m_strDetail = "stage_snapshot_invalid";
+            return result;
+        }
+        eStage = snapshot.get(
+            "meta", lineage_report_ownership::stageKey(request.m_strBlobId), strStageRaw);
+        eHold = snapshot.get("meta", keyObjectChunk(request.m_strBlobId, 0), strHoldRaw);
+        eFence = snapshot.get(
+            "meta", lineage_report_blob::stageFenceKey(request.m_strBlobId), strFenceRaw);
+        if (eStage == MetaStateReadSnapshot::LookupStatus::kError ||
+            eHold == MetaStateReadSnapshot::LookupStatus::kError ||
+            eFence == MetaStateReadSnapshot::LookupStatus::kError) {
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            result.m_strDetail = "stage_snapshot_read_failed";
+            return result;
+        }
+        const bool bRowsAllAbsent =
+            eStage == MetaStateReadSnapshot::LookupStatus::kAbsent &&
+            eHold == MetaStateReadSnapshot::LookupStatus::kAbsent &&
+            eFence == MetaStateReadSnapshot::LookupStatus::kAbsent;
+        // 只有 Follower、首读三行全缺席且尚未屏障时才继续；其余保留当前快照，
+        // 交给下方原有逐键判定与精确校验（Leader 上全缺席仍为 stage_missing）。
+        if (!bRowsAllAbsent || !bFollower || nPass > 0) {
+            break;
+        }
+        // 显式释放第一份快照；屏障等待期间不持有 RocksDB 快照。
+        snapshot = MetaStateReadSnapshot();
+        if (m_upRpcTransport == nullptr || !ensureFreshRead()) {
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            result.m_strDetail = "fresh_read_unavailable";
+            return result;
+        }
+        // 屏障成功后重新核对“当前”placement，再取新快照执行原有精确校验与物理写。
+        if (const auto optBarrierPlacement = fnLivePlacementReject();
+            optBarrierPlacement.has_value()) {
+            return reject(*optBarrierPlacement);
+        }
+    }
+    if (eStage != MetaStateReadSnapshot::LookupStatus::kOk) {
+        return reject("stage_missing");
+    }
+    if (eHold != MetaStateReadSnapshot::LookupStatus::kOk) {
+        return reject("hold_missing");
+    }
+    if (eFence != MetaStateReadSnapshot::LookupStatus::kOk) {
+        return reject("stage_fence_missing");
+    }
+    std::string strStageReason;
+    const std::optional<lineage_report_ownership::StageRecord> optStageRecord =
+        lineage_report_ownership::decodeStageRecord(strStageRaw, &strStageReason);
+    if (!optStageRecord.has_value()) {
+        return reject("stage_record_corrupt");
+    }
+    const lineage_report_ownership::StageRecord &stage = *optStageRecord;
+    if (stage.m_identity.m_strProjectId != request.m_strProjectId ||
+        stage.m_identity.m_strQueryId != request.m_strQueryId ||
+        stage.m_identity.m_strBlobId != request.m_strBlobId ||
+        stage.m_identity.m_u64Generation != request.m_u64StageGeneration ||
+        stage.m_block.m_strChunkId != request.m_strChunkId ||
+        stage.m_block.m_u64Length != request.m_u64Length ||
+        stage.m_block.m_u64Reservation != request.m_u64Generation ||
+        stage.m_block.m_vTargetReplicas != request.m_vFrozenTargets) {
+        return reject("stage_not_exact");
+    }
+
+    std::string strFenceReason;
+    const std::optional<lineage_report_blob::StageFenceRecord> optFence =
+        lineage_report_blob::decodeStageFenceRecord(strFenceRaw, &strFenceReason);
+    if (!optFence.has_value()) {
+        return reject("stage_fence_corrupt");
+    }
+    if (optFence->m_strProjectId != request.m_strProjectId ||
+        optFence->m_strQueryId != request.m_strQueryId ||
+        optFence->m_strBlobId != request.m_strBlobId ||
+        optFence->m_strReportSha256 != stage.m_identity.m_strReportSha256 ||
+        optFence->m_u64SizeBytes != stage.m_identity.m_u64SizeBytes ||
+        optFence->m_u64StageGeneration != request.m_u64StageGeneration ||
+        optFence->m_u64PlacementEpoch != request.m_u64PlacementEpoch ||
+        optFence->m_strPlacementState != request.m_strPlacementState ||
+        optFence->m_vFrozenTargets != request.m_vFrozenTargets) {
+        return reject("stage_fence_not_exact");
+    }
+    if (request.m_strPlacementState != "IDLE" &&
+        request.m_strPlacementState != "COMPLETE") {
+        return reject("placement_state_not_allowed");
+    }
+
+    try {
+        const Json jsHold = parseJsonStrict(strHoldRaw, "report stage hold");
+        const std::vector<std::string> vFields = {
+            "index", "chunk_id", "length", "generation", "stage_epoch", "target_replicas"};
+        checkFields(jsHold, vFields, vFields, "report stage hold");
+        if (requireUint64(jsHold, "index", "report stage hold") != 0 ||
+            requireString(jsHold, "chunk_id", 64, "report stage hold") !=
+                request.m_strChunkId ||
+            requireUint64(jsHold, "length", "report stage hold") !=
+                request.m_u64Length ||
+            requireUint64(jsHold, "generation", "report stage hold") !=
+                request.m_u64Generation ||
+            requireUint64(jsHold, "stage_epoch", "report stage hold") !=
+                request.m_u64StageGeneration ||
+            lineage_report_ownership::detail::requireStringArray(
+                jsHold, "target_replicas",
+                lineage_report_ownership::kMaxReplicasPerBlock,
+                lineage_report_ownership::kMaxReplicaIdBytes) !=
+                request.m_vFrozenTargets) {
+            return reject("hold_not_exact");
+        }
+    } catch (const std::exception &) {
+        return reject("hold_corrupt");
+    }
+
+    const StageChunkWriteResult writeResult = m_store->writeStageChunk(
+        request.m_strRequestId, request.m_strChunkId, request.m_strData.data(),
+        request.m_u64Length, request.m_u64Generation);
+    result.m_strChunkId = writeResult.m_strChunkId;
+    result.m_u64Generation = writeResult.m_u64Generation;
+    result.m_u64Length = writeResult.m_u64Length;
+    result.m_bDurable = writeResult.m_bDurable;
+    result.m_bFreshCreationProven = writeResult.m_bFreshCreationProven;
+    result.m_bObservedUnderPhysicalLock = writeResult.m_bObservedUnderPhysicalLock;
+    result.m_bNoExistingFileOrTagBeforeCreate =
+        writeResult.m_bNoExistingFileOrTagBeforeCreate;
+    result.m_bFreshCreate = writeResult.m_bFreshCreate;
+    result.m_bBytesVerified = writeResult.m_bBytesVerified;
+    result.m_strDetail = writeResult.m_strDetail;
+    switch (writeResult.m_eStatus) {
+        case StageChunkWriteStatus::kDurableExisting:
+            result.m_eStatus = ReportBlobStageWriteStatus::kDurableExisting;
+            break;
+        case StageChunkWriteStatus::kDurableFresh:
+            result.m_eStatus = ReportBlobStageWriteStatus::kDurableFresh;
+            break;
+        case StageChunkWriteStatus::kConflict:
+            result.m_eStatus = ReportBlobStageWriteStatus::kConflict;
+            break;
+        case StageChunkWriteStatus::kInsufficientStorage:
+            result.m_eStatus = ReportBlobStageWriteStatus::kInsufficientStorage;
+            break;
+        case StageChunkWriteStatus::kIoError:
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            break;
+    }
+    return result;
 }
 
 bool DistributedEngine::onReadReplicaChunk(const std::string &strChunkId, uint64_t u64Offset,
@@ -451,15 +705,50 @@ bool DistributedEngine::onPropose(const std::string &strCommand, uint64_t &u64In
     // - Follower 的 peer 版本表可能为空，只有 Leader 会刷新，因此不能依赖对端已判定。
     // - 命令版本高于任一 peer 上报版本时拒绝，返回业务错误，不落日志。
     uint64_t u64CommandVersion = cmd::kCommandVersionBaseline;
+    std::string strCommandOp;
     try {
-        u64CommandVersion = commandVersionOf(parseJsonStrict(strCommand, "command"));
+        const Json jsCommand = parseJsonStrict(strCommand, "command");
+        u64CommandVersion = commandVersionOf(jsCommand);
+        strCommandOp = stringOrEmpty(jsCommand, "op");
     } catch (const std::exception &) {
         // 非 JSON：交由 apply 侧 fail-stop 裁决（不在此额外放行/拒绝）。
     }
+    if (strCommandOp == cmd::kQcWorkerReadinessSetV1 ||
+        strCommandOp == cmd::kQcWorkerHeartbeatV1) {
+        strResult = dumpJson({{"ok", false},
+                              {"code", "not_leader"},
+                              {"message", "QC Worker 就绪命令只在原 Leader 本地提交，不接受转发"},
+                              {"response", Json::object()}});
+        strLeaderId = m_raft->leaderId();
+        return false;
+    }
+    // cv45：一次性原子 outbox 激活必须由当前 Leader 的 HTTP 入口在同步探测当前
+    // voter+learner 后直接提交。转发的激活命令即使携带看似匹配的 AppendIdentity 也不接受，
+    // 否则 Followers 可绕过当前 Leader 的 fresh-probe 门控。普通 CV45 producer 不受此限。
+    if (strCommandOp == cmd::kLineageAtomicOutboxActivateV1 ||
+        strCommandOp == cmd::kLineageReportBlobGateActivateV1 ||
+        strCommandOp == cmd::kLineageReportBlobRetireGateActivateV1) {
+        strResult = dumpJson(
+            {{"ok", false},
+             {"code", strCommandOp == cmd::kLineageAtomicOutboxActivateV1
+                          ? "lineage_atomic_outbox_activation_not_forwardable"
+                          : (strCommandOp ==
+                                     cmd::kLineageReportBlobRetireGateActivateV1
+                                 ? "lineage_report_blob_retire_gate_activation_not_forwardable"
+                                 : "lineage_report_blob_gate_activation_not_forwardable")},
+             {"message",
+              "全局激活必须由当前 Leader 同步探测后直接提交，拒绝转发"},
+             {"response", Json::object()}});
+        strLeaderId = m_raft->leaderId();
+        return false;
+    }
+    const bool bAllowAutoAbortAttestation =
+        strCommandOp == cmd::kPlacementAutoAbort;
     // 共享提交预检（P2）：先看休眠选择器的在途成员配置，再走既有版本门控。文案沿用本入口原文。
     const SubmissionPreflight preflight =
         submissionPreflight(u64CommandVersion,
-                            "命令版本高于集群内节点已上报的命令版本，拒绝提交");
+                            "命令版本高于集群内节点已上报的命令版本，拒绝提交",
+                            bAllowAutoAbortAttestation);
     if (preflight.m_eOutcome == SubmissionPreflightOutcome::kVersionGateRejected) {
         // 保留原第一道门的日志事件与字段，不随预检重构改变。
         logWarn("engine.command_version_rejected",
@@ -482,6 +771,17 @@ bool DistributedEngine::onPropose(const std::string &strCommand, uint64_t &u64In
     Json jsForward = Json::object();
     try { jsForward = parseJsonStrict(strCommand, "command"); } catch (const std::exception &) {}
     if (!jsForward.is_object()) jsForward = Json::object();
+    const bool bAutoTransition = stringOrEmpty(jsForward, "op") == cmd::kPlacementAutoBegin ||
+                                 stringOrEmpty(jsForward, "op") == cmd::kPlacementAutoStart ||
+                                 stringOrEmpty(jsForward, "op") == cmd::kPlacementAutoAbort;
+    RaftNode::AppendIdentity appendIdentity;
+    const RaftNode::AppendIdentity *pAppendIdentity = nullptr;
+    if (bAutoTransition) {
+        appendIdentity.m_u64Term = jsForward.value("leader_term", 0ULL);
+        appendIdentity.m_u64LeaderEpoch = jsForward.value("leader_epoch", 0ULL);
+        appendIdentity.m_u64ConfIndex = jsForward.value("conf_index", 0ULL);
+        pAppendIdentity = &appendIdentity;
+    }
     const bool bAtomicPart = u64CommandVersion == cmd::kUploadPartAtomicCommandVersion &&
                             jsForward.value("op", "") == cmd::kPutUploadPartV2;
     if (u64CommandVersion >= 5) {
@@ -499,7 +799,8 @@ bool DistributedEngine::onPropose(const std::string &strCommand, uint64_t &u64In
         // 持锁后同样走共享预检：版本 + 在途成员配置，均在 append 之前拒绝。
         // 原第二道门只返回结果、不记日志，也不带 leader ID；这里保持一致。
         const SubmissionPreflight recheck =
-            submissionPreflight(u64CommandVersion, "全体成员尚未支持拓扑协议");
+            submissionPreflight(u64CommandVersion, "全体成员尚未支持拓扑协议",
+                                bAllowAutoAbortAttestation);
         if (recheck.m_eOutcome == SubmissionPreflightOutcome::kPredecessorConfInFlight) {
             logWarn("engine.command_predecessor_conf_in_flight",
                     {{"node_id", m_config.m_strNodeId}, {"command_version", u64CommandVersion}});
@@ -516,6 +817,18 @@ bool DistributedEngine::onPropose(const std::string &strCommand, uint64_t &u64In
             strResult = dumpJson({{"ok", false}, {"code", "placement_conflict"}, {"message", "成员配置在途或已改变"}, {"response", Json::object()}});
             return false;
         }
+        if (bAutoTransition) {
+            // 防御性：即使旧 Leader 误转发，也必须以本 Leader 的 term/leader_epoch/
+            // committed conf 与持久化规划身份重新核对。
+            std::string strAutoReason;
+            if (!placementAutoTransitionAllowed(jsForward, strAutoReason)) {
+                strResult = dumpJson({{"ok", false},
+                                      {"code", "placement_conflict"},
+                                      {"message", "自动迁移前预检失败: " + strAutoReason},
+                                      {"response", Json::object()}});
+                return false;
+            }
+        }
     }
     if (m_fnTestBeforeVersionedPropose) m_fnTestBeforeVersionedPropose();
     // 与本地 commit 相同的 legacy begin_assemble opt-in：仅该条件 CAS 在 append 已
@@ -523,7 +836,8 @@ bool DistributedEngine::onPropose(const std::string &strCommand, uint64_t &u64In
     // 均已在此之前完成。
     const bool bReconcileBeginAssemble =
         stringOrEmpty(jsForward, "op") == cmd::kBeginAssemble;
-    const auto optPropose = m_raft->propose(strCommand, nullptr, bReconcileBeginAssemble);
+    const auto optPropose =
+        m_raft->propose(strCommand, nullptr, bReconcileBeginAssemble, pAppendIdentity);
     if (!optPropose.has_value()) {
         // 非 Leader 或未达多数派：带上已知 Leader 供对端重定向/重试。
         strLeaderId = m_raft->leaderId();
@@ -617,14 +931,72 @@ std::vector<std::string> DistributedEngine::onQueryPlacement(uint32_t u32PgId) {
     return m_placement->groupForPg(u32PgId).m_vReplicaNodes;
 }
 
+MembershipCapacitySample DistributedEngine::onMembershipCapacity() const {
+    // 只报告本节点自己的数据根容量；不做任何集群聚合，也不读 CPU。旧二进制不填这些
+    // 字段时 receiver 按 valid=false 处理。
+    MembershipCapacitySample sample;
+    sample.m_strNodeId = m_config.m_strNodeId;
+    try {
+        const SpaceInfo info = spaceInfo(m_config.m_pathRoot);
+        sample.m_u64AvailableBytes = info.m_u64Available;
+        sample.m_u64CapacityBytes = info.m_u64Capacity;
+        struct stat stRoot {};
+        if (::stat(m_config.m_pathRoot.c_str(), &stRoot) != 0) {
+            sample.m_bValid = false;
+        } else {
+            sample.m_strFilesystemId = std::to_string(static_cast<uint64_t>(stRoot.st_dev));
+            sample.m_bValid = info.m_u64Capacity != 0 &&
+                              info.m_u64Available <= info.m_u64Capacity;
+        }
+    } catch (const std::exception &) {
+        sample.m_bValid = false;
+    }
+#ifdef SP_ENABLE_FAILPOINTS
+    // 窄测试缝（仅注入构建）：让集成用例显式构造"样本不可用/数值可控"的现场。生产二进制
+    // 没有这个环境变量，也没有任何 HTTP/RPC 参数能改写容量采样。
+    if (const char *szJson = std::getenv("SP_TEST_MEMBERSHIP_CAPACITY")) {
+        try {
+            const Json js = parseJsonStrict(szJson, "test membership capacity");
+            if (js.contains("node_id") && js["node_id"].is_string()) {
+                sample.m_strNodeId = js["node_id"].get<std::string>();
+            }
+            if (js.contains("available_bytes") && js["available_bytes"].is_number_unsigned()) {
+                sample.m_u64AvailableBytes = js["available_bytes"].get<uint64_t>();
+            }
+            if (js.contains("capacity_bytes") && js["capacity_bytes"].is_number_unsigned()) {
+                sample.m_u64CapacityBytes = js["capacity_bytes"].get<uint64_t>();
+            }
+            if (js.contains("valid") && js["valid"].is_boolean()) {
+                sample.m_bValid = js["valid"].get<bool>();
+            }
+            if (js.contains("filesystem_id") && js["filesystem_id"].is_string()) {
+                sample.m_strFilesystemId = js["filesystem_id"].get<std::string>();
+            }
+        } catch (const std::exception &) {
+            sample.m_bValid = false;  // 注入值非法：按不可用处理
+        }
+    }
+#endif
+    return sample;
+}
+
 std::optional<uint64_t> DistributedEngine::changeMembership(
     const std::vector<std::string> &vVoters, const std::vector<std::string> &vLearners,
-    std::string &strError, const RaftNode::MembershipReplacementGuard *pReplacement) {
+    std::string &strError, const RaftNode::MembershipReplacementGuard *pReplacement,
+    const uint64_t *pExpectedConfIndex, const RaftNode::MembershipHandoffMeta *pHandoff) {
     if (m_raft == nullptr) {
         strError = "raft_unavailable";
         return std::nullopt;
     }
     std::lock_guard<std::mutex> lkTopology(m_mtxTopologyControl);
+    return changeMembershipLocked(vVoters, vLearners, strError, pReplacement,
+                                  pExpectedConfIndex, pHandoff);
+}
+
+std::optional<uint64_t> DistributedEngine::changeMembershipLocked(
+    const std::vector<std::string> &vVoters, const std::vector<std::string> &vLearners,
+    std::string &strError, const RaftNode::MembershipReplacementGuard *pReplacement,
+    const uint64_t *pExpectedConfIndex, const RaftNode::MembershipHandoffMeta *pHandoff) {
     // 错误优先级：先核对保留的投票成员能力，再裁决 Leadership 与多数派。
     if (cmd::kCurrentCommandVersion < 4) {
         strError = "cluster_version_too_old";
@@ -707,9 +1079,198 @@ std::optional<uint64_t> DistributedEngine::changeMembership(
         }
     }
     // 只由 Leader 发起；Follower 直接返回 not_leader，由调用方重试/重定向。
-    // 替换式升票把守卫原样透传给 Raft；权威的原子校验（陈旧/非法/投票门槛抬升）在
-    // proposeMembership 的同一把锁内完成，本函数不做不经追加的预判。
-    return m_raft->proposeMembership(vVoters, vLearners, strError, pReplacement);
+    // 替换式升票与普通期望配置版本校验均在同一 Raft 锁内原子裁决，本函数不做不经追加的预判。
+    return m_raft->proposeMembership(vVoters, vLearners, strError, pReplacement,
+                                     pExpectedConfIndex, pHandoff);
+}
+
+std::string DistributedEngine::membershipHandoffPayloadDigest(
+    const MembershipHandoffRequest &request) {
+    std::vector<std::string> vVoters(request.m_vVoters.begin(), request.m_vVoters.end());
+    std::vector<std::string> vLearners(request.m_vLearners.begin(), request.m_vLearners.end());
+    std::sort(vVoters.begin(), vVoters.end());
+    vVoters.erase(std::unique(vVoters.begin(), vVoters.end()), vVoters.end());
+    std::sort(vLearners.begin(), vLearners.end());
+    vLearners.erase(std::unique(vLearners.begin(), vLearners.end()), vLearners.end());
+    const Json jsCanonical = {
+        {"op", request.m_strOp},
+        {"voters", vVoters},
+        {"learners", vLearners},
+        {"has_expected_conf_index", request.m_bHasExpectedConfIndex},
+        {"expected_conf_index",
+         request.m_bHasExpectedConfIndex ? request.m_u64ExpectedConfIndex : uint64_t{0}},
+        {"has_replacement", request.m_bHasReplacement},
+        {"replacement_retired", request.m_strReplacementRetired},
+        {"replacement_target", request.m_strReplacementTarget},
+        {"replacement_expected_conf_index", request.m_u64ReplacementExpectedConfIndex}};
+    return sha256Hex(canonicalJson(jsCanonical));
+}
+
+MembershipHandoffResponse DistributedEngine::onHandoffMembership(
+    const MembershipHandoffRequest &request) {
+    MembershipHandoffResponse response;
+    if (m_raft == nullptr) {
+        response.m_bAccepted = false;
+        response.m_bRetryable = true;
+        response.m_strErrorCode = "raft_unavailable";
+        response.m_strDetail = "raft not running";
+        return response;
+    }
+    std::lock_guard<std::mutex> lkTopology(m_mtxTopologyControl);
+    const auto fnReject = [&](bool bRetryable, const std::string &strCode,
+                              const std::string &strDetail) {
+        response.m_bAccepted = false;
+        response.m_bRetryable = bRetryable;
+        response.m_strErrorCode = strCode;
+        response.m_strDetail = strDetail;
+        response.m_strLeaderId = m_raft->leaderId();
+        return response;
+    };
+    const bool bReplacement = request.m_strOp == "cluster_promote_replacement";
+    if (request.m_strAdminOpId.empty() || request.m_strAdminOpId.size() > 128 ||
+        request.m_vVoters.empty() ||
+        (!bReplacement && request.m_strOp != "cluster_change_membership")) {
+        return fnReject(false, "membership_handoff_invalid",
+                        "invalid membership handoff request shape");
+    }
+    if (request.m_bHasReplacement != bReplacement) {
+        return fnReject(false, "membership_replace_invalid",
+                        "replacement guard presence disagrees with op");
+    }
+    if (!m_raft->isLeader()) {
+        return fnReject(true, "not_leader", "target peer is not current leader");
+    }
+    if (!m_raft->readIndex()) {
+        return fnReject(true, m_raft->isLeader() ? "raft_unavailable" : "not_leader",
+                        "leader readIndex unavailable");
+    }
+    const auto fnSameSet = [](const std::vector<std::string> &vLeft,
+                              const std::vector<std::string> &vRight) {
+        std::set<std::string> setLeft(vLeft.begin(), vLeft.end());
+        std::set<std::string> setRight(vRight.begin(), vRight.end());
+        return setLeft.size() == vLeft.size() && setRight.size() == vRight.size() &&
+               setLeft == setRight;
+    };
+    const auto fnUniqueMembers = [](const std::vector<std::string> &vMembers) {
+        std::set<std::string> setSeen;
+        for (const std::string &strMember : vMembers) {
+            if (strMember.empty() || !setSeen.insert(strMember).second) return false;
+        }
+        return true;
+    };
+    if (!fnUniqueMembers(request.m_vVoters) || !fnUniqueMembers(request.m_vLearners)) {
+        return fnReject(false, "membership_handoff_invalid",
+                        "duplicate or empty member id in handoff request");
+    }
+    const std::string strPayloadDigest = membershipHandoffPayloadDigest(request);
+    const auto optExisting = m_raft->lookupMembershipHandoff(request.m_strAdminOpId);
+    if (optExisting.has_value() && optExisting->m_strPayloadDigest != strPayloadDigest) {
+        return fnReject(false, "membership_handoff_conflict",
+                        "admin_op_id reused with conflicting membership payload");
+    }
+    const RaftConfState committed = m_raft->committedConf();
+    const RaftNode::LineageAppendContext appendCtx = m_raft->lineageAppendContext();
+    const bool bTargetSetsEqual = fnSameSet(committed.m_vVoters, request.m_vVoters) &&
+                                  fnSameSet(committed.m_vLearners, request.m_vLearners);
+    if (optExisting.has_value() && appendCtx.m_u64ConfPendingIndex != 0 &&
+        appendCtx.m_u64ConfPendingIndex == optExisting->m_u64AssignedConfIndex) {
+        response.m_bAccepted = true;
+        response.m_bRetryable = true;
+        response.m_u64ConfIndex = optExisting->m_u64AssignedConfIndex;
+        response.m_strLeaderId = m_config.m_strNodeId;
+        response.m_strDetail = "membership_handoff_in_flight";
+        return response;
+    }
+    if (!bReplacement) {
+        if (optExisting.has_value() && optExisting->m_u64AssignedConfIndex > 0 &&
+            optExisting->m_u64AssignedConfIndex <= committed.m_u64CommittedIndex &&
+            bTargetSetsEqual) {
+            response.m_bAccepted = true;
+            response.m_bRetryable = false;
+            response.m_u64ConfIndex = committed.m_u64CommittedIndex;
+            response.m_strLeaderId = m_config.m_strNodeId;
+            response.m_strDetail = "membership_already_committed";
+            return response;
+        }
+        if (request.m_bHasExpectedConfIndex &&
+            (!committed.m_bSeeded ||
+             committed.m_u64ConfIndex != committed.m_u64CommittedIndex ||
+             committed.m_u64CommittedIndex != request.m_u64ExpectedConfIndex)) {
+            return fnReject(false, "membership_handoff_stale",
+                            "committed configuration version mismatch");
+        }
+        if (bTargetSetsEqual) {
+            if (!m_raft->recordMembershipHandoff(request.m_strAdminOpId, strPayloadDigest,
+                                                 committed.m_u64CommittedIndex)) {
+                return fnReject(true, "raft_unavailable",
+                                "failed to persist membership handoff state");
+            }
+            response.m_bAccepted = true;
+            response.m_bRetryable = false;
+            response.m_u64ConfIndex = committed.m_u64CommittedIndex;
+            response.m_strLeaderId = m_config.m_strNodeId;
+            response.m_strDetail = "membership_already_committed";
+            return response;
+        }
+    } else {
+        const auto fnContains = [](const std::vector<std::string> &vNodes,
+                                   const std::string &strNode) {
+            return std::find(vNodes.begin(), vNodes.end(), strNode) != vNodes.end();
+        };
+        const bool bReplacementCommitted =
+            committed.m_bSeeded &&
+            committed.m_u64ConfIndex == committed.m_u64CommittedIndex &&
+            committed.m_u64CommittedIndex > request.m_u64ReplacementExpectedConfIndex &&
+            bTargetSetsEqual &&
+            !fnContains(committed.m_vVoters, request.m_strReplacementRetired) &&
+            !fnContains(committed.m_vLearners, request.m_strReplacementRetired) &&
+            fnContains(committed.m_vVoters, request.m_strReplacementTarget);
+        if (bReplacementCommitted) {
+            if (!optExisting.has_value() &&
+                !m_raft->recordMembershipHandoff(request.m_strAdminOpId, strPayloadDigest,
+                                                 committed.m_u64CommittedIndex)) {
+                return fnReject(true, "raft_unavailable",
+                                "failed to persist membership handoff state");
+            }
+            response.m_bAccepted = true;
+            response.m_bRetryable = false;
+            response.m_u64ConfIndex = committed.m_u64CommittedIndex;
+            response.m_strLeaderId = m_config.m_strNodeId;
+            response.m_strDetail = "replacement_already_committed";
+            return response;
+        }
+    }
+    RaftNode::MembershipReplacementGuard guard;
+    if (bReplacement) {
+        guard.m_strRetired = request.m_strReplacementRetired;
+        guard.m_strTarget = request.m_strReplacementTarget;
+        guard.m_u64ExpectedConfIndex = request.m_u64ReplacementExpectedConfIndex;
+    }
+    const RaftNode::MembershipHandoffMeta handoffMeta{request.m_strAdminOpId, strPayloadDigest};
+    std::string strMembershipError;
+    const auto optIndex = changeMembershipLocked(
+        request.m_vVoters, request.m_vLearners, strMembershipError,
+        bReplacement ? &guard : nullptr,
+        (!bReplacement && request.m_bHasExpectedConfIndex)
+            ? &request.m_u64ExpectedConfIndex
+            : nullptr,
+        &handoffMeta);
+    if (!optIndex.has_value()) {
+        const bool bRetryable =
+            strMembershipError == "not_leader" ||
+            strMembershipError == "raft_unavailable" ||
+            strMembershipError == "cluster_version_too_old" ||
+            strMembershipError == "membership_change_in_flight" ||
+            strMembershipError == "membership_learner_not_caught_up";
+        return fnReject(bRetryable, strMembershipError,
+                        "leader rejected membership handoff: " + strMembershipError);
+    }
+    response.m_bAccepted = true;
+    response.m_bRetryable = true;
+    response.m_u64ConfIndex = *optIndex;
+    response.m_strLeaderId = m_config.m_strNodeId;
+    response.m_strDetail = "membership_handoff_proposed";
+    return response;
 }
 
 // ---- 修复面：摘要核对与修复任务 ----

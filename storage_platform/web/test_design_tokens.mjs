@@ -146,8 +146,9 @@ console.log("右栏层级：选中检查器置顶、一次性表单折叠、操�
         "只有选中事件时才渲染检查器卡（置顶）");
   check(/<details className="wb-inspector wb-precheck"[^>]*>/.test(strPage),
         "结果与失败原因折叠为“提交前检查”");
-  check(/<details className="wb-labels wb-labels-details">/.test(strPage),
-        "标签预设折叠到右栏底部");
+  // 新契约：标签预设面板移除；标签数据仍由 useLabels 无条件加载（颜色/名称/AI 校验）。
+  check(!/<details className="wb-labels/.test(strPage),
+        "标签预设面板已移除（标签数据仍由 useLabels 加载）");
   check(/grid-column:\s*2/.test(blockBody(strCss, ".wb-actions")),
         "宽屏操作区在右栏顶部（与可滚动内容分离）");
   check(/@media \(max-width: 1180px\)[\s\S]*?position:\s*sticky[\s\S]*?top:\s*var\(--top-bar-h\)/
@@ -175,6 +176,8 @@ console.log("收尾：瞬时标记、标签菜单与焦点可见");
   check(/\.event\.point::before/.test(strCss), "瞬时事件绘制菱形标记而不是窄条");
   check(/className=\{?\"?event-menu-item/.test(strTsx) || /event-menu-item/.test(strTsx),
         "事件标签菜单是按钮列表，不再用原生 select");
+  check(/event-editor/.test(strTsx),
+        "事件条文字用行内输入框编辑（自由文本）");
   check(/\.workbench :focus-visible/.test(strCss) && /\.cam :focus-visible/.test(strCss),
         "键盘焦点在白色面板与黑色画面上都可见");
 }

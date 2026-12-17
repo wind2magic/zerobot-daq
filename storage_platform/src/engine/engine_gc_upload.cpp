@@ -31,6 +31,7 @@
 #include "engine/command.h"
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
+#include "engine/lineage_report_ownership.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
 
@@ -1182,11 +1183,43 @@ std::string DistributedEngine::applyCompleteUpload(const Json &jsCmd) {
     return applyResult(true, "ok", "", Json::object());
 }
 
+namespace {
+
+/** @brief 报告 stage/owner hold 的点查结论；读取失败不得退化成“没有保护”。 */
+enum class ReportBlobHoldState {
+    kAbsent,
+    kHeld,
+    kReadError,
+};
+
+/**
+ * @brief 点查 `lineage/report-stage/<seg(blob)>` 与 `lineage/report-owner/<seg(blob)>`。
+ *
+ * 两族键都落在 meta CF，任一存在（值即使损坏或未知格式）就构成 typed 报告保留/归属。
+ * 一次读取失败必须与“键不存在”区分：调用方按既有 storage failure 处理并重试，绝不据此
+ * 删除字节。本函数只做存在性判定，不解释记录内容，也不提供通用扫描。
+ */
+ReportBlobHoldState readReportBlobHold(MetaState *pMeta, const std::string &strBlobId) {
+    try {
+        const bool bStage = pMeta->getGeneric(
+            MetaState::cfMeta(), lineage_report_ownership::stageKey(strBlobId)).has_value();
+        const bool bOwner = pMeta->getGeneric(
+            MetaState::cfMeta(), lineage_report_ownership::ownerKey(strBlobId)).has_value();
+        return (bStage || bOwner) ? ReportBlobHoldState::kHeld : ReportBlobHoldState::kAbsent;
+    } catch (const std::exception &) {
+        return ReportBlobHoldState::kReadError;
+    }
+}
+
+}  // namespace
+
 // 删除未并入数据包的上传的 apply。
 //
 // - 会话记录、对象记录与两者的反向索引键在同一批内移除；块由回收器按无引用回收。
 // - 已归属的 Blob 一律拒绝：归属记录由发布 apply 写入，必须走数据包删除，
 // 否则会从别的包底下抽走文件。
+// - typed 报告 stage/owner 也是权威保留/归属：命中时按 blob_owned 拒绝，会话与对象保留，
+// 留给报告生命周期处理；读取失败按落盘失败处理，不得静默放行删除。
 // - 会话已不存在时幂等成功，重放同一命令不得失败。
 std::string DistributedEngine::applyDeleteUpload(const Json &jsCmd) {
     const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
@@ -1214,6 +1247,16 @@ std::string DistributedEngine::applyDeleteUpload(const Json &jsCmd) {
                                    Json{{"blob_id", state.m_strBlobId},
                                         {"package_id", strOwnerPackage}});
             }
+        }
+        // typed 报告 hold：任一键存在（含坏值/未知格式）都保留会话与对象；读取失败
+        // 按 storage failure 重试，不得把“读不到”当成没有保护而删除字节。
+        const ReportBlobHoldState eReportHold = readReportBlobHold(m_meta.get(), state.m_strBlobId);
+        if (eReportHold == ReportBlobHoldState::kReadError) {
+            return applyStorageFailureResult("血缘报告保护记录读取失败");
+        }
+        if (eReportHold == ReportBlobHoldState::kHeld) {
+            return applyResult(false, "blob_owned", "Blob 受血缘报告保护，不能按上传删除",
+                               Json{{"blob_id", state.m_strBlobId}});
         }
     }
     std::vector<MetaState::RawWrite> vWrites;

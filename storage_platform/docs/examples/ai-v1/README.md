@@ -27,6 +27,13 @@ Schema 是 `$defs` 注册表，根对象故意不可直接实例化。每个文�
 从当前任务和窗口生成，不复用示例枚举。`chat_token_field=max_tokens` 的配置分支由主规格定义，
 示例采用 `max_completion_tokens`；不能遇到错误后自动切换。
 
+## 标注候选的 `note`
+
+标注候选（`ANNOTATION_CANDIDATE`）的每个条目带一个自由文本标注词 `note`；QC 候选不接受该键。
+服务端把它当作**可选**：缺省表示旧结果未提供，校验只要求合法 UTF-8 且不超过 512 字节，不拒绝控制字符；
+Worker 侧把它当作**必填**：去空白后必须非空，超限或非法直接 fail closed，不截断、不重试。
+导入时 `note` 写入事件的 `note` 字段并参与溯源摘要；时间轴框体显示的就是这段文字。
+
 ## 校验
 
 从仓库根目录执行（仅依赖 Python 和 jsonschema，不需要 API key 或服务端）：

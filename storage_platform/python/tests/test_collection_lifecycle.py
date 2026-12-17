@@ -223,6 +223,9 @@ def test_pending_return_promotes_with_full_artifact_pin(server, tmp_path):
     before = _get(server, suffix)
     assert pending["counts"] == before["counts"]
     assert _get(server, f"{suffix}/returns/{transfer}") == pending
+    assert [(item["transfer_id"], item["status"])
+            for item in _get(server, f"{suffix}/returns")["items"]] == [
+                (transfer, "pending_reference")]
 
     # A second task cannot claim the same project-wide transfer identity.
     other = _assignment(server, "pending-return-other")
@@ -259,6 +262,9 @@ def test_pending_return_promotes_with_full_artifact_pin(server, tmp_path):
     assert final["pending_reference"]["received_at"] == pending["received_at"]
     assert final["pending_reference"]["artifact"] == artifact_a
     assert _get(server, f"{suffix}/returns/{transfer}") == final
+    assert [(item["transfer_id"], item["status"])
+            for item in _get(server, f"{suffix}/returns")["items"]] == [
+                (transfer, "accepted")]
     after = _get(server, suffix)
     assert after["counts"]["not_saved_count"] == 1
 

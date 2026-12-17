@@ -168,6 +168,53 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
     Json jsTopologyCommand = Json::object();
     try { jsTopologyCommand = parseJsonStrict(strVersioned, "command"); } catch (const std::exception &) {}
     if (!jsTopologyCommand.is_object()) jsTopologyCommand = Json::object();
+    const std::string strTopologyOp = stringOrEmpty(jsTopologyCommand, "op");
+    const bool bQcReadiness = strTopologyOp == cmd::kQcWorkerReadinessSetV1 ||
+                              strTopologyOp == cmd::kQcWorkerHeartbeatV1;
+    // cv45 激活只在当前 Leader 的 HTTP 路径完成 fresh voter+learner 探测后本地提交；
+    // 任何非 Leader 的通用 commit 都不得把它转发出去。
+    if ((strTopologyOp == cmd::kLineageAtomicOutboxActivateV1 ||
+         strTopologyOp == cmd::kLineageReportBlobGateActivateV1 ||
+         strTopologyOp == cmd::kLineageReportBlobRetireGateActivateV1) &&
+        (m_raft == nullptr || !m_raft->isLeader())) {
+        return dumpJson({{"ok", false},
+                         {"code", strTopologyOp == cmd::kLineageAtomicOutboxActivateV1
+                                      ? "lineage_atomic_outbox_activation_not_forwardable"
+                                      : (strTopologyOp ==
+                                                 cmd::kLineageReportBlobRetireGateActivateV1
+                                             ? "lineage_report_blob_retire_gate_activation_not_forwardable"
+                                             : "lineage_report_blob_gate_activation_not_forwardable")},
+                         {"message",
+                          "全局激活必须由当前 Leader 同步探测后直接提交，拒绝转发"},
+                         {"response", Json::object()}});
+    }
+    if (bQcReadiness && (m_raft == nullptr || !m_raft->isLeader())) {
+        return dumpJson({{"ok", false},
+                         {"code", "not_leader"},
+                         {"message", "QC Worker 就绪命令只在当前 Leader 本地提交，拒绝转发"},
+                         {"response", Json::object()}});
+    }
+    const bool bAutoTransition = strTopologyOp == cmd::kPlacementAutoBegin ||
+                                 strTopologyOp == cmd::kPlacementAutoStart ||
+                                 strTopologyOp == cmd::kPlacementAutoAbort;
+    const bool bAllowAutoAbortAttestation =
+        strTopologyOp == cmd::kPlacementAutoAbort;
+    const bool bAtomicActivation =
+        strTopologyOp == cmd::kLineageAtomicOutboxActivateV1 ||
+        strTopologyOp == cmd::kLineageReportBlobGateActivateV1 ||
+        strTopologyOp == cmd::kLineageReportBlobRetireGateActivateV1;
+    RaftNode::AppendIdentity appendIdentity;
+    const RaftNode::AppendIdentity *pAppendIdentity = nullptr;
+    if (bAutoTransition || bAtomicActivation || bQcReadiness) {
+        appendIdentity.m_u64Term = jsTopologyCommand.value("leader_term", 0ULL);
+        appendIdentity.m_u64LeaderEpoch =
+            jsTopologyCommand.value("leader_epoch", 0ULL);
+        appendIdentity.m_u64ConfIndex =
+            bAtomicActivation
+                ? jsTopologyCommand.value("expected_conf_index", 0ULL)
+                : jsTopologyCommand.value("conf_index", 0ULL);
+        pAppendIdentity = &appendIdentity;
+    }
     const bool bAtomicPart = u64CommandVersion == cmd::kUploadPartAtomicCommandVersion &&
                             jsTopologyCommand.value("op", "") == cmd::kPutUploadPartV2;
     // 旧版 begin_assemble 是同一 session 条件 CAS：若本条已 durable 但身份变化导致
@@ -184,7 +231,8 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
     if (bCanGateLocally) {
         const SubmissionPreflight preflight =
             submissionPreflight(u64CommandVersion,
-                                "命令版本高于集群内节点已上报的命令版本，拒绝提交");
+                                "命令版本高于集群内节点已上报的命令版本，拒绝提交",
+                                bAllowAutoAbortAttestation);
         if (preflight.m_eOutcome == SubmissionPreflightOutcome::kVersionGateRejected) {
             // 保留原第一道门的日志事件与字段，不随预检重构改变。
             logWarn("engine.command_version_rejected",
@@ -199,6 +247,14 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
                      {"command_version", u64CommandVersion}});
             return preflight.m_strRejection;
         }
+    }
+    if (bAutoTransition && (m_raft == nullptr || !m_raft->isLeader())) {
+        // 自动 Placement 转移携带发起时的 term/leader_epoch，不能经通用转发交给新 Leader
+        // 代提；失去领导权就放弃本次决定，由新 Leader 从持久化 PLANNING 恢复。
+        return dumpJson({{"ok", false},
+                         {"code", "not_leader"},
+                         {"message", "自动 Placement 转移只在当前 Leader 提交，不转发"},
+                         {"response", Json::object()}});
     }
     if (m_raft == nullptr) {
         return std::nullopt;
@@ -229,12 +285,24 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
                     !placementBeginAllowed(jsTopologyCommand)) return dumpJson({{"ok", false},
                     {"code", "placement_conflict"}, {"message", "成员变更在途或与迁移入队时不一致"},
                     {"response", Json::object()}});
+                if (bAutoTransition) {
+                    // 与成员变更相同顺序（拓扑锁内取 Raft 快照）：权威核对 term/
+                    // leader_epoch/committed conf 与持久化规划身份。
+                    std::string strAutoReason;
+                    if (!placementAutoTransitionAllowed(jsTopologyCommand, strAutoReason)) {
+                        return dumpJson({{"ok", false},
+                                         {"code", "placement_conflict"},
+                                         {"message", "自动迁移前预检失败: " + strAutoReason},
+                                         {"response", Json::object()}});
+                    }
+                }
             }
             // 初始为 Follower 的请求也可能在等待期间当选；所有 cv 都必须重查。
             // 持锁后按同一共享预检重查：既覆盖版本门控，也在拓扑检查之后复核在途成员配置。
             // 此处拒绝同样发生在 append 之前，未写入任何日志（原第二道门本就不记版本日志）。
             const SubmissionPreflight preflight =
-                submissionPreflight(u64CommandVersion, "成员能力尚未达到命令版本要求");
+                submissionPreflight(u64CommandVersion, "成员能力尚未达到命令版本要求",
+                                    bAllowAutoAbortAttestation);
             if (preflight.m_eOutcome == SubmissionPreflightOutcome::kPredecessorConfInFlight) {
                 logWarn("engine.command_predecessor_conf_in_flight",
                         {{"node_id", m_config.m_strNodeId},
@@ -249,7 +317,7 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
         ProposeAppendDisposition eAppendDisposition =
             ProposeAppendDisposition::kKnownNotAppended;
         const auto optPropose = m_raft->propose(
-            strVersioned, &eAppendDisposition, bReconcileBeginAssemble);
+            strVersioned, &eAppendDisposition, bReconcileBeginAssemble, pAppendIdentity);
         if (optPropose.has_value()) {
             // 本地 commit 成功 = 本机确实完成了 propose：归属标记在这里计一次。
             // 复用上面已解析的 jsTopologyCommand，不再重复解析命令正文。
@@ -267,6 +335,12 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
         }
         // 已是 Leader 仍失败 => 多数派不可达，即时返回，不做无谓等待。
         if (m_raft->isLeader()) {
+            return std::nullopt;
+        }
+        // 自动 Placement 转移与 CV45 激活绝不转发：前者携带发起时身份，后者的 fresh
+        // voter+learner 探测只属于当前 Leader 的 HTTP 路径；换主后必须由新 Leader 重做，
+        // 不能让降级节点的通用 Propose 把旧决定交给新 Leader。
+        if (bAutoTransition || bAtomicActivation || bQcReadiness) {
             return std::nullopt;
         }
         // 已知 Leader 但不是自身：本节点是 Follower，把命令转发给 Leader
@@ -308,7 +382,8 @@ std::optional<std::string> DistributedEngine::commit(const std::string &strComma
 // 无 cv 字段的存量日志也按基线处理。
 // - 若对它也套用未上报计 0 票，3 节点集群在新 Leader 上任、peer 版本表尚未收敛的窗口里
 // 连普通业务写入都会拿到 cluster_version_too_old，属可用性回归。
-bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion) const {
+bool DistributedEngine::commandVersionAcceptedByPeers(
+    uint64_t u64CommandVersion, bool bAllowAutoAbortAttestation) const {
     if (u64CommandVersion <= cmd::kCommandVersionBaseline) {
         return true;
     }
@@ -316,18 +391,28 @@ bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion
     if (m_raft != nullptr) {
         // 用已提交配置：active 配置可能已含一条尚未提交的成员变更，它用于复制该配置条目，
         // 但不能提前改变当前业务命令的能力门控集合。
-        // 否则离线的 pending voter 会把旧配置上的正常写入全部变成 cluster_version_too_old。
         vVoters = m_raft->committedConf().m_vVoters;
     } else {
         vVoters = m_config.m_vClusterNodes;
     }
+    // abort-only 证明：持久化 CV44 计划 + 已应用水位>=44 说明 begin 已在完整已提交成员集
+    // 上通过 cv44 门控；changeMembership 又要求新成员上报 >= 当前水位。因此未知能力的已
+    // 提交成员在本计划内可视为已证明支持 44。
+    const bool bAutoAbortAttested =
+        bAllowAutoAbortAttestation &&
+        u64CommandVersion == cmd::kPlacementAutoCommandVersion && m_meta != nullptr &&
+        m_meta->maxCommandVersion() >= cmd::kPlacementAutoCommandVersion &&
+        [this]() {
+            const Json jsState = placementState();
+            return jsState.value("auto", false) &&
+                   jsState.value("state", std::string()) == "PLANNING" &&
+                   jsState.value("auto_plan_seq", 0ULL) != 0 &&
+                   !jsState.value("auto_attempt_id", std::string()).empty();
+        }();
+    const std::vector<std::string> vCommittedVoters = vVoters;
     if (u64CommandVersion >= 5 && m_raft != nullptr) {
         // 未提交的成员变更已进入 active 配置以便复制，但仍不是业务命令的生效复制集合。
-        // 把这类 pending learner 提前纳入能力门控，会在它尚未启动时把旧配置上的合法写入
-        // 误报为 cv=8 版本拒绝，并让 admin_queue 无法完成自身的成员变更恢复。
-        // 因此能力门控只看已提交 learner；提交后的 learner 仍会被严格检查。
-        // cv=8 首次激活只裁决当前 voter 集合；激活水位持久化后，新增 learner 才必须证明能力。
-        // 这样成员恢复可以先完成 cv=8 激活，再由后续准入门控阻断未知 learner。
+        // 能力门控只看已提交 learner；提交后的 learner 仍会被严格检查。
         const bool bIncludeLearners =
             u64CommandVersion != cmd::kUploadPartAtomicCommandVersion ||
             (m_meta != nullptr &&
@@ -337,54 +422,72 @@ bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion
             vVoters.insert(vVoters.end(), vLearners.begin(), vLearners.end());
         }
     }
-    std::set<std::string> setVoters(vVoters.begin(), vVoters.end());
-    setVoters.insert(m_config.m_strNodeId);
-    const size_t nVoters = setVoters.size();
-    // 新拓扑协议必须等全部 voter 确认，防止旧 Leader 在迁移写暂停期间接纳写入。
-    const size_t nQuorum = u64CommandVersion >= 5 ? nVoters : nVoters / 2 + 1;
-    // cv=8 首次激活仍须全部 voter 与 learner 明确支持。已应用水位随日志与快照持久化，
-    // changeMembership 拒绝准入低于水位或未知能力的成员。
-    // 因此已激活的原子分片协议可在换主或分区时使用该证明，不让能力暂时不可达否决上传。
-    // 只豁免未知能力：本节点或显式上报的低版本仍拒绝；不改变 cv=5/6/7 的门控。
+    std::set<std::string> setMembers(vVoters.begin(), vVoters.end());
+    setMembers.insert(m_config.m_strNodeId);
+    std::set<std::string> setAbortVoters(vCommittedVoters.begin(), vCommittedVoters.end());
+    setAbortVoters.insert(m_config.m_strNodeId);
+    // 普通路径保持原口径：cv>=5 全员、cv2-4 多数派。abort 证明路径只要求投票成员多数派，
+    // 但任何显式低版本成员（含 learner）都会让整条 abort 被拒。
+    const size_t nVoters = bAutoAbortAttested ? setAbortVoters.size() : setMembers.size();
+    const size_t nQuorum = bAutoAbortAttested
+                               ? nVoters / 2 + 1
+                               : (u64CommandVersion >= 5 ? nVoters : nVoters / 2 + 1);
     const bool bAtomicPartActivated = u64CommandVersion == 8 && m_meta != nullptr &&
                                       m_meta->maxCommandVersion() >= 8;
-    // cv39 选项目存在性复核的「已激活」证明。
-    //
-    // - cv39 首次提交仍要求全部已提交 voter+learner 明确上报 >=39（nQuorum=全员）。
-    // - 本地已应用水位 >=39，说明完整成员集已通过 cv39 或更高协议的门控；cv40 的水位
-    //   同样证明所有成员支持 cv39。
-    // - changeMembership 在 maxCommandVersion>=5 时要求每个**目标**成员当场上报
-    //   >= maxCommandVersion，因此激活后新增成员必须 >=39；移除只缩小集合。
-    // - 因此，换主后即使缓存里没有某个已提交成员的版本，也可依据此前的完整成员门控
-    //   或后续成员准入结果，为它按已知支持 39 计票。
-    // - 只豁免未知能力：显式上报 <39 仍拒绝；本节点自报低版本仍按低版本计票；不改变
-    //   cv8/cv5/6/7/40 及未来版本；首次 cv39（水位<39）不放宽。
     const bool bSelectV2Attested =
         u64CommandVersion == cmd::kSelectWebProjectV2CommandVersion && m_meta != nullptr &&
         m_meta->maxCommandVersion() >= cmd::kSelectWebProjectV2CommandVersion;
     size_t nVotes = 0;
+    bool bExplicitLowAbortVoter = false;
     {
         std::lock_guard<std::mutex> lkGuard(m_mtxPeerVersions);
-        for (const std::string &strVoter : setVoters) {
-            uint64_t u64VoterVersion = 0;  // 未上报 = 0 票
-            if (strVoter == m_config.m_strNodeId) {
-                // 本节点即当前二进制，取 onCommandVersion()，与本节点对外上报的能力同一口径。
-                // 口径必须一致：对外报 cv=2 却按 cv=3 给自己计票，会让混跑判定与宣称能力
-                // 自相矛盾，测试构造的“只会 cv=2 的旧成员”正是这种情况。
+        if (bAutoAbortAttested) {
+            // 显式低报告：voter 或 learner 任一成员上报 <44 都拒绝，未知能力不拒绝。
+            for (const std::string &strMember : setMembers) {
+                uint64_t u64Version = 0;
+                bool bKnown = false;
+                if (strMember == m_config.m_strNodeId) {
+                    u64Version = onCommandVersion();
+                    bKnown = true;
+                } else if (const auto iter = m_mapPeerCommandVersions.find(strMember);
+                           iter != m_mapPeerCommandVersions.end()) {
+                    u64Version = iter->second;
+                    bKnown = true;
+                }
+                if (bKnown && u64Version < u64CommandVersion) {
+                    bExplicitLowAbortVoter = true;
+                    break;
+                }
+            }
+        }
+        const std::set<std::string> &setCounted =
+            bAutoAbortAttested ? setAbortVoters : setMembers;
+        for (const std::string &strMember : setCounted) {
+            uint64_t u64VoterVersion = 0;
+            bool bKnown = false;
+            if (strMember == m_config.m_strNodeId) {
                 u64VoterVersion = onCommandVersion();
-            } else if (const auto iter = m_mapPeerCommandVersions.find(strVoter);
+                bKnown = true;
+            } else if (const auto iter = m_mapPeerCommandVersions.find(strMember);
                        iter != m_mapPeerCommandVersions.end()) {
                 u64VoterVersion = iter->second;
-            } else if (bAtomicPartActivated || bSelectV2Attested) {
+                bKnown = true;
+            }
+            if (!bKnown) {
                 // 未知能力：仅当对应协议已由持久化水位证明在完整旧成员集上激活时计票。
-                // 显式上报的低版本不会走到这里（map 命中后按真实值比较）。
-                ++nVotes;
+                // abort 证明路径同样把未知能力视为已证明支持 44；显式低报告已在上面拒绝。
+                if (bAtomicPartActivated || bSelectV2Attested || bAutoAbortAttested) {
+                    ++nVotes;
+                }
                 continue;
             }
             if (u64VoterVersion >= u64CommandVersion) {
                 ++nVotes;
             }
         }
+    }
+    if (bExplicitLowAbortVoter) {
+        return false;
     }
     return nVotes >= nQuorum;
 }
@@ -394,14 +497,18 @@ bool DistributedEngine::commandVersionAcceptedByPeers(uint64_t u64CommandVersion
 // - 非 Leader 直接返回 true：领导变化由 propose 与转发路径处理，不伪装成版本业务拒绝。
 // - 首判失败后刷新一次 peer 版本表：每个成员最多一次 Membership RPC，
 // 不重试命令、不放宽票数。
-bool DistributedEngine::commandVersionAcceptedForSubmission(uint64_t u64CommandVersion) {
+bool DistributedEngine::commandVersionAcceptedForSubmission(
+    uint64_t u64CommandVersion, bool bAllowAutoAbortAttestation) {
     // 领导变化由 Raft 的 propose/转发路径处理，不能伪装成确定性的版本业务拒绝。
     if (m_raft != nullptr && !m_raft->isLeader()) return true;
-    if (commandVersionAcceptedByPeers(u64CommandVersion)) return true;
+    if (commandVersionAcceptedByPeers(u64CommandVersion, bAllowAutoAbortAttestation)) {
+        return true;
+    }
     if (m_raft == nullptr) return false;
     // 每个成员最多一次 Membership RPC（各有常规 RPC 截止）；不重试命令、不放宽票数。
     refreshPeerCommandVersions();
-    return !m_raft->isLeader() || commandVersionAcceptedByPeers(u64CommandVersion);
+    return !m_raft->isLeader() ||
+           commandVersionAcceptedByPeers(u64CommandVersion, bAllowAutoAbortAttestation);
 }
 
 // ---- 共享提交预检（P2） ----
@@ -426,7 +533,8 @@ constexpr char kPredecessorConfInFlightMessage[] =
 // - 拒绝结果只保留 `ok/code/message/response` 四个既有字段，`response` 恒为空对象。
 // - 版本门控文案由调用方按入口传入（静态存储期，legacy 路径不新建字符串）。
 SubmissionPreflight DistributedEngine::submissionPreflight(
-    uint64_t u64CommandVersion, const char *szLegacyVersionMessage) {
+    uint64_t u64CommandVersion, const char *szLegacyVersionMessage,
+    bool bAllowAutoAbortAttestation) {
     SubmissionPreflight preflight;
     // 1) 仅在休眠选择器命中且存在 Raft 时取样一次；不做判断、不 append、不改字段。
     //    只以快照自身的 m_bIsLeader 判定，避免"先判 Leader 再取样"的跨锁窗口。
@@ -488,8 +596,19 @@ SubmissionPreflight DistributedEngine::submissionPreflight(
                                     u64CommandVersion ==
                                         cmd::kSelectWebProjectV2CommandVersion ||
                                     // cv40：训练冻结逐集来源唯一性（quality_workflow/snapshot-freeze）。
-                                    u64CommandVersion ==
-                                        cmd::kTrainingFreezeUniqueSourceCommandVersion;
+                                     u64CommandVersion ==
+                                         cmd::kTrainingFreezeUniqueSourceCommandVersion ||
+                                     u64CommandVersion == cmd::kActiveLearningProposalCommandVersion ||
+                                     u64CommandVersion == cmd::kRecollectionSettlementCommandVersion ||
+                                     u64CommandVersion ==
+                                         cmd::kActiveLearningAnnotationProposalCommandVersion ||
+                                     u64CommandVersion == cmd::kPlacementAutoCommandVersion ||
+                                     // cv45：所有 CV45 命令（一次性激活与普通 producer）
+                                     // 都在版本门控前拒绝在途成员配置；这是版本谓词，
+                                     // 不是在说只有激活 op 经过此处。
+                                     u64CommandVersion == cmd::kAtomicOutboxCommandVersion ||
+                                     u64CommandVersion ==
+                                         cmd::kRecollectionStrictCloseCommandVersion;
     if (bNeedsConfPrecheck && m_raft != nullptr) {
         const RaftNode::LineageAppendContext context = m_raft->lineageAppendContext();
         // 保守判据：只要存在在途配置索引就拒绝，不区分 pending 是否已确认提交。
@@ -504,7 +623,8 @@ SubmissionPreflight DistributedEngine::submissionPreflight(
         }
     }
     // 2) 既有版本门控恰调用一次，判据、票数与副作用均不变。
-    if (!commandVersionAcceptedForSubmission(u64CommandVersion)) {
+    if (!commandVersionAcceptedForSubmission(u64CommandVersion,
+                                              bAllowAutoAbortAttestation)) {
         preflight.m_eOutcome = SubmissionPreflightOutcome::kVersionGateRejected;
         preflight.m_strRejection = dumpJson({{"ok", false},
                                              {"code", "cluster_version_too_old"},
@@ -650,6 +770,22 @@ bool parseMembershipReplacementGuard(const Json &jsCommand,
     }
     return true;
 }
+
+bool sameMemberSet(const std::vector<std::string> &vLeft,
+                   const std::vector<std::string> &vRight) {
+    std::set<std::string> setLeft(vLeft.begin(), vLeft.end());
+    std::set<std::string> setRight(vRight.begin(), vRight.end());
+    return setLeft.size() == vLeft.size() && setRight.size() == vRight.size() &&
+           setLeft == setRight;
+}
+
+bool isTransientMembershipError(const std::string &strError) {
+    return strError == "not_leader" ||
+           strError == "raft_unavailable" ||
+           strError == "cluster_version_too_old" ||
+           strError == "membership_change_in_flight" ||
+           strError == "membership_learner_not_caught_up";
+}
 }  // namespace
 
 // 队列中是否还有待消费的条目。
@@ -717,6 +853,7 @@ void DistributedEngine::drainAdminQueueImpl() {
     bool bVersionGated = false;
     // 仅用于日志区分：两种预检拒绝走同一短退避与保留策略。
     bool bPredecessorConfInFlight = false;
+    bool bHandoffAwaitingCommit = false;
     bool bBlockedNow = false;
     for (const auto &[u64Seq, strPayload] : vEntries) {
         // 条目本身必须先可判定：无法解析的条目不得提交。
@@ -796,26 +933,52 @@ void DistributedEngine::drainAdminQueueImpl() {
                 bBlockedNow = true;
                 break;
             }
+            bool bHasExpectedConfIndex = false;
+            uint64_t u64ExpectedConfIndex = 0;
+            if (!bReplacement && jsCommand.contains("expected_conf_index")) {
+                if (!jsCommand.at("expected_conf_index").is_number_unsigned()) {
+                    (void)blockAdminQueueEntry(u64Seq, jsCommand, "blocked",
+                                               "membership_payload_invalid",
+                                               "成员变更命令 expected_conf_index 非法",
+                                               Json::object(), 0);
+                    bBlockedNow = true;
+                    break;
+                }
+                bHasExpectedConfIndex = true;
+                u64ExpectedConfIndex = jsCommand.at("expected_conf_index").get<uint64_t>();
+            }
+            MembershipHandoffRequest req;
+            req.m_strAdminOpId = stringOrEmpty(jsCommand, "admin_op_id");
+            if (req.m_strAdminOpId.empty()) {
+                req.m_strAdminOpId = "admin-seq-" + std::to_string(u64Seq);
+            }
+            req.m_strOp = strMembershipOp;
+            req.m_vVoters = vVoters;
+            req.m_vLearners = vLearners;
+            if (bReplacement) {
+                req.m_bHasReplacement = true;
+                req.m_strReplacementRetired = guard.m_strRetired;
+                req.m_strReplacementTarget = guard.m_strTarget;
+                req.m_u64ReplacementExpectedConfIndex = guard.m_u64ExpectedConfIndex;
+            } else if (bHasExpectedConfIndex) {
+                req.m_bHasExpectedConfIndex = true;
+                req.m_u64ExpectedConfIndex = u64ExpectedConfIndex;
+            }
+            const std::string strPayloadDigest = membershipHandoffPayloadDigest(req);
+            const auto optExistingHandoff = m_raft->lookupMembershipHandoff(req.m_strAdminOpId);
+            if (optExistingHandoff.has_value() &&
+                optExistingHandoff->m_strPayloadDigest != strPayloadDigest) {
+                (void)blockAdminQueueEntry(u64Seq, jsCommand, "blocked",
+                                           "membership_handoff_conflict",
+                                           "成员变更 admin_op_id 与历史载荷冲突",
+                                           Json::object(), 0);
+                bBlockedNow = true;
+                break;
+            }
             const RaftConfState committed = m_raft->committedConf();
-            // 已观测收敛的清理：普通变更沿用既有的**向量相等**判据（不改其语义）；替换式升票
-            // 另有一套更严的判据，且**必须**同样要求精确的目标集合相等。
-            //
-            // - 收敛来源：队列项可能来自重启重放，也可能在上一轮已追加但尚未提交。本轮若观测到
-            //   已提交配置**等于入队时的意图**，就认为该意图已在期望配置上达成，从队列清理，
-            //   避免把"已生效"再追加一次。这只是**期望状态收敛**的观测，不声称该配置由本条目
-            //   因果产生。
-            // - 替换式升票的判据必须同时满足，缺一不可：
-            //   1) 守卫形状合法（上面已 gated，畸形不会走到这里）；
-            //   2) 已提交配置已播种且 conf_index==committed_conf_index（视图自洽）；
-            //   3) 已提交配置索引**严格大于**期望索引（等于或更早都算陈旧，不能清理）；
-            //   4) retired 已不在任何集合内（确已退役）；
-            //   5) target 已是新 voter（替换真正落地）；
-            //   6) **两个角色集合都精确等于入队意图**（voters 与 learners 逐项相等）。
-            //   仅有"某次后续配置里 target 是 voter"是不够的：缺少第 6 项时，一个更晚的、
-            //   不同的配置只要含 target 为 voter 就会误删这条尚未达成的陈旧意图，因此必须
-            //   要求精确集合相等（入队侧已保证无重复，故向量相等即集合相等）。
             const bool bTargetSetsEqual =
-                committed.m_vVoters == vVoters && committed.m_vLearners == vLearners;
+                sameMemberSet(committed.m_vVoters, vVoters) &&
+                sameMemberSet(committed.m_vLearners, vLearners);
             const bool bReplacementSatisfied =
                 bReplacement &&
                 committed.m_bSeeded &&
@@ -828,7 +991,24 @@ void DistributedEngine::drainAdminQueueImpl() {
                           guard.m_strRetired) == committed.m_vLearners.end() &&
                 std::find(committed.m_vVoters.begin(), committed.m_vVoters.end(),
                           guard.m_strTarget) != committed.m_vVoters.end();
-            if (bReplacement ? bReplacementSatisfied : bTargetSetsEqual) {
+            const bool bThisOpCommitted =
+                optExistingHandoff.has_value() &&
+                optExistingHandoff->m_u64AssignedConfIndex > 0 &&
+                optExistingHandoff->m_u64AssignedConfIndex <= committed.m_u64CommittedIndex &&
+                bTargetSetsEqual;
+            const bool bExpectedMatchesCommitted =
+                !bHasExpectedConfIndex ||
+                (committed.m_bSeeded &&
+                 committed.m_u64ConfIndex == committed.m_u64CommittedIndex &&
+                 committed.m_u64CommittedIndex == u64ExpectedConfIndex);
+            const bool bNonReplacementSatisfied =
+                !bReplacement &&
+                (bThisOpCommitted || (bTargetSetsEqual && bExpectedMatchesCommitted));
+            if (bReplacement ? bReplacementSatisfied : bNonReplacementSatisfied) {
+                if (!optExistingHandoff.has_value()) {
+                    (void)m_raft->recordMembershipHandoff(req.m_strAdminOpId, strPayloadDigest,
+                                                          committed.m_u64CommittedIndex);
+                }
                 if (!m_raft->removeAdminQueueEntryAndStatus(u64Seq)) {
                     bAnyFailure = true;
                     break;
@@ -837,31 +1017,71 @@ void DistributedEngine::drainAdminQueueImpl() {
                 m_nAdminQueueAttempts = 0;
                 continue;
             }
-            std::string strMembershipError;
-            const auto optIndex = changeMembership(vVoters, vLearners, strMembershipError,
-                                                   bReplacement ? &guard : nullptr);
-            if (!optIndex.has_value()) {
-                // 保留并重试：这些是 Leader 的瞬时观测或"命令未进 Raft"的保守拒绝，
-                // 尚未追加配置日志，不能持久化为需人工确认的业务失败。
-                if (strMembershipError == "not_leader" ||
-                    strMembershipError == "cluster_version_too_old" ||
-                    strMembershipError == "membership_change_in_flight" ||
-                    strMembershipError == "membership_learner_not_caught_up") {
+            const auto fnTryHandoff = [&](const std::string &strLeader) {
+                const auto optHandoff = m_upRpcTransport->handoffMembership(strLeader, req);
+                if (!optHandoff.has_value()) {
                     bAnyFailure = true;
-                    // 追平是 Leader 的瞬时观测，尚未追加配置日志；保留原条目等待复制，
-                    // 不能持久化为需人工确认的业务失败，否则追平后也无法继续升票。
-                    break;  // 保留队列，下一轮重试/等待提交
+                    return;
                 }
-                // 替换式升票的三个新确定性错误：陈旧期望索引/非法守卫/投票门槛抬升。
-                // 它们都表示"这条意图已不可能通过原子校验"，按既有阻断路径落盘诊断并停止
-                // 自动重试；不推断成功，不删除条目。成员变更原有用例行为不变。
+                if (optHandoff->m_bAccepted) {
+                    // Leader 已接收并追加（或已提交）；等待已提交配置复制到本节点后在上面收敛删除。
+                    bHandoffAwaitingCommit = true;
+                    bAnyFailure = true;
+                    return;
+                }
+                if (optHandoff->m_bRetryable) {
+                    if (optHandoff->m_strErrorCode == "cluster_version_too_old") {
+                        bVersionGated = true;
+                    }
+                    bAnyFailure = true;
+                    return;
+                }
+                (void)blockAdminQueueEntry(
+                    u64Seq, jsCommand, "blocked", optHandoff->m_strErrorCode,
+                    "Leader 拒绝成员变更转交: " + optHandoff->m_strErrorCode,
+                    Json::object(), 0);
+                bBlockedNow = true;
+            };
+            // Follower 未维护 peer 命令版本表，不能先走本地 changeMembership 门控（会误判
+            // cluster_version_too_old 而绕开 Leader 转交）。
+            if (!m_raft->isLeader() && m_upRpcTransport != nullptr) {
+                const std::string strLeader = m_raft->leaderId();
+                if (strLeader.empty() || strLeader == m_config.m_strNodeId) {
+                    bAnyFailure = true;
+                } else {
+                    fnTryHandoff(strLeader);
+                }
+                break;
+            }
+            const RaftNode::MembershipHandoffMeta handoffMeta{req.m_strAdminOpId, strPayloadDigest};
+            std::string strMembershipError;
+            const auto optIndex = changeMembership(
+                vVoters, vLearners, strMembershipError,
+                bReplacement ? &guard : nullptr,
+                (!bReplacement && bHasExpectedConfIndex) ? &u64ExpectedConfIndex : nullptr,
+                &handoffMeta);
+            if (!optIndex.has_value()) {
+                const std::string strLeader = m_raft->leaderId();
+                if (strMembershipError == "not_leader" &&
+                    !strLeader.empty() && strLeader != m_config.m_strNodeId &&
+                    m_upRpcTransport != nullptr) {
+                    fnTryHandoff(strLeader);
+                    break;
+                }
+                // 保留并重试：包括 not_leader、raft_unavailable、cluster_version_too_old、
+                // in_flight 与 learner 未追平，避免瞬态故障持久化为人工阻断。
+                if (isTransientMembershipError(strMembershipError)) {
+                    bAnyFailure = true;
+                    break;
+                }
                 (void)blockAdminQueueEntry(u64Seq, jsCommand, "blocked", strMembershipError,
                                             "成员变更被拒绝: " + strMembershipError,
                                             Json::object(), 0);
                 bBlockedNow = true;
                 break;
             }
-            // 已追加但未提交：保留队列项，下一轮看到 committed == 目标后删除。
+            // 已追加但未提交：保留队列项，等待 committed == 目标后收敛清理。
+            bHandoffAwaitingCommit = true;
             bAnyFailure = true;
             break;
         }
@@ -941,16 +1161,17 @@ void DistributedEngine::drainAdminQueueImpl() {
     }
     if (bAnyFailure) {
         int64_t i64BackoffMs = 0;
-        if (bVersionGated) {
-            // 版本门控是瞬态：固定短退避，等 peer 版本上报收敛，不作指数放大。
-            // 成员配置在途同样是瞬态：提交后 pending 清零即可继续，退避策略与版本门控一致。
+        if (bVersionGated || bHandoffAwaitingCommit) {
+            // 版本门控与成员变更转交等待提交均是短瞬态：固定短退避，不作指数放大与失败计数增长。
             i64BackoffMs = kAdminQueueVersionGateRetryMs;
-            logWarn("engine.admin_queue_version_gated",
-                    {{"node_id", m_config.m_strNodeId},
-                     {"queue_len", static_cast<int64_t>(vEntries.size())},
-                     {"oldest_seq", vEntries.front().first},
-                     {"reason", bPredecessorConfInFlight ? "predecessor_conf_in_flight"
-                                                        : "cluster_version_too_old"}});
+            if (bVersionGated) {
+                logWarn("engine.admin_queue_version_gated",
+                        {{"node_id", m_config.m_strNodeId},
+                         {"queue_len", static_cast<int64_t>(vEntries.size())},
+                         {"oldest_seq", vEntries.front().first},
+                         {"reason", bPredecessorConfInFlight ? "predecessor_conf_in_flight"
+                                                            : "cluster_version_too_old"}});
+            }
         } else {
             ++m_nAdminQueueFailStreak;
             // 有上限的指数退避：20ms * 2^(streak-1)，封顶 30s。

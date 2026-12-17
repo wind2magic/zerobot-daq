@@ -40,6 +40,65 @@ bool validNodes(const std::vector<std::string> &vNodes) {
     }
     return true;
 }
+
+// 自动 Placement 的目标列表必须严格升序（无重复）且不少于副本数；排序由 Leader 在
+// 采样后确定，apply 只做确定性形状复核，保证各节点对同一条日志得出同一结论。
+bool validSortedTargets(const std::vector<std::string> &vNodes) {
+    return validNodes(vNodes) &&
+           static_cast<size_t>(kReplicaCount) <= vNodes.size() &&
+           std::is_sorted(vNodes.begin(), vNodes.end());
+}
+
+// 把目标节点列表与当前活动节点集合按字典序比较。自动放置只在目标与当前节点集合不同
+// 时才值得启动；相同集合没有可迁移的 PG。
+std::vector<std::string> sortedNodes(const std::vector<std::string> &vNodes) {
+    std::vector<std::string> vOut = vNodes;
+    std::sort(vOut.begin(), vOut.end());
+    vOut.erase(std::unique(vOut.begin(), vOut.end()), vOut.end());
+    return vOut;
+}
+
+// 从 JSON 读取字符串数组；键缺失、非数组或含非字符串元素一律失败（不抛异常）。
+bool jsonStringArray(const Json &js, const char *szKey, std::vector<std::string> &vOut) {
+    const auto iter = js.find(szKey);
+    if (iter == js.end() || !iter->is_array()) return false;
+    vOut.clear();
+    for (const Json &jsItem : *iter) {
+        if (!jsItem.is_string()) return false;
+        vOut.push_back(jsItem.get<std::string>());
+    }
+    return true;
+}
+
+bool jsonUnsignedField(const Json &js, const char *szKey, uint64_t &u64Out) {
+    const auto iter = js.find(szKey);
+    if (iter == js.end() || !iter->is_number_unsigned()) return false;
+    u64Out = iter->get<uint64_t>();
+    return true;
+}
+
+bool jsonStringField(const Json &js, const char *szKey, std::string &strOut) {
+    const auto iter = js.find(szKey);
+    if (iter == js.end() || !iter->is_string()) return false;
+    strOut = iter->get<std::string>();
+    return true;
+}
+
+bool validAttemptId(const std::string &strAttempt) {
+    return !strAttempt.empty() && strAttempt.size() <= 160 &&
+           std::all_of(strAttempt.begin(), strAttempt.end(), [](unsigned char cChar) {
+               return (cChar >= 'a' && cChar <= 'z') || (cChar >= 'A' && cChar <= 'Z') ||
+                      (cChar >= '0' && cChar <= '9') || cChar == '-' || cChar == '_' ||
+                      cChar == '.';
+           });
+}
+
+bool validSha256Hex(const std::string &strHex) {
+    if (strHex.size() != 64) return false;
+    return std::all_of(strHex.begin(), strHex.end(), [](unsigned char cChar) {
+        return (cChar >= '0' && cChar <= '9') || (cChar >= 'a' && cChar <= 'f');
+    });
+}
 }  // namespace
 
 Json DistributedEngine::placementState() const {
@@ -213,6 +272,188 @@ std::string DistributedEngine::applyTopologyCommand(uint64_t u64Index, const std
         vPending.push_back({"placement", kPlacementStateKey, dumpJson(jsState), false});
         return applyResult(true, "", "", jsState);
     }
+    if (strOp == cmd::kPlacementAutoBegin || strOp == cmd::kPlacementAutoStart ||
+        strOp == cmd::kPlacementAutoAbort) {
+        // CV44 自动 Placement 的三次状态转移。全部携带 attempt/epoch/plan_seq/leader 身份；
+        // apply 只做确定性复核与状态机写入（不读 Raft 可变拓扑）。真实 term/配置在 Leader
+        // 的 append 守卫里、与成员变更同一把拓扑锁下核对。
+        std::string strAttempt;
+        uint64_t u64ExpectedEpoch = 0;
+        uint64_t u64ConfIndex = 0;
+        uint64_t u64PlanSeq = 0;
+        uint64_t u64LeaderTerm = 0;
+        uint64_t u64LeaderEpoch = 0;
+        if (!jsonStringField(js, "attempt_id", strAttempt) || !validAttemptId(strAttempt) ||
+            !jsonUnsignedField(js, "expected_epoch", u64ExpectedEpoch) ||
+            !jsonUnsignedField(js, "conf_index", u64ConfIndex) ||
+            !jsonUnsignedField(js, "plan_seq", u64PlanSeq) ||
+            !jsonUnsignedField(js, "leader_term", u64LeaderTerm) ||
+            !jsonUnsignedField(js, "leader_epoch", u64LeaderEpoch)) {
+            return applyResult(false, "invalid_argument", "自动迁移身份字段缺失或类型非法",
+                               {});
+        }
+        const std::string strState = jsState.value("state", "IDLE");
+        if (strOp == cmd::kPlacementAutoBegin) {
+            // 幂等重放：同一 attempt/plan_seq 已在 PLANNING，返回持久状态。
+            if (strState == "PLANNING" && jsState.value("auto", false) &&
+                jsState.value("auto_attempt_id", "") == strAttempt &&
+                jsState.value("auto_plan_seq", 0ULL) == u64PlanSeq &&
+                jsState.value("auto_conf_index", 0ULL) == u64ConfIndex &&
+                jsState.value("epoch", 0ULL) == u64ExpectedEpoch) {
+                std::vector<std::string> vReplayNodes;
+                std::vector<std::string> vPersistedNodes;
+                if (!jsonStringArray(js, "nodes", vReplayNodes) ||
+                    !jsonStringArray(jsState, "nodes", vPersistedNodes) ||
+                    vReplayNodes != vPersistedNodes) {
+                    return applyResult(false, "placement_conflict",
+                                       "重放 begin 的源节点与持久化计划不符", {});
+                }
+                return applyResult(true, "", "", jsState);
+            }
+            const uint64_t u64Epoch = jsState.value("epoch", 0ULL);
+            if ((strState != "IDLE" && strState != "COMPLETE") ||
+                u64ExpectedEpoch != u64Epoch ||
+                u64Epoch == std::numeric_limits<uint64_t>::max()) {
+                return applyResult(false, "placement_conflict", "迁移在途或代次不符", {});
+            }
+            // 单调 plan_seq：abort/COMPLETE 后迟到的重复 begin 不能重开同一计划。
+            if (u64PlanSeq <= jsState.value("auto_plan_seq", 0ULL)) {
+                return applyResult(false, "placement_conflict", "自动计划序列已关闭", {});
+            }
+            std::vector<std::string> vTarget;
+            if (!jsonStringArray(js, "target_nodes", vTarget) || !validSortedTargets(vTarget)) {
+                return applyResult(false, "invalid_argument", "自动目标节点非法", {});
+            }
+            // 源 Placement 节点必须由命令冻结；apply 不得把本机 CLUSTER_NODES 默认值写进
+            // 复制状态（新/旧 learner 的本地配置可以不同）。
+            std::vector<std::string> vCommandNodes;
+            if (!jsonStringArray(js, "nodes", vCommandNodes) || !validNodes(vCommandNodes)) {
+                return applyResult(false, "invalid_argument", "自动源节点列表非法", {});
+            }
+            const bool bPersistedPlacement =
+                m_meta->getGeneric("placement", kPlacementStateKey).has_value();
+            Json jsPrior = jsState;
+            if (bPersistedPlacement) {
+                std::vector<std::string> vPersistedNodes;
+                if (!jsonStringArray(jsPrior, "nodes", vPersistedNodes) ||
+                    vPersistedNodes != vCommandNodes) {
+                    return applyResult(false, "placement_conflict", "持久化源节点已改变", {});
+                }
+            } else {
+                // epoch=0 且无持久化记录：用命令携带的源节点构造确定性基线。
+                jsPrior = {{"epoch", 0ULL}, {"state", "IDLE"}, {"nodes", vCommandNodes}};
+            }
+            if (sortedNodes(vCommandNodes) == vTarget) {
+                return applyResult(false, "placement_noop", "目标与当前节点相同", {});
+            }
+            uint64_t u64Budget = 0;
+            uint64_t u64Effective = 0;
+            std::string strDigest;
+            if (!jsonUnsignedField(js, "budget_bytes_per_sec", u64Budget) ||
+                !jsonUnsignedField(js, "effective_bandwidth_bytes_per_sec", u64Effective) ||
+                !jsonStringField(js, "sample_digest", strDigest) ||
+                !validSha256Hex(strDigest) ||
+                !autoBandwidthPolicyValid(u64Budget, u64Effective)) {
+                return applyResult(false, "invalid_argument", "自动带宽策略或样本证据非法",
+                                   {});
+            }
+            Json jsNew = jsPrior;
+            jsNew["prior_state"] = jsPrior;
+            jsNew["prior_nodes"] = vCommandNodes;
+            jsNew["nodes"] = vCommandNodes;
+            jsNew["state"] = "PLANNING";
+            jsNew["target_nodes"] = vTarget;
+            jsNew["cursor"] = "";
+            jsNew["processed"] = 0ULL;
+            jsNew["auto"] = true;
+            jsNew["auto_attempt_id"] = strAttempt;
+            jsNew["auto_plan_seq"] = u64PlanSeq;
+            jsNew["auto_conf_index"] = u64ConfIndex;
+            jsNew["auto_begin_index"] = u64Index;
+            jsNew["auto_begin_term"] = u64LeaderTerm;
+            jsNew["auto_begin_leader_epoch"] = u64LeaderEpoch;
+            jsNew["auto_sample_digest"] = strDigest;
+            jsNew["auto_budget_bytes_per_sec"] = u64Budget;
+            jsNew["auto_effective_bandwidth_bytes_per_sec"] = u64Effective;
+            jsNew["admin_op_id"] = strAttempt;
+            jsNew["last_apply_index"] = u64Index;
+            vPending.push_back({"placement", kPlacementStateKey, dumpJson(jsNew), false});
+            return applyResult(true, "", "", jsNew, /*bFirstExecution=*/true);
+        }
+        if (strOp == cmd::kPlacementAutoStart) {
+            if (strState != "PLANNING" || !jsState.value("auto", false)) {
+                return applyResult(false, "placement_conflict", "自动规划不在 PLANNING", {});
+            }
+            const uint64_t u64Epoch = jsState.value("epoch", 0ULL);
+            std::vector<std::string> vTarget;
+            std::vector<std::string> vStoredTarget;
+            std::string strPostDigest;
+            if (jsState.value("auto_attempt_id", "") != strAttempt ||
+                jsState.value("auto_plan_seq", 0ULL) != u64PlanSeq ||
+                u64ExpectedEpoch != u64Epoch ||
+                u64ConfIndex != jsState.value("auto_conf_index", 0ULL) ||
+                u64Epoch == std::numeric_limits<uint64_t>::max() ||
+                js.value("transition", std::string("")) != "start" ||
+                !jsonStringField(js, "post_sample_digest", strPostDigest) ||
+                !validSha256Hex(strPostDigest) ||
+                !jsonStringArray(js, "target_nodes", vTarget) ||
+                !jsonStringArray(jsState, "target_nodes", vStoredTarget) ||
+                vTarget != vStoredTarget ||
+                !validSortedTargets(vTarget)) {
+                return applyResult(false, "placement_conflict", "自动规划身份或目标已改变", {});
+            }
+            const uint64_t u64Effective =
+                js.value("effective_bandwidth_bytes_per_sec", 0ULL);
+            if (!autoBandwidthPolicyValid(
+                    jsState.value("auto_budget_bytes_per_sec", 0ULL), u64Effective) ||
+                u64Effective !=
+                    jsState.value("auto_effective_bandwidth_bytes_per_sec", 0ULL)) {
+                return applyResult(false, "placement_conflict", "自动生效带宽非法或已改变", {});
+            }
+            Json jsNew = jsState;
+            jsNew["epoch"] = u64Epoch + 1;
+            jsNew["state"] = "RUNNING";
+            jsNew["cursor"] = "";
+            jsNew["processed"] = 0ULL;
+            jsNew["auto"] = true;
+            jsNew["auto_post_sample_digest"] = strPostDigest;
+            jsNew["auto_start_term"] = u64LeaderTerm;
+            jsNew["auto_start_leader_epoch"] = u64LeaderEpoch;
+            jsNew["auto_effective_bandwidth_bytes_per_sec"] = u64Effective;
+            jsNew.erase("prior_state");
+            jsNew.erase("prior_nodes");
+            jsNew["last_apply_index"] = u64Index;
+            vPending.push_back({"placement", kPlacementStateKey, dumpJson(jsNew), false});
+            return applyResult(true, "", "", jsNew, /*bFirstExecution=*/true);
+        }
+        // abort：仅从 PLANNING 回到 prior IDLE/COMPLETE，活动节点原样恢复；同时把刚关闭的
+        // plan_seq 持久化回 prior，使迟到的重复 begin 被 plan_seq 围栏拒绝。
+        if (strState != "PLANNING" || !jsState.value("auto", false)) {
+            return applyResult(false, "placement_conflict", "自动规划不在 PLANNING", {});
+        }
+        const auto iterPrior = jsState.find("prior_state");
+        if (jsState.value("auto_attempt_id", "") != strAttempt ||
+            jsState.value("auto_plan_seq", 0ULL) != u64PlanSeq ||
+            u64ExpectedEpoch != jsState.value("epoch", 0ULL) ||
+            u64ConfIndex != jsState.value("auto_conf_index", 0ULL) ||
+            iterPrior == jsState.end() || !iterPrior->is_object()) {
+            return applyResult(false, "placement_conflict", "自动规划身份或 prior 状态已改变", {});
+        }
+        Json jsRestored = *iterPrior;
+        const std::string strPriorState = jsRestored.value("state", "");
+        if (strPriorState != "IDLE" && strPriorState != "COMPLETE") {
+            return applyResult(false, "placement_conflict", "prior 状态非法", {});
+        }
+        jsRestored["auto_plan_seq"] = u64PlanSeq;
+        jsRestored["auto_closed_seq"] = u64PlanSeq;
+        jsRestored["auto_closed_attempt_id"] = strAttempt;
+        jsRestored["auto_closed_index"] = u64Index;
+        jsRestored["auto_closed_term"] = u64LeaderTerm;
+        jsRestored["auto_closed_leader_epoch"] = u64LeaderEpoch;
+        jsRestored["last_apply_index"] = u64Index;
+        vPending.push_back({"placement", kPlacementStateKey, dumpJson(jsRestored), false});
+        return applyResult(true, "", "", jsRestored, /*bFirstExecution=*/true);
+    }
     if (strOp == "placement_retire_ack" || strOp == "placement_retire_complete") {
         if (jsState.value("state", "") != "RETIRING" || js.value("epoch", 0ULL) != jsState.value("epoch", 0ULL)) {
             return applyResult(false, "placement_conflict", "退休代次已变化", {});
@@ -223,6 +464,9 @@ std::string DistributedEngine::applyTopologyCommand(uint64_t u64Index, const std
             if (!page.m_vEntries.empty()) return applyResult(false, "placement_conflict", "仍有旧副本待退休", {});
             jsState["state"] = "COMPLETE";
             jsState["last_apply_index"] = u64Index;
+            // 自动尝试完成后不再保留规划期快照（prior_state 只服务于 abort）。
+            jsState.erase("prior_state");
+            jsState.erase("prior_nodes");
             vPending.push_back({"placement", kPlacementStateKey, dumpJson(jsState), false});
         } else {
             const std::string strKey = js.at("key").get<std::string>();
@@ -313,7 +557,55 @@ void DistributedEngine::advancePlacementMigration(int nLimit) {
         advancePlacementRetirement(nLimit);
         return;
     }
-    if (jsState.value("state", "IDLE") != "RUNNING") return;
+    if (jsState.value("state", "IDLE") != "RUNNING") {
+        // 自动尝试结束（COMPLETE）或从未开始（IDLE）时释放独立限速器；手动迁移不创建它。
+        resetAutoPlacementLimiter();
+        return;
+    }
+    const bool bAutoPlacement = jsState.value("auto", false);
+    RateLimiter *pLimiter = m_upRepairLimiter.get();
+    const uint64_t u64AutoCopyTerm = bAutoPlacement ? m_raft->currentTerm() : 0;
+    if (bAutoPlacement) {
+        // 自动迁移不得因持久化生效带宽为 0 退化成"0=不限速"；该状态只可能来自旧/损坏
+        // 状态，保守停止复制，等待人工或新的合法规划。
+        if (jsState.value("auto_effective_bandwidth_bytes_per_sec", 0ULL) == 0) {
+            logWarn("engine.placement_auto_invalid_effective_bandwidth",
+                    {{"node_id", m_config.m_strNodeId},
+                     {"epoch", jsState.value("epoch", 0ULL)}});
+            return;
+        }
+        pLimiter = autoPlacementLimiter(jsState);
+    }
+    // 自动复制等待限速时必须可取消：按最多一秒额度分段取令牌，每段后核对运行/领导任期；
+    // 完成后、真正写文件前再核对一次。手动迁移保持原先一次 take(u64Length) 的语义。
+    const auto fnWaitForCopy = [&](uint64_t u64Bytes) -> bool {
+        if (!bAutoPlacement) {
+            if (pLimiter != nullptr) pLimiter->take(u64Bytes);
+            return true;
+        }
+        const uint64_t u64Cap = effectiveAutoLocalCap(
+            jsState.value("auto_budget_bytes_per_sec", 0ULL),
+            m_config.m_u64RepairBandwidthBytesPerSec);
+        if (u64Cap == 0 || pLimiter == nullptr) return false;
+        uint64_t u64Remaining = u64Bytes;
+        while (u64Remaining > 0) {
+            if (!m_bRunning.load() || m_raft == nullptr || !m_raft->isLeader() ||
+                m_raft->currentTerm() != u64AutoCopyTerm) {
+                return false;
+            }
+            const uint64_t u64Tranche = std::min<uint64_t>(u64Remaining, u64Cap);
+            pLimiter->take(u64Tranche);
+            u64Remaining -= u64Tranche;
+        }
+        if (!m_bRunning.load() || m_raft == nullptr || !m_raft->isLeader() ||
+            m_raft->currentTerm() != u64AutoCopyTerm) {
+            return false;
+        }
+        const Json jsConfirm = placementState();
+        return jsConfirm.value("state", std::string()) == "RUNNING" &&
+               jsConfirm.value("auto", false) &&
+               jsConfirm.value("epoch", 0ULL) == jsState.value("epoch", 0ULL);
+    };
     Placement target;
     target.setNodes(jsState.at("target_nodes").get<std::vector<std::string>>());
     const std::string strCursor = jsState.value("cursor", "");
@@ -341,7 +633,7 @@ void DistributedEngine::advancePlacementMigration(int nLimit) {
         }
         if (!optData.has_value()) return;
         for (const auto &strTarget : vTarget) {
-            if (m_upRepairLimiter != nullptr) m_upRepairLimiter->take(u64Length);
+            if (!fnWaitForCopy(u64Length)) return;
             ChunkStore::WriteReserve reserve;
             if (strTarget == m_config.m_strNodeId) reserve = m_store->reserveForWrite(u64Length);
             const auto eWritten = strTarget == m_config.m_strNodeId

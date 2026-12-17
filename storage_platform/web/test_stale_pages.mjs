@@ -1357,8 +1357,14 @@ async function testReviewConfirmScopeGuard() {
                 } };
   const props = (jsFlow) => ({ api, flow: jsFlow, leaseToken: "lease",
                                onChanged() {}, onRelease() {}, onJump() {} });
+  const fillEmptyBasis = () => {
+    nodeByName(tree, "textarea").find((el) => String(el.props.placeholder ?? "").includes("本集没有抓放"))
+      .props.onChange({ target: { value: "已核对为空事件集" } });
+    tree = render(WorkflowEpisodePanel, runtime, props(flowA));
+  };
   let tree = render(WorkflowEpisodePanel, runtime, props(flowA));
   await settle(); tree = render(WorkflowEpisodePanel, runtime, props(flowA));
+  fillEmptyBasis();
   nodeByName(tree, "button").find((el) => pageText(el) === "确认合格").props.onClick();
   await settle();
   check(fnConfirm.pending !== null, "确认框已打开（结论待确认）");
@@ -1378,6 +1384,7 @@ async function testReviewConfirmScopeGuard() {
   const flowC = { ...flowA };
   tree = render(WorkflowEpisodePanel, runtime, props(flowC));
   await settle(); tree = render(WorkflowEpisodePanel, runtime, props(flowC));
+  fillEmptyBasis();
   nodeByName(tree, "button").find((el) => pageText(el) === "确认合格").props.onClick();
   await settle();
   await fnConfirm.answer(true);
@@ -1671,46 +1678,66 @@ async function testMissingTruncatedStillBlocked() {
   check(fnConfirm.pending === null, "缺 truncated 时也没打开确认框");
 }
 
-// legacy（旧 schema 1）：没有 issue_summary / must_handle_ids 时 ACCEPT 不得被新门槛误拦。
-async function testLegacyAcceptStillWorks() {
-  console.log("legacy 兼容：无 issue_summary/must_handle_ids 时按原有逐项逻辑可提交 ACCEPT");
+// legacy（旧 schema 1）：每段标注必须经人工确认后才能 ACCEPT。
+async function testLegacyAcceptRequiresPerEventReview() {
+  console.log("旧质检流转：未绑定标签提示不逐条冒充审核，ACCEPT 仍逐段确认");
   const { runtime, load, fnConfirm } = makeScopePanel();
   const { WorkflowEpisodePanel } = load("quality/WorkflowEpisodePanel.tsx");
+  const vEvents = Array.from({ length: 6 }, (_, n) => ({
+    event_id: `E-${n + 1}`, label_id: `label-${n + 1}`,
+    label_name: `事件 ${n + 1}`, kind: "interval",
+    start_us: n * 100, end_us: n * 100 + 90,
+  }));
   const flow = { project_id: "p", package_id: "a".repeat(32), episode_index: 0, round: 1,
-                 revision: 3, state: "AWAITING_REVIEW", machine_decision: "PASS",
-                 quality_mode: "legacy", actions: ["review"],
-                 issues: [{ issue_id: "I-1", reason: "边界抖动", t_us: 100 }] };
-  const vSubmits = [];
+    revision: 3, state: "AWAITING_REVIEW", machine_decision: "PASS",
+    quality_mode: "legacy", actions: ["review"],
+    submitted_episode: { events: vEvents },
+    issues: [{ issue_id: "I-R14", reason: "缺失必需事件", rule_id: "R14" },
+      ...vEvents.map((event, n) => ({ issue_id: `I-R20-${n}`, reason: "未绑定 label_id",
+        rule_id: "R20", event_id: event.event_id }))] };
+  let jsSubmitted = null;
   const api = { scopeId: "https://storage.test|p|reviewer", hasPermission: () => true,
-                qualityHistory: async () => ({ items: [], actions: [] }),
-                qualityIssues: async () => { throw new Error("legacy 不应请求问题分页"); },
-                qualityAction: async (strPkg, nEpisode, strAction, jsInput) => {
-                  vSubmits.push({ strAction, jsInput });
-                  return flow;
-                } };
+    qualityHistory: async () => ({ items: [], actions: [] }),
+    qualityIssues: async () => { throw new Error("legacy 不应请求问题分页"); },
+    qualityAction: async (_pkg, _episode, _action, jsInput) => {
+      jsSubmitted = jsInput;
+      return flow;
+    } };
   const props = { api, flow, leaseToken: "lease", onChanged() {}, onRelease() {}, onJump() {} };
   let tree = render(WorkflowEpisodePanel, runtime, props);
-  await settle();
-  tree = render(WorkflowEpisodePanel, runtime, props);
-  // 面板渲染的是问题说明（reason），从不渲染 issue_id：按实际渲染内容断言。
-  check(pageText(tree).includes("边界抖动"), "legacy 问题按内联 issues 渲染（显示问题说明）");
-  check(nodeByName(tree, "select").filter((el) => el.props["aria-label"] === "问题1处理结论").length === 1,
-        "legacy 走逐条表单");
-  nodeByName(tree, "select").filter((el) => el.props["aria-label"] === "问题1处理结论")
-    .forEach((el) => el.props.onChange({ target: { value: "verified" } }));
-  tree = render(WorkflowEpisodePanel, runtime, props);
-  nodeByName(tree, "input").filter((el) => el.props["aria-label"] === "问题1处理依据")
-    .forEach((el) => el.props.onChange({ target: { value: "已核对" } }));
-  tree = render(WorkflowEpisodePanel, runtime, props);
+  await settle(); tree = render(WorkflowEpisodePanel, runtime, props);
+  check(pageText(tree).includes("逐段标注审核"), "逐段审核区是独立的人工审核入口");
+  check(pageText(tree).includes("查看自动检查提示") && pageText(tree).includes("仅提示")
+    && pageText(tree).includes("需处置"), "自动 findings 明确分为提示和待处置项目");
+  check(nodeByName(tree, "select").filter((el) => /^问题\d+处理结论$/.test(String(el.props["aria-label"] ?? ""))).length === 0,
+    "当前 R14/R20 自动提示不要求逐条替机器 finding 下结论");
+  for (const event of vEvents) {
+    const strId = event.event_id;
+    const setSelect = (strSuffix, value) => {
+      nodeByName(tree, "select").find((el) => el.props["aria-label"] === `${strId}${strSuffix}确认`)
+        .props.onChange({ target: { value } });
+      tree = render(WorkflowEpisodePanel, runtime, props);
+    };
+    setSelect("语义", "confirmed");
+    setSelect("开始", "confirmed");
+    setSelect("结束", "confirmed");
+    setSelect("手臂", "not_applicable");
+    nodeByName(tree, "input").find((el) => el.props["aria-label"] === `${strId}确认依据`)
+      .props.onChange({ target: { value: `${strId} 已逐段核对，语义与起止符合视频` } });
+    tree = render(WorkflowEpisodePanel, runtime, props);
+  }
   nodeByName(tree, "button").find((el) => pageText(el) === "确认合格").props.onClick();
   await settle(200);
-  check(fnConfirm.pending !== null, "legacy 也能打开确认框（未被新门槛误拦）");
+  check(fnConfirm.pending !== null, "六段人工核对完成后打开质量结论确认框");
   await fnConfirm.answer(true);
   await settle(200);
-  check(vSubmits.length === 1 && vSubmits[0].jsInput.decision === "ACCEPT",
-        `legacy ACCEPT 正常提交（实际 ${vSubmits.length} 次）`);
-  check(!("issue_summary" in flow) && !("must_handle_ids" in flow),
-        "对照：该流转确实没有新结构声明");
+  check(jsSubmitted?.decision === "ACCEPT" && jsSubmitted.event_confirmations?.length === 6,
+    "legacy ACCEPT 随决定提交全部六段人工确认");
+  check(jsSubmitted?.event_confirmations?.[0]?.semantic_status === "confirmed"
+    && jsSubmitted?.event_confirmations?.[0]?.reason === "E-1 已逐段核对，语义与起止符合视频",
+    "审核记录请求包含人工语义结论与依据");
+  check(Array.isArray(jsSubmitted?.issue_resolutions) && jsSubmitted.issue_resolutions.length === 0,
+    "自动 R14/R20 提示不会被提交为逐项人工结论");
 }
 
 // 新结构下源集合含缺 ID / 重复 ID：即使条数恰好等于期望数，也必须 fail closed。
@@ -2004,7 +2031,7 @@ await testIssuePaginationScopeReset();
 await testEpisodeChangeDropsPendingIssuesAndDraft();
 await testAcceptBlockedWhilePageInFlight();
 await testMissingTruncatedStillBlocked();
-await testLegacyAcceptStillWorks();
+await testLegacyAcceptRequiresPerEventReview();
 await testStrictSourceSetRejected();
 await testIdsOnlyKeepsPreviousOutOfRound();
 await testMalformedMustHandleDeclBlocked();

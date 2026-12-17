@@ -20,7 +20,7 @@ import type {
   AnnotationEventAttrs,
   AnnotationLabel,
 } from "../api/client";
-import { cloneEvents, noteBytes, sortEvents, validateEvents } from "../annotation/model";
+import { cloneEvents, noteValidationError, sortEvents, validateEvents } from "../annotation/model";
 
 /** 服务端稳定 event_id 形状（32 位小写十六进制）。 */
 const kStableEventId = /^[0-9a-f]{32}$/;
@@ -166,7 +166,7 @@ function activeLabelIds(labels: readonly AnnotationLabel[]): Set<string> {
  * 与 `validateEvents` 共用既有 attrs/备注规则，但额外要求：
  * - 服务端稳定 event_id（32 位小写十六进制）；
  * - 时间为非负安全整数；
- * - 标签属于当前 active 集合；
+ * - 标签属于当前 active 集合；没有 label_id 时候选必须带非空 note（片段标签 = note）；
  * - 只允许 AnnotationEvent 的正式字段，拒绝隐藏字段。
  */
 function validateCandidate(
@@ -183,10 +183,15 @@ function validateCandidate(
   if (value.kind !== "interval" && value.kind !== "point") {
     return "kind 只能是 interval 或 point";
   }
-  if (typeof value.label_id !== "string" || !kStableEventId.test(value.label_id)) {
-    return "label_id 必须是 32 位十六进制";
+  if (value.label_id !== undefined && value.label_id !== null) {
+    if (typeof value.label_id !== "string" || !kStableEventId.test(value.label_id)) {
+      return "label_id 必须是 32 位十六进制";
+    }
+    if (!activeLabels.has(value.label_id)) return "label_id 不属于当前有效标签";
+  } else if (typeof value.note !== "string" || value.note.trim() === "") {
+    // 无项目标签时候选靠 note 承载片段标签；空 note 无法在提交前提升为标签。
+    return "没有 label_id 的候选必须带非空 note";
   }
-  if (!activeLabels.has(value.label_id)) return "label_id 不属于当前有效标签";
   if (!isSafeUs(value.start_us) || !isSafeUs(value.end_us)) {
     return "start_us/end_us 必须是非负安全整数微秒";
   }
@@ -203,8 +208,9 @@ function validateCandidate(
   if (value.note !== undefined && typeof value.note !== "string") {
     return "note 必须是字符串";
   }
-  if (value.note !== undefined && noteBytes(value.note) > 512) {
-    return "note 超过 512 字节";
+  if (value.note !== undefined) {
+    const strNoteError = noteValidationError(value.note);
+    if (strNoteError !== null) return strNoteError;
   }
   if (value.attrs !== undefined && value.attrs !== null) {
     if (!isObject(value.attrs)) return "attrs 必须是对象或 null";
@@ -301,10 +307,10 @@ function sanitizeEvent(value: AnnotationEvent): AnnotationEvent {
   const event: AnnotationEvent = {
     event_id: value.event_id,
     kind: value.kind,
-    label_id: value.label_id,
     start_us: value.start_us,
     end_us: value.end_us,
   };
+  if (typeof value.label_id === "string") event.label_id = value.label_id;
   if (value.label_name !== undefined) event.label_name = value.label_name;
   if (value.note !== undefined) event.note = value.note;
   const attrs: AnnotationEventAttrs = {};

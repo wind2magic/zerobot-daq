@@ -1,9 +1,10 @@
 # 外部条件验收工具与操作规程（acceptance toolkit）
 
 本文把当前**无法在本机闭环、缺的是资源而不是代码**的验收门槛，整理成拿到资源后可直接执行的
-工具与操作规程。它**不是验收通过记录**：截至 2026-10-20，下列门槛均未在真实目标环境执行，
-本文只描述“怎么执行、看什么、如何留证”。任何“PASS”都只对当次命令、当次拓扑和当次 commit
-成立；本机通过不能外推为跨机、容量或 RPO/RTO 结论。
+工具与操作规程。它**不是验收通过记录**：截至 2026-12-07，下列真实目标环境门槛仍未执行，
+本文只描述“怎么执行、看什么、如何留证”。§5.5 的本机证据仍按 2026-10-20 原样保留；
+§5.6 只补当前本机模拟配方，不更新本文的状态结论。任何“PASS”都只对当次命令、当次拓扑和
+当次 commit 成立；本机通过不能外推为跨机、容量或 RPO/RTO 结论。
 
 ## 0. 门槛与当前状态
 
@@ -13,7 +14,7 @@
 | 跨机三节点演练 | **未执行**（真实三台机） | 单机多进程脚本（见 §2.1） | 三台主机、真实网络、节点证书、故障注入权限 |
 | 容量压测 | **未执行**，无任何吞吐/尾延迟数据 | 本文 §3 的测试矩阵与指标口径 | 压测环境、数据规模、监控采集 |
 | RPO/RTO 计时 | **未执行**，RTO 未量化 | 本文 §4 的故障场景与计时点 | 故障注入窗口、稳定负载、可对账的成功写入清单 |
-| CI 真跑 | **未执行**（本工作树未 push、未触发 runner）；本机 `ci_local.sh` 已执行，见 §5.5 | `scripts/ci_local.sh` | GitHub Actions runner、仓库权限、真实 CI 日志 |
+| CI 真跑 | **未执行**（本工作树未 push、未触发 runner）；本机 `ci_local.sh` 历史汇总见 §5.5，当前模拟配方见 §5.6 | `scripts/ci_local.sh` | GitHub Actions runner、仓库权限、真实 CI 日志 |
 
 > 口径纪律：源码检查、受控桩复现、真实后端、跨机验证是四档不同证据（docs/release-acceptance.md
 > §五.6）。单机回环上的三节点进程**不是**跨机验证；本机 `ci_local.sh` 通过**不是** CI 真跑；
@@ -405,6 +406,100 @@ TLS 负向证书冒烟            SKIP        0  SP_CI_SKIP_HEAVY=1
   `A9 现集群仍可正常写入（complete 503）` 失败，汇总 `PASS=4 FAIL=1 SKIP=11 N/A=1`、退出码 1；
   该文件随后在不带并行 pytest 争抢的情况下单独重跑为 3 passed。结论：**执行 ci_local 前必须确认同机没有其它 worktree 在构建/
   跑测试**，失败后先排除机器争抢再判定工具或代码问题；工具不自动重跑掩盖失败。
+
+---
+
+### 5.6 当前本机模拟执行配方（2026-12-07）
+
+本节是**操作配方**，不是执行记录，也不把任何门槛标为 PASS。§5.5 的 2026-10-20 汇总按原日期
+保留；真实 runner、跨机、容量与 RPO/RTO 仍以 §0–§4 为准。
+
+**1）独立解释器与 Python 依赖**（在 `storage_platform/` 下）：
+
+```bash
+python3 -m venv /tmp/opencode/sp-ci-venv
+source /tmp/opencode/sp-ci-venv/bin/activate
+python3 -m pip install -U pip
+python3 -m pip install -e '.[dev]' -e ./worker
+python3 -m pip install h5py   # 全量 Worker/QC 转换用例需要；不在两个 pyproject 的依赖里
+command -v python3            # 必须是 /tmp/opencode/sp-ci-venv/bin/python3
+```
+
+`scripts/ci_local.sh` 的 Python 测试步骤与 `scripts/run_pytest_parallel.sh` 都调用 PATH 上的
+`python3`，所以脚本与 pytest 必须用这个已安装的同一解释器；不要另起系统 `pytest` 混用依赖。
+`pandas`/`pyarrow` 由 `-e ./worker` 带入；`numpy`/`h5py` 的全量要求见
+`docs/backend-regression-tests.md`。隔离 venv 只装 Python 包，C++ 库仍来自系统或本地前缀。
+`python/tests/test_qc_e2e.py` 与真实曲线用例还需要 `SP_E2E_WORKER_PYTHON` 指向装有
+LeRobot/ffmpeg 的 Worker 解释器（默认 `$HOME/opt/lerobot-venv/bin/python`）；缺省时 QC E2E
+逐项 skip，属 item 级，必须单列而不是算进模块级 opt-in。
+
+**2）源码/构建依赖**（沿用现有文档，不在这里另立配方）：
+
+- CMake ≥ 3.20、C++20、OpenSSL/ICU；RocksDB **8.9.1** 由 pkg-config 提供，禁止树内
+  11.12.0 与 `SP_USE_BUNDLED_ROCKSDB=ON`（`README.md`「构建与测试」、
+  `third_party/README.md`「RocksDB 源码」）。
+- 节点 RPC：使用已安装前缀中的 gRPC/Protobuf、`protoc`、`grpc_cpp_plugin`；
+  `third_party/{grpc,protobuf}` 只作参照、不参与构建（`third_party/README.md`
+  「gRPC / Protobuf 源码」）。
+- Argon2：账号登录需要 libargon2 开发包；自定义前缀按 `docs/release-acceptance.md`
+  传 `-DSP_ARGON2_LIBRARY`/`-DSP_ARGON2_HEADER`。
+- `ci_local.sh` 会断言生产构建「节点 RPC: 启用」、Argon2 已找到、`SP_ENABLE_FAILPOINTS=OFF`；
+  `python/tests/test_ci_local_contract.py` 另锁定三个构建目录共用 `-DSP_USE_BUNDLED_ROCKSDB=OFF`。
+
+**3）全量本机执行（三个构建目录都指向绝对 `/tmp/opencode/` 路径）**：
+
+```bash
+export SP_CI_GRPC_PREFIX=$HOME/opt/sp-grpc          # 不存在时脚本回落系统包
+export SP_CI_ARGON2_PREFIX=$HOME/opt/argon2         # 同上
+export SP_CI_ROCKSDB_PREFIX=$HOME/opt/rocksdb-8.9   # 不设则依次探该前缀、$HOME/opt/rocksdb、系统包
+export SP_CI_BUILD_DIR=/tmp/opencode/sp-ci-build
+export SP_CI_GRPC_BUILD_DIR=/tmp/opencode/sp-ci-build-grpc
+export SP_CI_FP_BUILD_DIR=/tmp/opencode/sp-ci-build-fp
+export SP_CI_RUN_DIR=/tmp/opencode/sp-ci-run-20261207
+export SP_CI_PYTEST_MODE=serial
+bash scripts/ci_local.sh
+```
+
+绝对路径原样保留、相对路径才拼仓库根（`scripts/ci_local.sh` 的 `resolve_build_dir`；
+回归 `python/tests/test_ci_local_contract.py` 用 `/tmp/opencode/...` 锁定）。只有
+`SP_CI_PYTEST_MODE=serial` 才产出单份 JUnit 并执行跳过预算；parallel 模式下预算为 `N/A`。
+先看命令链可加 `SP_CI_SKIP_HEAVY=1`，但汇总会逐项标 SKIP、默认退出码 3（PARTIAL）；
+不得用 `SP_CI_PARTIAL_OK=1` 把部分结果写成“全绿”。需要保留集群/备份演练的临时现场时加
+`SP_CI_KEEP_RUN=1`；无论是否保留，逐步日志都在 `$SP_CI_RUN_DIR/logs`。
+若要让串行全量包含数据闭环/曲线/QC E2E 而不是产生额外的 item skip 或失败，先按第 4 节
+导出 `SP_DATA_LOOP_HDF5`、`SP_REAL_CURVES_HDF5`、`SP_E2E_WORKER_PYTHON`；否则把这些切片
+单独执行并单列报告。
+
+**4）输入夹具与单独 opt-in 切片**。手工跑下面这些模块前，先设置：
+
+```bash
+export SP_TEST_SERVER_BIN=/tmp/opencode/sp-ci-build/storage-server
+export SP_SERVER_BIN=$SP_TEST_SERVER_BIN
+export SP_REQUIRE_SERVER_BIN=1
+# 仅当 gRPC 装在 $HOME/opt/sp-grpc 时（docs/backend-regression-tests.md）：
+export LD_LIBRARY_PATH=$HOME/opt/sp-grpc/lib:${LD_LIBRARY_PATH:-}
+export SP_ADMIN_LD_LIBRARY_PATH=$HOME/opt/sp-grpc/lib
+```
+
+| 切片 | 启用方式 | 缺省/边界 |
+|---|---|---|
+| 普通 serial 全量 + 跳过预算 | 上面的 `SP_CI_PYTEST_MODE=serial bash scripts/ci_local.sh`（数据/曲线/Worker 输入齐备时） | 预算基线为 5 条 item skip：旧/新真实二进制的错误日志恢复（历史制品未提供）、CV8→9 混合成员编排（历史制品/编排未提供）、`/etc/sp` 真实凭据目录、仅 failpoints 构建才有的 CV 门控、非 RPC 构建分支。模块级 opt-in 在 JUnit 中是 `collection skipped`，`scripts/check_pytest_skips.py` 不计入；基线外 item skip 仍 exit 1。 |
+| 数据闭环真实字节 | `export SP_DATA_LOOP_HDF5=/abs/path/episode_386.hdf5` | 用真实原始 HDF5；本机 `data/episode_386.hdf5` 若已有可直接指向它，但该文件**不在 git 跟踪内**（`git ls-files data` 为空），新 clone 需外部原始样本。缺省时部分用例退回合成字节，完整闭环用例会因 `raw_pin is None` 断言失败；这是失败/独立切片，不是上面 5 条预算。 |
+| 本地 Worker presence | `SP_QC_WORKER_PRESENCE_TEST=1 python3 -m pytest python/tests/test_quality_worker_presence.py -q` | 三节点 loopback + 已构建服务端；不使用真实录制/外部网络。未设置时模块级 skip。 |
+| 本地 QC Worker 就绪 | `SP_QC_WORKER_READINESS_TEST=1 python3 -m pytest python/tests/test_quality_worker_readiness.py -q` | 三节点 loopback；必须使用已接通 CV48 管理登记与程序心跳的候选。显式启用后缺路由为失败；与 presence 分别报告。 |
+| 血缘原子 outbox | `python3 python/tests/cluster_lineage_outbox_smoke.py --server-bin "$SP_TEST_SERVER_BIN" --lower-cv-server-bin /abs/path/older-storage-server` | 三套独立 loopback 现场：同版本、低版本 voter、低版本 learner。低版本节点必须运行真实低于 CV45 的旧制品；两种拒绝均须观察到同一 Leader 任期内追加计数不增长。缺少旧制品、主候选版本不足或无法取得计数证据时返回 2，不计通过。 |
+| 血缘快照与激活回执 | `python3 python/tests/cluster_lineage_snapshot_smoke.py --atomic-outbox` | 三节点 loopback；确认停机 follower 原盘安装远端快照后，标记与原激活回执仍可读，重放不改变当前修订。图谱与报告是停机前已持有的对照，不能据此判断其数据来源。 |
+| 血缘读投影重建 | `SP_TEST_SERVER_BIN=/abs/path/storage-server python3 python/tests/cluster_lineage_projection_cv46_smoke.py` | 连续两次走公开重建接口；确认 CV46 实际应用，复查 `REJECT_ALL` 的边有效区间和历史报告，并在换主后查证。返回 2 表示未执行，不计通过。 |
+| 血缘报告 Blob CV47 | `SP_TEST_SERVER_BIN=/abs/path/storage-server SP_TEST_CV47_HELPER_BIN=/abs/path/cv47_accept_helper python3 python/tests/cluster_lineage_report_blob_cv47_smoke.py` | 需 `BUILD_TESTING` 下的 `cv47_accept_helper` 目标（链接 `sp_core`，在节点停机时操作 follower）。覆盖 Phase A gate/物理 durable quorum/publish/逻辑 purge 与 Phase B retire gate、`chunk_gc_v2` 前置、精确逐副本 retirement；helper/路由缺失或前置不满足记 NOT_EXECUTED，不计通过。纯 helper 自测可加 `--self-test`，不需要集群。 |
+| 曲线夹具 | `SP_REAL_CURVES_HDF5=/abs/path/episode_386.hdf5 SP_E2E_WORKER_PYTHON=$HOME/opt/lerobot-venv/bin/python python3 -m pytest python/tests/test_quality_review_real_curves_e2e.py -q` | 需真实 HDF5 与装有 LeRobot/ffmpeg 的 Worker 解释器；未设 `SP_REAL_CURVES_HDF5` 时 fixture skip，路径写错则硬失败（item 级，单列报告）。 |
+| 冷恢复 | `SP_QC_CLUSTER_COLD_TEST=1 python3 -m pytest python/tests/test_quality_cluster_cold_restore.py -q` | 三节点 loopback + `sp-admin`；模块禁止 `STORAGE_FAILPOINT`。未设置时模块级 skip；历史单/三节点冷备证据按状态文档的原文提交/日期引用，本节不重跑。 |
+| 故障注入 | 先由 `ci_local.sh` 的 build-fp 步骤生成 `/tmp/opencode/sp-ci-build-fp/storage-server`，再运行 `SP_FAILPOINT_TEST=1 SP_TEST_SERVER_BIN=/tmp/opencode/sp-ci-build-fp/storage-server python3 -m pytest python/tests/test_failpoints.py -q`；`cluster_admin_flags_smoke.py` 用同一 build-fp 二进制 | 生产构建按设计不含测试缝；该切片单独构建、单独报告，不能并入普通构建的通过结论。 |
+
+**5）记录纪律**：每个切片保留命令、退出码、JUnit/日志与当时的 `SP_CI_RUN_DIR`；模块级 opt-in
+skip、item 级 fixture skip 和真实失败分别列出，不合并成“0 skipped”。venv 的 Python/包版本
+可能不同于本文件 §5.3 的 CI 固定版本，必须记录 `python3 -V` 与实际包版本，不声称两种环境等价。
+本节只产生单机受控/回环证据，不能替代真实 CI、跨机、容量或 RPO/RTO；也不声明尚未发布的
+命令版本门控（含 CV44/CV45）已完成。
 
 ---
 

@@ -148,6 +148,7 @@ bool RaftNode::applyCommitted() {
     for (;;) {
         uint64_t u64Index = 0;
         uint64_t u64Generation = 0;
+        uint64_t u64EntryTerm = 0;
         std::string strPayload;
         bool bConfEntry = false;
         RaftConfState conf;
@@ -180,6 +181,7 @@ bool RaftNode::applyCommitted() {
                 return true;
             }
             strPayload = optEntry->m_strPayload;
+            u64EntryTerm = optEntry->m_u64Term;
             bConfEntry = isConfPayload(strPayload, &conf);
             if (bConfEntry && conf.m_u64ConfIndex != u64Index) {
                 logWarn("engine.raft_conf_entry_index_mismatch",
@@ -222,10 +224,12 @@ bool RaftNode::applyCommitted() {
                 strResult = m_fnCommittedActivationApply(
                     u64Index, strPayload,
                     optActivationEvidence.has_value() ? &*optActivationEvidence : nullptr);
+            } else if (bConfEntry) {
+                strResult = std::string("{}");
+            } else if (m_fnApplyWithTerm) {
+                strResult = m_fnApplyWithTerm(u64Index, u64EntryTerm, strPayload);
             } else {
-                strResult = bConfEntry ? std::string("{}")
-                                       : (m_fnApply ? m_fnApply(u64Index, strPayload)
-                                                    : std::string());
+                strResult = m_fnApply ? m_fnApply(u64Index, strPayload) : std::string();
             }
             Metrics::instance().observeHistogram("sp_raft_apply_duration_seconds", "",
                                                  elapsedSeconds(tpApplyStart));
@@ -2363,6 +2367,11 @@ void RaftNode::appendProposeBatch() {
                     [](const std::shared_ptr<PendingPropose> &proposal) {
                         return proposal->m_bGuarded;
                     });
+    const bool bHasAppendIdentity =
+        std::any_of(vBatch.begin(), vBatch.end(),
+                    [](const std::shared_ptr<PendingPropose> &proposal) {
+                        return proposal->m_bHasAppendIdentity;
+                    });
     // 唯一的完成路径：按原批顺序写入元数据，接受者用连续索引。
     //
     // - 被掩码拒绝的条目：标记完成但不持久化（propose 返回既有 nullopt）。
@@ -2514,10 +2523,16 @@ void RaftNode::appendProposeBatch() {
                 !m_bApplyHalted.load() && fnHasRoomLocked()) {
                 // P3：与追加同一次 m_mtxRaft 内取样一次成员配置（不调 lineageAppendContext()/
                 // confState()）。非零即未决（含"日志已提交但配置落盘失败"），保守拒绝受约束命令。
-                if (bHasGuarded) {
-                    RaftNode::LineageAppendContext ctxAppend;
+                // 自动 Placement 追加身份也在同一次取样内核对；快照安装/未决配置/租约代际
+                // 任一变化都拒绝，不等待、不重试、不降级。
+                RaftNode::LineageAppendContext ctxAppend;
+                bool bHaveAppendContext = false;
+                if (bHasGuarded || bHasAppendIdentity) {
                     fillLineageAppendContextLocked(&ctxAppend);
-                    bRejectGuarded = ctxAppend.m_u64ConfPendingIndex != 0;
+                    bHaveAppendContext = true;
+                    if (bHasGuarded) {
+                        bRejectGuarded = ctxAppend.m_u64ConfPendingIndex != 0;
+                    }
                 }
                 u64Term = m_pRaftLog->currentTerm();
                 u64Epoch = m_u64LeaderEpoch;
@@ -2534,11 +2549,33 @@ void RaftNode::appendProposeBatch() {
                 // 排除未通过复核的测试条目。普通提交在两者下都保持接受。
                 bool bActivationAdmitted = false;
                 size_t nActivationSlot = vBatch.size();
+                size_t nAppendIdentityRejected = 0;
                 for (size_t n = 0; n < vBatch.size(); ++n) {
                     const auto &proposal = *vBatch[n];
                     if (bRejectGuarded && proposal.m_bGuarded) {
                         vAccepted[n] = 0;
                         continue;
+                    }
+                    if (proposal.m_bHasAppendIdentity) {
+                        const bool bIdentityOk =
+                            bHaveAppendContext && ctxAppend.m_bIsLeader &&
+                            !ctxAppend.m_bSnapshotInstallPending &&
+                            ctxAppend.m_u64ConfPendingIndex == 0 &&
+                            ctxAppend.m_confCommitted.m_bSeeded &&
+                            ctxAppend.m_confCommitted.m_u64ConfIndex ==
+                                ctxAppend.m_confCommitted.m_u64CommittedIndex &&
+                            (!ctxAppend.m_bHaveActiveConf ||
+                             ctxAppend.m_u64ActiveConfIndex ==
+                                 ctxAppend.m_confCommitted.m_u64CommittedIndex) &&
+                            proposal.m_u64ExpectedTerm == u64Term &&
+                            proposal.m_u64ExpectedLeaderEpoch == u64Epoch &&
+                            proposal.m_u64ExpectedConfIndex ==
+                                ctxAppend.m_confCommitted.m_u64CommittedIndex;
+                        if (!bIdentityOk) {
+                            vAccepted[n] = 0;
+                            ++nAppendIdentityRejected;
+                            continue;
+                        }
                     }
                     if (proposal.m_upProbePermit == nullptr) continue;  // 普通提交不受影响
                     const bool bOk =
@@ -2565,6 +2602,11 @@ void RaftNode::appendProposeBatch() {
                     if (!fnAccepted(n)) continue;  // 被拒：不占索引
                     vEntries.push_back(
                         {u64Term, u64FirstIndex + vEntries.size(), vBatch[n]->m_strCommand});
+                }
+                if (nAppendIdentityRejected > 0) {
+                    Metrics::instance().increment(
+                        "sp_raft_propose_append_identity_rejected_total",
+                        static_cast<int64_t>(nAppendIdentityRejected));
                 }
                 if (bActivationAdmitted) {
                     // P4 3A1 最终截止复核：本批次此前已完成本地 Raft+Meta 读取与 LogEntry
@@ -2873,7 +2915,7 @@ bool rejectOrdinaryProposeInActivationProbeFixture(const std::string &strCommand
 
 std::optional<std::pair<uint64_t, std::string>> RaftNode::propose(
     const std::string &strCommand, ProposeAppendDisposition *pDisposition,
-    bool bReconcileExactEntry) {
+    bool bReconcileExactEntry, const AppendIdentity *pAppendIdentity) {
     // 默认保守：函数入口尚未触碰日志。所有提前返回路径都必须把真实分类写到 out。
     if (pDisposition != nullptr) {
         *pDisposition = ProposeAppendDisposition::kKnownNotAppended;
@@ -2891,6 +2933,12 @@ std::optional<std::pair<uint64_t, std::string>> RaftNode::propose(
     // 命令字节复制一次；P3 分类在锁外完成。
     spProposal->m_strCommand = strCommand;
     spProposal->m_bGuarded = isPredecessorConfGuardedCommand(strCommand);
+    if (pAppendIdentity != nullptr) {
+        spProposal->m_bHasAppendIdentity = true;
+        spProposal->m_u64ExpectedTerm = pAppendIdentity->m_u64Term;
+        spProposal->m_u64ExpectedLeaderEpoch = pAppendIdentity->m_u64LeaderEpoch;
+        spProposal->m_u64ExpectedConfIndex = pAppendIdentity->m_u64ConfIndex;
+    }
     return proposeImpl(std::move(spProposal), tpProposeStart, strOpLabel, pDisposition,
                        bReconcileExactEntry);
 }

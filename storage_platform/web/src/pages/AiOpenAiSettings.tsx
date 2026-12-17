@@ -4,9 +4,9 @@
  * - 仅平台管理员进入；非管理员整页替换为提示，且不发起任何读取。
  * - 浏览器可配置 Base URL（只接受官方/R4 两个已批准端点）、协议、模型、响应模型、
  *   思考等级与可选的上下文/最大输出容量。
- * - 本页没有任何 API Key 输入，也不发起模型目录查询：供应商密钥不进浏览器、不经
- *   服务端转发。模型名由管理员手填（需要逐次核对时填响应模型）。Worker 运行时密钥由
- *   运维在部署机本地命令绑定，本页不保存、不显示、也不回读。
+ * - 管理员可临时填写 API Key 查询模型目录；密钥只在本页内存与本次 HTTPS/回环请求中
+ *   使用，不写入配置、数据库或浏览器存储。模型可从目录选择，也可手填。Worker 运行时
+ *   密钥仍由运维在部署机本地命令绑定，与目录查询密钥分开。
  * - 保存配置不等于启用 AI 任务：保存不会自动发起模型调用或产生费用；启用项目 AI 仍需
  *   在下方「AI 项目激活」单独审核（目录里列出的模型也不代表项目已就绪）。
  * - 写请求按用户意图复用幂等键：网络/超时/5xx 等不明确失败原样重试复用同一键；
@@ -91,6 +91,8 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
   const [endpointKind, setEndpointKind] = useState<OpenAiEndpointKind | null>("official");
   const [model, setModel] = useState("");
   const [expectedModel, setExpectedModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   // 协议：默认 Responses。官方端点只能 Responses；R4 端点可选 Responses 或 Chat。
   const [protocol, setProtocol] = useState<OpenAiProtocol>(kOpenAiProtocol);
   // 可编辑的 Base URL：留空时回落到所选命名端点；手填也只接受官方/R4 两个已批准端点（保存/查询时规范化）。
@@ -103,6 +105,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   // 409 后如果没能重新读取最新 revision，就冻结保存，避免继续拿旧 revision 提交；
   // 只允许显式刷新 revision（保留表单内容）后再保存。
@@ -115,7 +118,9 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
   apiRef.current = api;
   const loadSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
+  const catalogSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const catalogAbortRef = useRef<AbortController | null>(null);
 
   // 一次用户意图固定一个幂等键。未明确失败时保留；409 或明确拒绝后清除；
   // 表单再次编辑视为新意图，随之清除。
@@ -200,12 +205,17 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
     // 旧请求由 apiRef/代次校验丢弃；这里给代次加一，让尚未返回的旧保存也及时失效。
     loadSeqRef.current += 1;
     saveSeqRef.current += 1;
+    catalogSeqRef.current += 1;
+    catalogAbortRef.current?.abort();
+    catalogAbortRef.current = null;
     intentKeyRef.current = null;
     setSnapshot(null);
     setLoadedApi(null);
     setEndpointKind("official");
     setModel("");
     setExpectedModel("");
+    setApiKey("");
+    setFetchedModels([]);
     setProtocol(kOpenAiProtocol);
     // 换实例/登出：编辑态地址与容量都属于旧 scope，必须清掉。
     setBaseUrlInput("");
@@ -214,6 +224,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
     setMaxOutputTokens("");
     setLoading(true);
     setSaving(false);
+    setFetchingModels(false);
     setUnavailable(false);
     setBRevisionStale(false);
     setError(null);
@@ -223,12 +234,14 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
       return () => {
         aliveRef.current = false;
         abortRef.current?.abort();
+        catalogAbortRef.current?.abort();
       };
     }
     void loadSnapshot(true);
     return () => {
       aliveRef.current = false;
       abortRef.current?.abort();
+      catalogAbortRef.current?.abort();
     };
     // 只按 api 实例重读；loadSnapshot 已用实例与代次校验迟到响应。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -253,9 +266,62 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
   };
   const bChatEndpoint = classifyOpenAiBaseUrl(effectiveBaseUrl()) === "r4";
 
+  const fetchModels = async (): Promise<void> => {
+    if (!bAdmin || saving || loading || fetchingModels) return;
+    const strApiKey = apiKey.trim();
+    if (strApiKey === "" || strApiKey.length > 512 || /[^\x21-\x7e]/.test(strApiKey)) {
+      setError("API Key 必须是 1–512 个可见 ASCII 字符。");
+      return;
+    }
+    const strBaseRaw = effectiveBaseUrl();
+    if (strBaseRaw === null) {
+      setError("请选择命名端点或填写 Base URL。");
+      return;
+    }
+    let strBaseUrl: string;
+    try {
+      strBaseUrl = normalizeOpenAiBaseUrl(strBaseRaw);
+    } catch (err) {
+      setError(err instanceof TypeError ? err.message : "Base URL 不合法。");
+      return;
+    }
+
+    catalogAbortRef.current?.abort();
+    const hAbort = new AbortController();
+    catalogAbortRef.current = hAbort;
+    const nSeq = ++catalogSeqRef.current;
+    setFetchingModels(true);
+    setError(null);
+    setNote(null);
+    setFetchedModels([]);
+    // API 客户端在同步发起 fetch 时序列化请求体；清空受控输入，避免密钥留在表单中。
+    setApiKey("");
+    try {
+      const jsCatalog = await new OpenAiConfigApi(api).listModels(
+        strBaseUrl, strApiKey, hAbort.signal);
+      if (!aliveRef.current || apiRef.current !== api || nSeq !== catalogSeqRef.current) return;
+      const vModelIds = Array.isArray(jsCatalog?.models)
+        ? jsCatalog.models.flatMap((item) =>
+            typeof item?.id === "string" ? [item.id] : [])
+        : [];
+      setFetchedModels(vModelIds);
+      setNote(vModelIds.length === 0
+        ? "查询成功，但该端点没有返回可用模型。"
+        : `已获取 ${vModelIds.length} 个模型；从模型输入框的列表中选择。`);
+    } catch (err) {
+      if (!aliveRef.current || apiRef.current !== api || nSeq !== catalogSeqRef.current) return;
+      setError(describeApiError(err));
+    } finally {
+      if (aliveRef.current && apiRef.current === api && nSeq === catalogSeqRef.current) {
+        catalogAbortRef.current = null;
+        setFetchingModels(false);
+      }
+    }
+  };
+
   const save = async (evt: FormEvent<HTMLFormElement>): Promise<void> => {
     evt.preventDefault();
-    if (!bAdmin || saving || loading || bRevisionStale ||
+    if (!bAdmin || saving || loading || fetchingModels || bRevisionStale ||
         jsCurrentSnapshot === null || endpointKind === null) return;
     const strModel = model.trim();
     const strExpected = expectedModel.trim() || strModel;
@@ -453,7 +519,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                 ? "已保存的配置只包含端点、协议、模型名与模型参数，不包含 API Key。"
                 : "尚未保存连接配置；保存前不会写入任何状态。"}
               保存配置不会授权运行时，也不会启用 AI 或自动发起模型调用。
-              本页不接收、不保存任何 API Key：Worker 运行时用的凭据由运维在部署机按所选端点
+              本页输入的 API Key 仅用于模型目录查询；Worker 运行时用的凭据由运维在部署机按所选端点
               本地绑定（见下方“Worker 运行时密钥”）。
             </p>
             <p className="muted">
@@ -469,12 +535,14 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                   命名网关
                   <select
                     id="ai-openai-endpoint"
-                    disabled={saving || loading}
+                    disabled={saving || loading || fetchingModels}
                     value={endpointKind ?? ""}
                     onChange={(evt) => {
                       const strKind = evt.target.value;
                       const strNext = strKind === "official" || strKind === "r4" ? strKind : null;
                       setEndpointKind(strNext);
+                      setFetchedModels([]);
+                      setApiKey("");
                       // 选命名端点即把地址切到该端点的规范地址（清掉此前的自定义覆盖）。
                       setBaseUrlInput(strNext === null ? "" : openAiEndpointPreset(strNext).base_url);
                       // 官方端点只支持 Responses；选 r4 时保留当前协议（默认仍 Responses，Chat 需显式选）。
@@ -498,7 +566,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                     type="url"
                     spellCheck={false}
                     autoComplete="off"
-                    disabled={saving || loading}
+                    disabled={saving || loading || fetchingModels}
                     placeholder={endpointKind === null
                       ? (jsCurrentSnapshot.base_url ?? kOfficialOpenAiBaseUrl)
                       : openAiEndpointPreset(endpointKind).base_url}
@@ -507,6 +575,8 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                       const strInput = evt.target.value;
                       const strNextBase = strInput.trim() || (endpointKind === null ? null : openAiEndpointPreset(endpointKind).base_url);
                       setBaseUrlInput(strInput);
+                      setFetchedModels([]);
+                      setApiKey("");
                       if (classifyOpenAiBaseUrl(strNextBase) === "official") setProtocol(kOpenAiProtocol);
                       intentKeyRef.current = null;
                     }}
@@ -516,6 +586,30 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                   留空即用所选命名端点（<code>{kOfficialOpenAiBaseUrl}</code> 或{" "}
                   <code>{kR4OpenAiBaseUrl}</code>）；手填也只接受这两个端点。
                 </p>
+                <label>
+                  API Key（仅用于本次获取模型）
+                  <input
+                    id="ai-openai-api-key"
+                    type="password"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    maxLength={512}
+                    disabled={saving || loading || fetchingModels}
+                    value={apiKey}
+                    onChange={(evt) => setApiKey(evt.target.value)}
+                  />
+                </label>
+                <p className="muted small" style={{ margin: 0 }}>
+                  密钥不会保存到配置、数据库或浏览器存储；仅通过 HTTPS 或本机回环连接发送给平台，
+                  平台只用它请求所填端点的 <code>/models</code>。
+                </p>
+                <button
+                  type="button"
+                  disabled={saving || loading || fetchingModels || apiKey.trim() === ""}
+                  onClick={() => void fetchModels()}
+                >
+                  {fetchingModels ? "正在获取模型…" : "获取模型"}
+                </button>
                 {endpointKind === null && (
                   <p className="banner" role="alert">
                     当前保存的 base_url 不属于本页支持的两个命名端点。请选择命名端点后
@@ -550,13 +644,14 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                   OpenAI 官方端点只支持 Responses；启用项目 AI 需要 r4.codes 的 Chat，见下方「AI 项目激活」。
                 </p>
                 <label>
-                  模型（手填，例如 deepseek-v4.1-flash）
+                  模型（可从已获取列表选择，也可手填）
                   <input
                     id="ai-openai-model"
+                    list="ai-openai-model-options"
                     autoComplete="off"
                     spellCheck={false}
                     required
-                    disabled={saving || loading}
+                    disabled={saving || loading || fetchingModels}
                     value={model}
                     onChange={(evt) => {
                       const strNext = evt.target.value;
@@ -566,9 +661,14 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                       intentKeyRef.current = null;
                     }}
                   />
+                  <datalist id="ai-openai-model-options">
+                    {fetchedModels.map((modelId) => (
+                      <option key={modelId} value={modelId} />
+                    ))}
+                  </datalist>
                 </label>
                 <p className="muted small" style={{ margin: 0 }}>
-                  按所选端点填写模型名；本页不验证模型能力，也不代表本项目已就绪。
+                  查询结果仅提供模型 ID，不推断上下文容量或模型能力，也不代表本项目已就绪。
                 </p>
                 <label>
                   响应模型（可选）
@@ -576,7 +676,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                     id="ai-openai-expected-model"
                     autoComplete="off"
                     spellCheck={false}
-                    disabled={saving || loading}
+                    disabled={saving || loading || fetchingModels}
                     value={expectedModel}
                     placeholder={model.trim() === "" ? "默认与模型相同" : model.trim()}
                     onChange={(evt) => {
@@ -596,7 +696,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                   思考等级
                   <select
                     id="ai-openai-reasoning"
-                    disabled={saving || loading}
+                    disabled={saving || loading || fetchingModels}
                     value={reasoningEffort}
                     onChange={(evt) => {
                       const strVal = evt.target.value;
@@ -627,7 +727,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                       min={1}
                       max={kOpenAiMaxDeclaredTokens}
                       step={1}
-                      disabled={saving || loading}
+                      disabled={saving || loading || fetchingModels}
                       value={contextTokens}
                       placeholder="留空即不限制"
                       onChange={(evt) => { setContextTokens(evt.target.value); intentKeyRef.current = null; }}
@@ -641,7 +741,7 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
                       min={1}
                       max={kOpenAiMaxDeclaredTokens}
                       step={1}
-                      disabled={saving || loading}
+                      disabled={saving || loading || fetchingModels}
                       value={maxOutputTokens}
                       placeholder="留空即不限制"
                       onChange={(evt) => { setMaxOutputTokens(evt.target.value); intentKeyRef.current = null; }}
@@ -661,11 +761,15 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
               )}
               <div className="row">
                 <button className="primary" type="submit"
-                  disabled={saving || loading || bRevisionStale || endpointKind === null}>
+                  disabled={saving || loading || fetchingModels || bRevisionStale || endpointKind === null}>
                   {saving ? "保存中…" : "保存配置"}
                 </button>
                 {bRevisionStale && (
-                  <button type="button" disabled={saving || loading} onClick={() => void refreshRevision()}>
+                  <button
+                    type="button"
+                    disabled={saving || loading || fetchingModels}
+                    onClick={() => void refreshRevision()}
+                  >
                     仅刷新 revision（保留输入）
                   </button>
                 )}
@@ -701,8 +805,8 @@ export function AiOpenAiSettingsPage({ api }: { api: ApiClient }) {
           <section className="card" aria-label="Worker 运行时密钥（本地）">
             <h2>Worker 运行时密钥（本地）</h2>
             <p>
-              本页不接受、也不保存任何供应商密钥；Worker 实际推理用的密钥不经过本页、
-              不写入配置，由运维在部署机按所选命名端点本地绑定。请在部署机本地运行：
+              本页输入的 API Key 只用于模型目录查询，不会用于 Worker 实际推理或写入配置。
+              Worker 实际推理用的密钥由运维在部署机按所选命名端点本地绑定。请在部署机本地运行：
             </p>
             <p>
               <code style={{ overflowWrap: "anywhere" }}>

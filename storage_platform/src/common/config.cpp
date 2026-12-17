@@ -241,6 +241,10 @@ Config Config::fromEnv() {
     }
     config.m_u64RepairBandwidthBytesPerSec =
         envUint64("REPAIR_BANDWIDTH_BYTES_PER_SEC", 0, 0, 1ULL << 50);
+    // 自动 Placement 总预算：0（默认）关闭自动放置；开启后生效带宽由运行期按
+    // floor(预算*30/100) 计算，并仅在修复上限 >0 时取较小值。
+    config.m_u64PlacementBandwidthBudgetBytesPerSec =
+        envUint64("PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC", 0, 0, 1ULL << 50);
     // 周期 scrub 的读取带宽：与修复带宽独立。范围 1–2^50（不提供不限速，
     // 保证巡检始终不挤占前台 IO），默认 16 MiB/s。
     config.m_u64ScrubBandwidthBytesPerSec =

@@ -389,8 +389,35 @@ void requireActiveLearningObjectArray(const Json &jsBody, const std::string &str
     }
 }
 
-// 写请求体：严格对象、固定顶层字段、拒绝身份覆盖，返回规范化后的输入副本。
-// 嵌套字段（groups 等）的业务含义与逐项校验由引擎负责，网关只做有界形状检查。
+void rejectUnsupportedActiveLearningConditions(const Json &jsBody,
+                                               const std::string &strWhat) {
+    if (!jsBody.contains("groups") || !jsBody["groups"].is_array()) return;
+    for (std::size_t nIndex = 0; nIndex < jsBody["groups"].size(); ++nIndex) {
+        const Json &jsGroup = jsBody["groups"][nIndex];
+        if (jsGroup.is_object() &&
+            (jsGroup.contains("condition_id") || jsGroup.contains("condition_ref") ||
+             jsGroup.contains("condition_target"))) {
+            throw err::invalidRequest(strWhat + ".groups[" + std::to_string(nIndex) +
+                                      "] 暂不支持条件级额度；当前范围是 task_id×scene_id");
+        }
+    }
+}
+
+void copyRecollectionProposalRef(const Json &jsBody, Json &jsOut,
+                                 const std::string &strWhat) {
+    const auto iterRef = jsBody.find("proposal_ref");
+    if (iterRef == jsBody.end()) return;
+    const std::string strField = strWhat + ".proposal_ref";
+    if (!iterRef->is_object()) throw err::invalidRequest(strField + " 必须是 JSON 对象");
+    checkFields(*iterRef, {"preview", "proposal_digest"}, {"preview", "proposal_digest"},
+                strField);
+    if (!iterRef->at("preview").is_object()) {
+        throw err::invalidRequest(strField + ".preview 必须是 JSON 对象");
+    }
+    validateHash(requireString(*iterRef, "proposal_digest", 64, strField));
+    jsOut["proposal_ref"] = *iterRef;
+}
+
 Json validateActiveLearningWrite(const std::string &strOperation, const Json &jsBody,
                                  const std::string &strWhat) {
     if (!jsBody.is_object()) {
@@ -407,7 +434,8 @@ Json validateActiveLearningWrite(const std::string &strOperation, const Json &js
     }
     if (strOperation == "plan-create") {
         checkFields(jsBody,
-                    {"expected_revision", "inventory_id", "feedback_refs", "groups"},
+                    {"expected_revision", "inventory_id", "feedback_refs", "groups",
+                     "proposal_ref"},
                     {"expected_revision", "inventory_id", "feedback_refs", "groups"}, strWhat);
         const uint64_t u64Revision =
             requireActiveLearningExpectedRevision(jsBody, strWhat, true);
@@ -419,15 +447,18 @@ Json validateActiveLearningWrite(const std::string &strOperation, const Json &js
         requireActiveLearningObjectArray(jsBody, "feedback_refs", kActiveLearningMaxRefs,
                                          strWhat);
         requireActiveLearningObjectArray(jsBody, "groups", kActiveLearningMaxGroups, strWhat);
-        return Json{{"expected_revision", u64Revision},
-                    {"inventory_id", strInventoryId},
-                    {"feedback_refs", jsBody["feedback_refs"]},
-                    {"groups", jsBody["groups"]}};
+        rejectUnsupportedActiveLearningConditions(jsBody, strWhat);
+        Json jsOut{{"expected_revision", u64Revision},
+                   {"inventory_id", strInventoryId},
+                   {"feedback_refs", jsBody["feedback_refs"]},
+                   {"groups", jsBody["groups"]}};
+        copyRecollectionProposalRef(jsBody, jsOut, strWhat);
+        return jsOut;
     }
     if (strOperation == "plan-revise") {
         checkFields(jsBody,
                     {"expected_revision", "change_reason", "inventory_id", "feedback_refs",
-                     "groups"},
+                     "groups", "proposal_ref"},
                     {"expected_revision", "change_reason"}, strWhat);
         const uint64_t u64Revision =
             requireActiveLearningExpectedRevision(jsBody, strWhat, false);
@@ -453,10 +484,12 @@ Json validateActiveLearningWrite(const std::string &strOperation, const Json &js
         if (jsBody.contains("groups")) {
             requireActiveLearningObjectArray(jsBody, "groups", kActiveLearningMaxGroups,
                                              strWhat);
+            rejectUnsupportedActiveLearningConditions(jsBody, strWhat);
             jsOut["groups"] = jsBody["groups"];
             bHasContent = true;
         }
-        if (!bHasContent) {
+        copyRecollectionProposalRef(jsBody, jsOut, strWhat);
+        if (!bHasContent && !jsOut.contains("proposal_ref")) {
             throw err::invalidRequest(strWhat + " 至少包含一项新草稿内容");
         }
         return jsOut;
@@ -1101,7 +1134,17 @@ Json validateCollectionTaskWrite(const std::string &strOperation, const Json &js
         jsOut["execution_order_id"] = fnText("execution_order_id", 128);
         jsOut["disposition"] = fnText("disposition", 32);
         jsOut["reason"] = fnText("reason", 4096);
-    } else if (strOperation == "close" || strOperation == "reopen" ||
+    } else if (strOperation == "close") {
+        checkFields(jsBody, {kVersion, "reason", "accept_shortfall"},
+                    {kVersion, "reason"}, strWhat);
+        jsOut["reason"] = fnText("reason", 4096);
+        if (jsBody.contains("accept_shortfall")) {
+            if (!jsBody["accept_shortfall"].is_boolean()) {
+                throw err::invalidRequest("accept_shortfall 必须是布尔值");
+            }
+            if (jsBody["accept_shortfall"] == true) jsOut["accept_shortfall"] = true;
+        }
+    } else if (strOperation == "reopen" ||
                strOperation == "activate" || strOperation == "discard-revision") {
         checkFields(jsBody, {kVersion, "reason"}, {kVersion, "reason"}, strWhat);
         jsOut["reason"] = fnText("reason", 4096);
@@ -1326,6 +1369,8 @@ void EngineGateway::respond(RequestContext &ctxRequest,
         // 分块流式正文：不整段入内存，接入层按块拉取写出。
         ctxRequest.m_resResponse.m_spChunked = result.m_spChunked;
         ctxRequest.m_resResponse.setHeader("Content-Type", "application/octet-stream");
+    } else if (result.m_nStatus == 204) {
+        ctxRequest.m_resResponse.m_strBody.clear();
     } else {
         ctxRequest.m_resResponse.m_strBody =
             result.m_jsBody.is_null() ? std::string() : dumpJson(result.m_jsBody);
@@ -1539,9 +1584,9 @@ WebAuthLogin EngineGateway::login(const std::string &strUsername, const std::str
 }
 
 std::optional<WebSessionInfo> EngineGateway::resolveSession(
-    const std::string &strSessionPlaintext, const std::string &strProjectId) {
+    const std::string &strSessionPlaintext, const std::string &strProjectId, bool bTouch) {
     const std::string strDigest = tokenDigest(strSessionPlaintext);
-    const engine::EngineResult result = m_upEngine->webSession(strDigest, strProjectId);
+    const engine::EngineResult result = m_upEngine->webSession(strDigest, strProjectId, bTouch);
     if (result.m_nStatus == 401) {
         // 仅"会话过期"需要抛错，客户端据此清理 Cookie 并回登录页。
         // 未知会话返回 nullopt，让调用方回退到旧 Token 路径（shadow 窗口）。
@@ -1703,6 +1748,7 @@ void EngineGateway::dispatch(RequestContext &ctxRequest) {
 
     // 管理端点（§5.9.3）：权限初判（requireAdminSession）已在认证阶段由路由的
     // AuthMode::kAdminSession 完成，此处只做协议翻译与受信构造。
+    if (handleQcWorkerReadiness(ctxRequest)) return;
     if (handleAi(ctxRequest)) return;
     if (handleLineage(ctxRequest)) return;
     if (handleWorkflow(ctxRequest)) return;
@@ -1717,6 +1763,14 @@ void EngineGateway::dispatch(RequestContext &ctxRequest) {
         return;
     }
     throw err::internal("网关缺少路由处理器: " + strName);
+}
+
+bool EngineGateway::handleQcWorkerReadiness(RequestContext &ctxRequest) {
+    if (ctxRequest.m_strRouteName != "POST /v1/quality/worker-heartbeat") return false;
+    const Json jsBody = validateQcWorkerHeartbeatBody(ctxRequest);
+    respond(ctxRequest, m_upEngine->qcWorkerReadinessHeartbeat(
+                            ctxRequest.m_infoSession.m_strDigest, jsBody));
+    return true;
 }
 
 bool EngineGateway::handleActiveLearning(RequestContext &ctxRequest) {
@@ -1746,6 +1800,21 @@ bool EngineGateway::handleActiveLearning(RequestContext &ctxRequest) {
         respond(ctxRequest, m_upEngine->inspectActiveLearningFeedback(
                                 ctxRequest.m_strProjectId, query.m_strPackageId, query.m_nVersion,
                                 query.m_strManifestDigest, query.m_strPath, query.m_strSha256));
+        return true;
+    }
+
+    if (strName == "POST /v1/active-learning/recollection-preview") {
+        (void)parseWorkflowQuery(ctxRequest, false, false, false);
+        if (!ctxRequest.bodyPresent() ||
+            bufferedBodyBytes(ctxRequest) > kActiveLearningMaxRequestBodyBytes) {
+            throw err::invalidRequest("复采预览请求体缺失或超过上限");
+        }
+        respond(ctxRequest, m_upEngine->activeLearningRequest(
+                                ctxRequest.m_strProjectId,
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest, "recollection-preview",
+                                ctxRequest.parseBodyJson("复采预览请求体"), ""));
+        ctxRequest.m_resResponse.setHeader("Cache-Control", "private, no-store");
         return true;
     }
 
@@ -1897,6 +1966,8 @@ bool EngineGateway::handleCollectionTasks(RequestContext &ctxRequest) {
         {"GET /v1/collection-tasks/capability", "capability"},
         {"GET /v1/collection-tasks", "list"},
         {"GET /v1/collection-tasks/{id}", "get"},
+        {"GET /v1/collection-tasks/{id}/handovers", "handover-list"},
+        {"GET /v1/collection-tasks/{id}/returns", "return-list"},
         {"GET /v1/collection-tasks/{id}/handovers/{transfer_id}", "handover-get"},
         {"GET /v1/collection-tasks/{id}/returns/{transfer_id}", "return-get"},
         {"GET /v1/collection-tasks/{id}/revisions", "revision-list"},
@@ -1963,6 +2034,7 @@ bool EngineGateway::handleCollectionTasks(RequestContext &ctxRequest) {
     }
 
     const bool bList = strOperation == "list";
+    const bool bTransfers = strOperation == "handover-list" || strOperation == "return-list";
     const bool bPlanFeedbackRead =
         strOperation == "plan-feedback-template" || strOperation == "plan-feedback-get";
     const bool bAttributionRead = strOperation == "assignment-differences";
@@ -1973,7 +2045,7 @@ bool EngineGateway::handleCollectionTasks(RequestContext &ctxRequest) {
     const WorkflowQuery query = (bPlanFeedbackRead || bAttributionRead ||
                                  bObservationExport)
         ? WorkflowQuery{}
-        : parseWorkflowQuery(ctxRequest, bList, bAllowRevision, false);
+        : parseWorkflowQuery(ctxRequest, bList || bTransfers, bAllowRevision, false);
     Json jsInput = Json::object();
     std::string strKey;
     if (bWrite) {
@@ -1993,6 +2065,10 @@ bool EngineGateway::handleCollectionTasks(RequestContext &ctxRequest) {
         const std::string strTaskId = pathParam(ctxRequest, "id");
         validateId(strTaskId);
         jsInput["collection_task_id"] = strTaskId;
+        if (bTransfers) {
+            jsInput["limit"] = query.m_nLimit;
+            if (query.m_optCursor.has_value()) jsInput["cursor"] = *query.m_optCursor;
+        }
         if (bObservationExport) {
             const auto mapParams = ctxRequest.queryParams();
             if (mapParams.size() != 1 ||
@@ -2562,10 +2638,66 @@ void validateLineageConflictResolution(const Json &jsBody) {
 
 // feature_write：管理端能力开关的 CAS revision 与目标状态。
 void validateLineageFeatureWrite(const Json &jsBody) {
-    checkFields(jsBody, {"expected_revision", "enabled"}, {"expected_revision", "enabled"},
-                "功能开关请求体");
+    // cv45：atomic_outbox 是可选布尔。缺省或 false 走旧 CAS 语义且不能清除已激活标记；
+    // 显式 true 才进入固定激活命令。未知字段仍按旧规则拒绝。
+    checkFields(jsBody, {"expected_revision", "enabled", "atomic_outbox"},
+                {"expected_revision", "enabled"}, "功能开关请求体");
     requireLineageUint(jsBody, "expected_revision", 0, kLineageMaxSafeInteger, "功能开关请求体");
     requireLineageBool(jsBody, "enabled", "功能开关请求体");
+    if (jsBody.contains("atomic_outbox")) {
+        requireLineageBool(jsBody, "atomic_outbox", "功能开关请求体");
+    }
+}
+
+// CV47 Phase A：固定 report Blob gate 激活请求体。只接受 expected CAS，不接受功能名/
+// 目标状态/通用 forward 字段。缺省 expected 等价于 absent；exact 必须带原始 marker 值。
+void validateLineageReportBlobGateEnable(const Json &jsBody) {
+    checkFields(jsBody, {"expected"}, {}, "report Blob gate 激活请求体");
+    if (!jsBody.contains("expected")) {
+        return;
+    }
+    if (!jsBody["expected"].is_object()) {
+        throw err::invalidRequest("report Blob gate 激活请求体.expected 必须是对象");
+    }
+    const Json &jsExpected = jsBody["expected"];
+    checkFields(jsExpected, {"mode", "value"}, {"mode"}, "report Blob gate 激活请求体.expected");
+    const std::string strMode =
+        requireString(jsExpected, "mode", 16, "report Blob gate 激活请求体.expected");
+    if (strMode != "absent" && strMode != "exact") {
+        throw err::invalidRequest("report Blob gate expected.mode 只接受 absent 或 exact");
+    }
+    if (strMode == "exact") {
+        if (!jsExpected.contains("value") || !jsExpected["value"].is_string() ||
+            jsExpected["value"].get<std::string>().size() > 512) {
+            throw err::invalidRequest("report Blob gate expected.mode=exact 需要 value");
+        }
+    } else if (jsExpected.contains("value")) {
+        throw err::invalidRequest("report Blob gate expected.mode=absent 不接受 value");
+    }
+}
+void validateLineageReportBlobRetireGateEnable(const Json &jsBody) {
+    checkFields(jsBody, {"expected"}, {}, "report Blob retire gate 激活请求体");
+    if (!jsBody.contains("expected")) {
+        return;
+    }
+    if (!jsBody["expected"].is_object()) {
+        throw err::invalidRequest("report Blob retire gate 激活请求体.expected 必须是对象");
+    }
+    const Json &jsExpected = jsBody["expected"];
+    checkFields(jsExpected, {"mode", "value"}, {"mode"}, "report Blob retire gate 激活请求体.expected");
+    const std::string strMode =
+        requireString(jsExpected, "mode", 16, "report Blob retire gate 激活请求体.expected");
+    if (strMode != "absent" && strMode != "exact") {
+        throw err::invalidRequest("report Blob retire gate expected.mode 只接受 absent 或 exact");
+    }
+    if (strMode == "exact") {
+        if (!jsExpected.contains("value") || !jsExpected["value"].is_string() ||
+            jsExpected["value"].get<std::string>().size() > 512) {
+            throw err::invalidRequest("report Blob retire gate expected.mode=exact 需要 value");
+        }
+    } else if (jsExpected.contains("value")) {
+        throw err::invalidRequest("report Blob retire gate expected.mode=absent 不接受 value");
+    }
 }
 
 // backfill_create：首版只有常量 scope，不接受客户端决定扫描范围。
@@ -2886,6 +3018,23 @@ bool EngineGateway::handleAi(RequestContext &ctxRequest) {
                                 ctxAdmin.m_strIdempotencyKey));
         return true;
     }
+    if (strName == "GET /v1/admin/projects/{id}/qc-worker-readiness") {
+        respond(ctxRequest, m_upEngine->qcWorkerReadinessGet(
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest,
+                                pathParam(ctxRequest, "id")));
+        return true;
+    }
+    if (strName == "PUT /v1/admin/projects/{id}/qc-worker-readiness") {
+        const Json jsBody = ctxRequest.parseBodyJson("QC Worker 就绪登记请求体");
+        respond(ctxRequest, m_upEngine->qcWorkerReadinessPut(
+                                ctxRequest.m_infoSession.m_strUserId,
+                                ctxRequest.m_infoSession.m_strDigest,
+                                pathParam(ctxRequest, "id"), jsBody,
+                                ctxRequest.m_request.headerOr("idempotency-key",
+                                                              std::string())));
+        return true;
+    }
     const bool bQcActivation = strName == "GET /v1/admin/projects/{id}/ai-qc-activation" ||
                                strName == "PUT /v1/admin/projects/{id}/ai-qc-activation" ||
                                strName == "POST /v1/admin/projects/{id}/ai-qc-activation/disable";
@@ -3151,6 +3300,24 @@ bool EngineGateway::handleLineage(RequestContext &ctxRequest) {
         validateLineageFeatureWrite(jsBody);
         const std::string strKey = requireLineageIdempotencyKey(ctxRequest);
         respond(ctxRequest, m_upEngine->lineageSetFeature(strUserId, strSession, jsBody, strKey));
+        return true;
+    }
+    // CV47 Phase A：固定 gate 激活，不走 /admin/features/lineage 的通用功能开关形状。
+    if (strRoute == "POST /v1/admin/lineage/report-blob-gate/enable") {
+        const Json jsBody = ctxRequest.parseBodyJson("report Blob gate 激活请求体");
+        validateLineageReportBlobGateEnable(jsBody);
+        const std::string strKey = requireLineageIdempotencyKey(ctxRequest);
+        respond(ctxRequest, m_upEngine->lineageEnableReportBlobGate(strUserId, strSession,
+                                                                    jsBody, strKey));
+        return true;
+    }
+    if (strRoute == "POST /v1/admin/lineage/report-blob-retire-gate/enable") {
+        const Json jsBody = ctxRequest.parseBodyJson("report Blob retire gate 激活请求体");
+        validateLineageReportBlobRetireGateEnable(jsBody);
+        const std::string strKey = requireLineageIdempotencyKey(ctxRequest);
+        respond(ctxRequest,
+                m_upEngine->lineageEnableReportBlobRetireGate(strUserId, strSession,
+                                                              jsBody, strKey));
         return true;
     }
     if (strRoute == "POST /v1/admin/lineage/rebuilds") {

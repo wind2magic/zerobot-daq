@@ -93,7 +93,7 @@ std::string configJson(const AiProjectConfigSnapshot &config) {
     const std::string strEndpointClass =
         config.m_strBaseUrl == kOpenAiNamedBaseUrl ? kOpenAiEndpointClassNamedSynthetic
                                                    : kOpenAiEndpointClassOfficial;
-    const Json js = {
+    Json js = {
         {"schema", "sp_ai_openai_config_v1"},
         {"revision", config.m_u64Revision},
         {"base_url", config.m_strBaseUrl},
@@ -106,6 +106,12 @@ std::string configJson(const AiProjectConfigSnapshot &config) {
         {"output_mode", config.m_strOutputMode},
         {"chat_token_field", config.m_strChatTokenField},
     };
+    if (config.m_optContextWindowTokens.has_value()) {
+        js["context_window_tokens"] = *config.m_optContextWindowTokens;
+    }
+    if (config.m_optMaxOutputWindowTokens.has_value()) {
+        js["max_output_window_tokens"] = *config.m_optMaxOutputWindowTokens;
+    }
     return canonicalJson(js);
 }
 
@@ -358,16 +364,26 @@ void testRecordStrict() {
     };
     reject([](Json &js) { js["extra"] = true; }, "记录解析：拒绝未知顶层键");
     reject([](Json &js) { js.erase("evidence"); }, "记录解析：拒绝缺失键");
-    reject([](Json &js) { js["labels"] = Json::array(); }, "记录解析：拒绝空标签");
+    // 标注白名单可为空：未提升 clip 标签以 note 表达。
+    {
+        Json jsEmptyLabels = parseJsonStrict(strEncoded, "activation");
+        jsEmptyLabels["labels"] = Json::array();
+        AiProjectActivationRecord scratch;
+        std::string strErr;
+        check(parseAiProjectActivationRecord(canonicalJson(jsEmptyLabels), kProject, scratch,
+                                             strErr) &&
+                  scratch.m_vLabels.empty(),
+              "记录解析：标注接受空标签白名单");
+    }
     reject([](Json &js) { js["labels"][0]["kind"] = "attribute"; },
            "记录解析：拒绝未知标签 kind");
     reject([](Json &js) { js["labels"][0]["extra"] = true; },
            "记录解析：拒绝标签未知键");
-    reject([](Json &js) { js["window"]["window_us"] = 5000001; },
-           "记录解析：拒绝超过 5 秒窗口");
+    reject([](Json &js) { js["window"]["window_us"] = 60000001; },
+           "记录解析：拒绝超过 60 秒标注窗口");
     reject([](Json &js) { js["window"]["max_calls_per_attempt"] = 2; },
            "记录解析：拒绝每次尝试多次调用");
-    reject([](Json &js) { js["window"]["max_output_tokens"] = 257; },
+    reject([](Json &js) { js["window"]["max_output_tokens"] = 4097; },
            "记录解析：拒绝超过输出 token 上限");
     reject([](Json &js) { js["window"]["max_output_tokens"] = 0; },
            "记录解析：拒绝零输出 token 预算");
@@ -404,6 +420,29 @@ void testRecordStrict() {
     reject([](Json &js) { js["evidence"]["base_url"] = kOpenAiCanonicalBaseUrl; },
            "记录解析：拒绝非 R4 证据端点");
 
+    AiProjectActivationRecord wide = record;
+    wide.m_window.m_u64WindowUs = 15949000;
+    check(!encodeAiProjectActivationRecord(wide).empty() &&
+              parseAiProjectActivationRecord(encodeAiProjectActivationRecord(wide),
+                                             kProject, decoded, strMessage) &&
+              decoded.m_window.m_u64WindowUs == 15949000,
+          "记录解析：15.949 秒标注窗口接受");
+    wide.m_window.m_u64WindowUs = kAiProjectActivationAnnotationMaxWindowUs;
+    check(!encodeAiProjectActivationRecord(wide).empty(),
+          "记录解析：恰好 60 秒标注窗口接受");
+    wide.m_window.m_u64WindowUs = kAiProjectActivationAnnotationMaxWindowUs + 1;
+    check(!validateAiProjectActivationRecord(wide, kProject, strMessage) &&
+              strMessage == "标注窗口必须为正且不超过 60 秒",
+          "记录校验：60 秒以上使用标注专用拒绝文案");
+    AiProjectActivationRecord qcShort = record;
+    qcShort.m_strProfileKind = kAiProjectActivationProfileKindQc;
+    qcShort.m_strProfileId = "profile-qc";
+    qcShort.m_vLabels.clear();
+    qcShort.m_window.m_u64WindowUs = 5000001;
+    check(!validateAiProjectActivationRecord(qcShort, kProject, strMessage,
+                                             AiProjectActivationPurpose::kQc),
+          "记录校验：QC 短窗仍以 5 秒为界");
+
     check(!parseAiProjectActivationRecord(std::string(17000u, 'x'), kProject, decoded,
                                           strMessage),
           "记录解析：超过字节上限拒绝");
@@ -415,7 +454,8 @@ void testRecordStrict() {
     check(encodeAiProjectActivationRecord(invalid).empty(), "记录编码：拒绝非法项目");
     invalid = record;
     invalid.m_vLabels.clear();
-    check(encodeAiProjectActivationRecord(invalid).empty(), "记录编码：拒绝空标签");
+    check(!encodeAiProjectActivationRecord(invalid).empty(),
+          "记录编码：标注接受空标签白名单");
     invalid = record;
     invalid.m_window.m_u64MaxCallsPerAttempt = 2;
     check(encodeAiProjectActivationRecord(invalid).empty(),
@@ -521,6 +561,60 @@ void testDurableReadAndCas() {
               "重开：记录与 revision 持久");
         expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), true,
                    kAiProjectActivationCodeAllowed, "重开：门禁仍放行");
+        meta.close();
+    }
+    std::filesystem::remove_all(pathRoot, ecRemove);
+}
+
+void testWideAnnotationWindowReplay() {
+    const auto pathRoot = makeRoot("wide-annotation");
+    std::error_code ecRemove;
+    std::filesystem::remove_all(pathRoot, ecRemove);
+    const AiProjectConfigSnapshot config = makeConfig();
+    const std::string strWideDigest = [] {
+        AiProjectActivationRecord record = makeActivation(makeConfig());
+        record.m_window.m_u64WindowUs = 15949000;
+        return aiProjectActivationPolicyDigest(record);
+    }();
+    {
+        MetaState meta(makeMetaConfig(pathRoot), "unit-activation-wide");
+        meta.open();
+        seedConfig(meta, config);
+        seedWorker(meta);
+        AiProjectActivationRecord wide = makeActivation(config);
+        wide.m_window.m_u64WindowUs = 15949000;
+        applyPlan(meta, planAiProjectActivationWrite(std::nullopt, wide, 0),
+                  "宽窗：首次写入 15.949 秒标注授权");
+        expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), true,
+                   kAiProjectActivationCodeAllowed, "宽窗：15.949 秒授权放行");
+        check(aiProjectActivationPolicyDigest(wide) == strWideDigest,
+              "宽窗：材料摘要包含批准窗口");
+        check(aiProjectActivationAnnotationWindowValid(wide, 0, 15949000, 15949000),
+              "宽窗：0..整集且不超过批准窗口接受");
+        check(!aiProjectActivationAnnotationWindowValid(wide, 0, 15949001, 15949000),
+              "宽窗：窗口超出集时长拒绝");
+        check(!aiProjectActivationAnnotationWindowValid(wide, 0, 16000000, 20000000),
+              "宽窗：窗口超过批准授权范围拒绝");
+        check(aiProjectActivationAnnotationWindowValid(wide, 1000000, 2000000, 15949000),
+              "宽窗：历史短窗仍按范围接受，不要求等于整集");
+        check(kAiProjectActivationAnnotationMaxWindowUs == 60000000ULL &&
+                  kAiProjectActivationMaxWindowUs == 5000000ULL,
+              "宽窗：标注 60 秒上限与 QC 5 秒上限分离");
+        meta.close();
+    }
+    {
+        MetaState meta(makeMetaConfig(pathRoot), "unit-activation-wide-replay");
+        meta.open();
+        const AiProjectActivationReadResult replayed =
+            readAiProjectActivation(meta, kProject);
+        check(replayed.m_eStatus == AiProjectActivationReadStatus::kOk &&
+                  replayed.m_record.m_window.m_u64WindowUs == 15949000 &&
+                  replayed.m_record.m_window.m_u64MaxOutputTokens == 4096,
+              "宽窗：重启后记录窗口与预算持久");
+        expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), true,
+                   kAiProjectActivationCodeAllowed, "宽窗：重启后门禁仍放行");
+        check(aiProjectActivationPolicyDigest(replayed.m_record) == strWideDigest,
+              "宽窗：重启后材料摘要逐字不变");
         meta.close();
     }
     std::filesystem::remove_all(pathRoot, ecRemove);
@@ -757,14 +851,14 @@ void testMaterialPolicyDigestAndDrift() {
               "同代际：标签顺序变化也需新代际");
 
         AiProjectActivationRecord overBudget = record;
-        overBudget.m_window.m_u64MaxOutputTokens = 257;
+        overBudget.m_window.m_u64MaxOutputTokens = 4097;
         check(encodeAiProjectActivationRecord(overBudget).empty(),
-              "输出预算：257 超过显式 256 上限");
+              "输出预算：4097 超过显式 4096 上限");
         AiProjectActivationRecord exactBudget = record;
         exactBudget.m_u64Revision = 2;
-        exactBudget.m_window.m_u64MaxOutputTokens = 256;
+        exactBudget.m_window.m_u64MaxOutputTokens = kAiProjectActivationMaxOutputTokens;
         check(planAiProjectActivationWrite(raw1, exactBudget, 1).m_bReady,
-              "输出预算：恰好 256 是显式上线限制而非试验结论");
+              "输出预算：恰好 4096 是显式上线限制而非试验结论");
 
         AiProjectActivationRecord refresh = record;
         refresh.m_u64Revision = 2;
@@ -921,7 +1015,34 @@ void testGateDriftAndEvidence() {
         seedConfig(meta, policyOfficial);
         expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), false,
                    kAiProjectActivationCodePolicyDrift, "门禁：端点策略漂移");
+
+        AiProjectConfigSnapshot budgetLow = makeConfig();
+        budgetLow.m_optMaxOutputWindowTokens = 1024;
+        budgetLow.m_strSha256 = aiProjectConfigDigest(budgetLow);
+        seedConfig(meta, budgetLow);
+        AiProjectActivationRecord overDeclaredBudget = makeActivation(budgetLow);
+        overDeclaredBudget.m_window.m_u64MaxOutputTokens = 4096;
+        putValue(meta, strActivationKey,
+                 encodeAiProjectActivationRecord(overDeclaredBudget),
+                 "门禁：预置超过配置声明输出预算的激活");
+        expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), false,
+                   kAiProjectActivationCodePolicyDrift,
+                   "门禁：单任务预算超过 max_output_window_tokens");
+        AiProjectConfigSnapshot budgetHigh = makeConfig();
+        budgetHigh.m_optMaxOutputWindowTokens = 4096;
+        budgetHigh.m_strSha256 = aiProjectConfigDigest(budgetHigh);
+        seedConfig(meta, budgetHigh);
+        AiProjectActivationRecord withinDeclaredBudget = makeActivation(budgetHigh);
+        withinDeclaredBudget.m_window.m_u64MaxOutputTokens = 4096;
+        putValue(meta, strActivationKey,
+                 encodeAiProjectActivationRecord(withinDeclaredBudget),
+                 "门禁：预置等于配置声明输出预算的激活");
+        expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), true,
+                   kAiProjectActivationCodeAllowed,
+                   "门禁：预算等于 max_output_window_tokens 放行");
         seedConfig(meta, config);
+        putValue(meta, strActivationKey, encodeAiProjectActivationRecord(record),
+                 "门禁：恢复基线配置与激活");
 
         removeKey(meta, strWorkerKey, "门禁：删除登记");
         expectGate(evaluateProjectAiActivation(meta, kProject, kNowMs), false,
@@ -1226,6 +1347,7 @@ int main() {
     testKeyAndConfig();
     testRecordStrict();
     testDurableReadAndCas();
+    testWideAnnotationWindowReplay();
     testRevocationAndListing();
     testMaterialPolicyDigestAndDrift();
     testGateDriftAndEvidence();

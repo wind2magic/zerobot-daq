@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "engine/command.h"
+#include "engine/engine_internal.h"
 #include "engine/lineage.h"
 #include "engine/lineage_auth.h"
 #include "engine/lineage_adapters.h"
@@ -2510,6 +2511,69 @@ void testLineageCommands(const fs::path &pathRoot) {
             strSessionDigest);
         check(traceBefore.m_nStatus == 404,
               "派生查询用例：早于事实登记水位不回溯提升");
+    }
+
+    // P2：存在的代次记录 active 非正或类型非法必须显式 503，不得依赖 Json::value 抛异常或默认。
+    {
+        sp::engine::MetaState &meta = engine.metaForTest();
+        const std::string strGenerationKey =
+            "lineage/generation/" + sp::engine::encodeSegment(strProject);
+        const std::optional<std::string> optGeneration =
+            meta.getGeneric(sp::engine::MetaState::cfMeta(), strGenerationKey);
+        if (!optGeneration.has_value()) {
+            // 历史项目没有 generation 行时使用 canonical 代 1。
+            check(meta.putGeneric(sp::engine::MetaState::cfMeta(), strGenerationKey,
+                                  sp::dumpJson(Json{{"project_id", strProject}, {"active", 1}})),
+                  "查询用例：登记默认 canonical 代");
+        }
+        check(engine.lineageQuery(strProject, "TRACE", Json{{"root", jsConversion["subject"]}},
+                                  strUserId, strSessionDigest).m_nStatus == 200,
+              "查询用例：现有代次记录可读");
+        for (const Json &jsBadActive : {Json("not-a-number"), Json(0)}) {
+            check(meta.putGeneric(sp::engine::MetaState::cfMeta(), strGenerationKey,
+                                  sp::dumpJson(Json{{"project_id", strProject},
+                                                    {"active", jsBadActive}})),
+                  "查询用例：写入非法 active 代次记录");
+            EngineResult badGeneration = engine.lineageQuery(
+                strProject, "TRACE", Json{{"root", jsConversion["subject"]}}, strUserId,
+                strSessionDigest);
+            check(badGeneration.m_nStatus == 503 &&
+                      badGeneration.m_jsBody["error"].value("code", "") ==
+                          "database_unavailable",
+                  "查询用例：当前代次记录 active 非法时显式 503");
+        }
+        check(optGeneration.has_value()
+                  ? meta.putGeneric(sp::engine::MetaState::cfMeta(), strGenerationKey,
+                                    *optGeneration)
+                  : meta.applyBatch({sp::engine::MetaState::rawDelete(
+                        sp::engine::MetaState::cfMeta(), strGenerationKey)}),
+              "查询用例：恢复测试前代次记录状态");
+    }
+
+    // P2：同一快照读不被快照后的写入撕裂；事实读取失败必须显式 503，不得退化为空事实集。
+    {
+        sp::engine::MetaState &meta = engine.metaForTest();
+        const std::string strCorruptFactKey =
+            "lineage/fact/" + sp::engine::encodeSegment(strProject) + "/" +
+            sp::engine::encodeSegment("corrupt-fact-p2") + "/" + std::string(64, '0');
+        sp::engine::MetaStateReadSnapshot snapshot = meta.beginReadSnapshot();
+        check(snapshot.valid(), "查询用例：一致读快照可用");
+        check(meta.putGeneric(sp::engine::MetaState::cfMeta(), strCorruptFactKey, "{not json"),
+              "查询用例：写入损坏事实记录");
+        sp::engine::lineage::LineageStore store(meta);
+        std::vector<Json> vSnapshotFacts;
+        check(store.listFacts(snapshot, strProject, vSnapshotFacts),
+              "查询用例：快照事实读取不受快照后写入影响");
+        std::vector<Json> vLiveFacts;
+        check(!store.listFacts(strProject, vLiveFacts),
+              "查询用例：实时事实读取显式报告损坏");
+        EngineResult corruptRead = engine.lineageQuery(
+            strProject, "TRACE", Json{{"root", jsConversion["subject"]}}, strUserId,
+            strSessionDigest);
+        check(corruptRead.m_nStatus == 503 &&
+                  corruptRead.m_jsBody["error"].value("code", "") == "database_unavailable",
+              "查询用例：损坏事实在一致读中显式 503");
+        snapshot = sp::engine::MetaStateReadSnapshot();
     }
 
     EngineResult disable = engine.lineageAdmin(false, 1, int64_t{1760000000002}, strUserId, strSessionDigest);
@@ -5054,6 +5118,1178 @@ void testLineageMaintenanceReclaim(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// 分阶段在线重建与并发 ingest 交错：prepare 后只处理一页，building 在途时登记新事实
+// （双写 active 与 building 代），追平剩余页后切换。再注入一次批写失败，验证 finish
+// 整批失败、active/building 保持可恢复；重试 finish 后原子切换，新事实仍可查询。
+void testLineageRebuildInterleavedIngest(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    const fs::path pathDb = pathRoot / "lineage-rebuild-interleaved";
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "重建交错用例：引擎启动");
+    waitEngineLeader(engine, "重建交错用例");
+    const std::string strProject = "11111111111111111111111111111111";
+    const std::string strUserId = "lineage-rebuild-admin";
+    const std::string strSession = std::string(64, 'c');
+    check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+          "重建交错用例：管理员会话就绪");
+    check(engine.lineageAdmin(true, 0, int64_t{1760000000000}, strUserId, strSession).m_nStatus ==
+              200,
+          "重建交错用例：启用血缘");
+
+    Json jsFirst = makeConversionFactWithLinks(1);
+    Json jsSecond = makeDerivedConversionFact(std::string(32, 'a'), sha('d'), false);
+    Json jsThird = makePackageFact();
+    std::string strError;
+    check(normalizeNativeFact(jsFirst, strError) && normalizeNativeFact(jsSecond, strError) &&
+              normalizeNativeFact(jsThird, strError),
+          "重建交错用例：事实规范化");
+    EngineResult ingested = engine.lineageIngest(strProject, {jsFirst, jsSecond});
+    check(ingested.m_nStatus == 200, "重建交错用例：登记初始两条事实");
+
+    const std::string strGenKey = "lineage/generation/" + encodeSegment(strProject);
+    const uint64_t u64ActiveBefore =
+        readMetaJsonForTest(engine, strGenKey).value("active", uint64_t{1});
+    check(u64ActiveBefore == 1, "重建交错用例：初始 active=1");
+
+    const std::string strRebuildId(32, '7');
+    const std::string strNow = "2026-12-07T00:00:00Z";
+    sp::Json jsPrepare = sp::parseJsonStrict(
+        applyLineageInternalForTest(
+            engine,
+            cmd::encodeLineageRebuildPhase(strProject, strRebuildId, "prepare", 0, 0, strNow),
+            strProject),
+        "prepare");
+    check(jsPrepare.value("ok", false),
+          "重建交错用例：prepare 成功：" + sp::dumpJson(jsPrepare));
+    const uint64_t u64Building = jsPrepare["response"].value("building", uint64_t{0});
+    check(u64Building == u64ActiveBefore + 1, "重建交错用例：building = active + 1");
+    sp::Json jsGenBuilding = readMetaJsonForTest(engine, strGenKey);
+    check(jsGenBuilding.value("active", uint64_t{0}) == u64ActiveBefore &&
+              jsGenBuilding.value("building", uint64_t{0}) == u64Building,
+          "重建交错用例：prepare 只置 building，不改 active");
+
+    // 只处理一页（batch=1）：两条初始事实中仅第一条进入 staging。
+    sp::Json jsProcess1 = sp::parseJsonStrict(
+        applyLineageInternalForTest(
+            engine,
+            cmd::encodeLineageRebuildPhase(strProject, strRebuildId, "process", 0, 1, strNow),
+            strProject),
+        "process page 1");
+    check(jsProcess1.value("ok", false),
+          "重建交错用例：首批 process 成功：" + sp::dumpJson(jsProcess1));
+    check(jsProcess1["response"].value("builder_cursor", uint64_t{0}) == 1,
+          "重建交错用例：首批只消费一页");
+    check(!jsProcess1["response"].value("builder_done", false),
+          "重建交错用例：仍有剩余页待处理");
+
+    // building 在途时登记第三条事实：必须同时写 canonical 与 building 代。
+    EngineResult thirdIngested = engine.lineageIngest(strProject, {jsThird});
+    check(thirdIngested.m_nStatus == 200,
+          "重建交错用例：building 在途时登记交错事实");
+    const std::string strThirdNodeId = nodeId(strProject, jsThird["subject"]);
+    const std::string strThirdStagingKey =
+        LineageStore::buildingEntityKey(strProject, u64Building, strThirdNodeId);
+    sp::Json jsThirdStaging = readMetaJsonForTest(engine, strThirdStagingKey);
+    check(!jsThirdStaging.empty() &&
+              jsThirdStaging.value("ref", Json::object()) == jsThird["subject"],
+          "重建交错用例：交错事实双写进 building 代");
+    const std::string strThirdCanonicalKey = LineageStore::entityKey(strProject, strThirdNodeId);
+    check(readMetaJsonForTest(engine, strThirdCanonicalKey)
+                  .value("generation", uint64_t{0}) == u64ActiveBefore,
+          "重建交错用例：交错事实同时写进当前 active 代");
+
+    // 追平剩余页：游标从首批末尾继续，直到 builder_done。
+    uint64_t u64Cursor = jsProcess1["response"].value("builder_cursor", uint64_t{0});
+    bool bBuilderDone = false;
+    for (int nStep = 0; nStep < 8 && !bBuilderDone; ++nStep) {
+        sp::Json jsPage = sp::parseJsonStrict(
+            applyLineageInternalForTest(
+                engine,
+                cmd::encodeLineageRebuildPhase(strProject, strRebuildId, "process", u64Cursor, 1,
+                                               strNow),
+                strProject),
+            "process remaining");
+        check(jsPage.value("ok", false),
+              "重建交错用例：剩余页 process 成功：" + sp::dumpJson(jsPage));
+        u64Cursor = jsPage["response"].value("builder_cursor", uint64_t{0});
+        bBuilderDone = jsPage["response"].value("builder_done", false);
+    }
+    check(bBuilderDone, "重建交错用例：剩余页追平");
+    check(u64Cursor == 3, "重建交错用例：三页（含交错事实）全部处理");
+    check(readMetaJsonForTest(engine, strThirdStagingKey).value("generation", uint64_t{0}) ==
+              u64Building,
+          "重建交错用例：追平页后交错事实 staging 代已刷新");
+
+    // 注入一次批写失败：finish 必须整批失败，不得半切换。
+    metaStateForTest(engine)->failNextBatchForTest();
+    sp::Json jsFinishFail = sp::parseJsonStrict(
+        applyLineageInternalForTest(
+            engine,
+            cmd::encodeLineageRebuildPhase(strProject, strRebuildId, "finish", 0, 0, strNow),
+            strProject),
+        "finish under injected failure");
+    check(!jsFinishFail.value("ok", true) &&
+              jsFinishFail.value("code", "") == "database_unavailable",
+          "重建交错用例：注入批写失败后 finish 失败：" + sp::dumpJson(jsFinishFail));
+    sp::Json jsGenFailed = readMetaJsonForTest(engine, strGenKey);
+    check(jsGenFailed.value("active", uint64_t{0}) == u64ActiveBefore &&
+              jsGenFailed.value("building", uint64_t{0}) == u64Building,
+          "重建交错用例：失败后 active 与 building 均保持原值");
+    sp::Json jsTaskFailed = readMetaJsonForTest(
+        engine, "lineage/maintenance/" + encodeSegment(strProject) + "/" + strRebuildId);
+    check(jsTaskFailed.value("state", "") == "RUNNING" &&
+              jsTaskFailed.value("building", uint64_t{0}) == u64Building,
+          "重建交错用例：失败后可恢复（任务仍 RUNNING 且持有 building）");
+    check(readMetaJsonForTest(engine, strThirdCanonicalKey).value("generation", uint64_t{0}) ==
+              u64ActiveBefore,
+          "重建交错用例：失败后 canonical 未混入 staging 代");
+
+    // 重试 finish：原子切换 active 并清空 building。
+    sp::Json jsFinish = sp::parseJsonStrict(
+        applyLineageInternalForTest(
+            engine,
+            cmd::encodeLineageRebuildPhase(strProject, strRebuildId, "finish", 0, 0, strNow),
+            strProject),
+        "finish retry");
+    check(jsFinish.value("ok", false),
+          "重建交错用例：重试 finish 成功：" + sp::dumpJson(jsFinish));
+    sp::Json jsGenFinal = readMetaJsonForTest(engine, strGenKey);
+    check(jsGenFinal.value("active", uint64_t{0}) == u64Building,
+          "重建交错用例：active 前进到 building 代");
+    const auto iterFinalBuilding = jsGenFinal.find("building");
+    check(iterFinalBuilding != jsGenFinal.end() && iterFinalBuilding->is_null(),
+          "重建交错用例：切换后 building 指针清空");
+    check(readMetaJsonForTest(engine, strThirdCanonicalKey).value("generation", uint64_t{0}) ==
+              u64Building,
+          "重建交错用例：切换后 canonical 使用新代");
+    check(readMetaJsonForTest(
+              engine, "lineage/maintenance/" + encodeSegment(strProject) + "/" + strRebuildId)
+                  .value("state", "") == "COMPLETE",
+          "重建交错用例：任务完成");
+
+    // 交错事实在切换后必须仍可查询/追踪。
+    EngineResult traceThird = engine.lineageQuery(
+        strProject, "TRACE", Json{{"root", jsThird["subject"]}}, strUserId, strSession);
+    check(traceThird.m_nStatus == 200,
+          "重建交错用例：切换后交错事实可追踪：" +
+              (traceThird.m_nStatus == 200 ? std::string("ok")
+                                           : sp::dumpJson(traceThird.m_jsBody)));
+    EngineResult traceFirst = engine.lineageQuery(
+        strProject, "TRACE", Json{{"root", jsFirst["subject"]}}, strUserId, strSession);
+    check(traceFirst.m_nStatus == 200, "重建交错用例：切换后初始事实仍可追踪");
+    engine.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 报告配额争用的原生回归：只走公开 engine/Raft 提案路径（lineageQuery /
+// lineagePurgeQuery），不以并发直接投喂 apply helper 代替真实提交。
+//
+// 两个到点：9999/10000。迟到请求在**预检之后、首次提交之前**被测试钩子停住，主线程
+// 随后完成另一份发布，把计数推到上限；迟到请求再继续提案，因此它只能由 apply 侧的
+// 配额裁决拒绝（429），而不是被预检提前挡下。若删掉 apply 串行裁决，迟到发布会成功落盘，
+// 可见报告数变成 10001，用例失败。
+//
+// 清理侧用两个不同幂等 key 并发清理同一报告：apply 串行只允许一个写墓碑并递减，
+// 另一个必须命中已清理状态；随后验证空出的名额能被重新准入。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 仅本用例使用的提交边界闸门（thread_local 只拦截目标线程，后台维护线程不受影响）。
+thread_local bool tlHoldAtNextCommit = false;
+
+struct CommitHoldGate {
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    bool m_bHeld = false;
+    bool m_bRelease = false;
+
+    void hold() {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_bHeld = true;
+        m_cv.notify_all();
+        m_cv.wait(lk, [this] { return m_bRelease; });
+    }
+    bool waitHeld(int nTimeoutMs) {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        return m_cv.wait_for(lk, std::chrono::milliseconds(nTimeoutMs),
+                             [this] { return m_bHeld; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_bRelease = true;
+        m_cv.notify_all();
+    }
+};
+
+uint64_t readReportQuotaForTest(sp::engine::DistributedEngine &engine,
+                                const std::string &strProject) {
+    return readMetaJsonForTest(engine, "lineage/quota/" +
+                                           sp::engine::encodeSegment(strProject))
+        .value("reports", uint64_t{0});
+}
+
+struct ReportVisibility {
+    uint64_t m_u64Total = 0;
+    uint64_t m_u64Visible = 0;
+};
+
+ReportVisibility scanReportVisibilityForTest(sp::engine::DistributedEngine &engine,
+                                             const std::string &strProject) {
+    ReportVisibility visibility;
+    const std::string strPrefix =
+        "lineage/query/" + sp::engine::encodeSegment(strProject) + "/";
+    for (const sp::engine::MetaState::RawEntry &entry :
+         engine.metaForTest().scanGenericWithKeys(sp::engine::MetaState::cfMeta(), strPrefix)) {
+        ++visibility.m_u64Total;
+        try {
+            if (!sp::parseJsonStrict(entry.m_strValue, "报告记录").value("purged", false)) {
+                ++visibility.m_u64Visible;
+            }
+        } catch (const std::exception &) {
+            // 损坏记录视为可见：让总量断言失败，绝不把读不懂的记录静默算作已清理。
+            ++visibility.m_u64Visible;
+        }
+    }
+    return visibility;
+}
+
+}  // namespace
+
+void testLineageReportQuotaContention(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    const fs::path pathDb = pathRoot / "lineage-report-quota-contention";
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    // 闸门先于引擎构造，保证引擎真正停止前钩子引用的对象一直有效；钩子在启动前安装，
+    // 避免与后台线程并发写同一个 std::function。
+    CommitHoldGate gate;
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    setBeforeVersionedProposeHookForTest(engine, [&gate] {
+        if (!tlHoldAtNextCommit) {
+            return;
+        }
+        tlHoldAtNextCommit = false;  // 只在首次提交停一次
+        gate.hold();
+    });
+    check(engine.start(), "配额争用用例：引擎启动");
+    waitEngineLeader(engine, "配额争用用例");
+    const std::string strProject = "44444444444444444444444444444444";
+    const std::string strUserId = "lineage-quota-admin";
+    const std::string strSession = std::string(64, 'd');
+    check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+          "配额争用用例：管理员会话就绪");
+    check(engine.lineageAdmin(true, 0, int64_t{1760000000000}, strUserId, strSession).m_nStatus ==
+              200,
+          "配额争用用例：启用血缘");
+
+    Json jsConversion = makeConversionFactWithLinks(1);
+    Json jsPackage = makePackageFact();
+    std::string strError;
+    check(normalizeNativeFact(jsConversion, strError) &&
+              normalizeNativeFact(jsPackage, strError),
+          "配额争用用例：事实规范化");
+    EngineResult ingested = engine.lineageIngest(strProject, {jsConversion, jsPackage});
+    check(ingested.m_nStatus == 200, "配额争用用例：登记事实");
+
+    // 预置 9999 条逻辑可见报告（fixture 直写，不经 apply helper），只差一份到上限。
+    const std::string strReportPrefix = "lineage/query/" + encodeSegment(strProject) + "/";
+    constexpr int kSeedReports = 9999;
+    bool bSeeded = true;
+    for (int nBase = 0; nBase < kSeedReports && bSeeded; nBase += 512) {
+        std::vector<std::pair<std::string, std::string>> vBatch;
+        const int nEnd = std::min(kSeedReports, nBase + 512);
+        for (int nIndex = nBase; nIndex < nEnd; ++nIndex) {
+            char szId[33] = {0};
+            std::snprintf(szId, sizeof(szId), "%032x", nIndex);
+            vBatch.emplace_back(
+                strReportPrefix + szId,
+                sp::dumpJson(sp::Json{{"schema_version", 1},
+                                      {"query_id", std::string(szId)},
+                                      {"revision", 1},
+                                      {"purged", false}}));
+        }
+        bSeeded = engine.metaForTest().putGenericBatch(MetaState::cfMeta(), vBatch);
+    }
+    check(bSeeded, "配额争用用例：预置 9999 条可见报告");
+    check(engine.metaForTest().putGeneric(
+              MetaState::cfMeta(), "lineage/quota/" + encodeSegment(strProject),
+              sp::dumpJson(sp::Json{{"reports", uint64_t{kSeedReports}},
+                                    {"active_imports", uint64_t{0}}})),
+          "配额争用用例：预置配额 9999");
+    check(readReportQuotaForTest(engine, strProject) == uint64_t{kSeedReports},
+          "配额争用用例：配额预置值生效");
+    const ReportVisibility beforeContend = scanReportVisibilityForTest(engine, strProject);
+    check(beforeContend.m_u64Total == uint64_t{kSeedReports} &&
+              beforeContend.m_u64Visible == uint64_t{kSeedReports},
+          "配额争用用例：预置可见报告数 9999");
+
+    // 迟到发布先在预检后停住；主线程完成另一份发布把计数推到 10000；迟到请求继续后
+    // 只能由 apply 侧拒绝。两条发布使用不同 root，报告内容必不相同。
+    EngineResult lateResult;
+    std::thread lateThread([&] {
+        tlHoldAtNextCommit = true;
+        lateResult = engine.lineageQuery(
+            strProject, "TRACE", sp::Json{{"root", jsPackage["subject"]}}, strUserId, strSession);
+        tlHoldAtNextCommit = false;
+    });
+    check(gate.waitHeld(30000), "配额争用用例：迟到发布已在预检后、提交前停住");
+    EngineResult earlyResult = engine.lineageQuery(
+        strProject, "TRACE", sp::Json{{"root", jsConversion["subject"]}}, strUserId, strSession);
+    gate.release();
+    lateThread.join();
+
+    check(earlyResult.m_nStatus == 200,
+          "配额争用用例：先到发布成功(" + std::to_string(earlyResult.m_nStatus) + ")");
+    check(lateResult.m_nStatus == 429,
+          "配额争用用例：后到发布返回 429(" + std::to_string(lateResult.m_nStatus) + ")");
+    check(lateResult.m_jsBody["error"].value("code", "") == "lineage_quota_exceeded",
+          "配额争用用例：后到发布命中配额错误码");
+    const std::string strWinnerId =
+        earlyResult.m_nStatus == 200 ? earlyResult.m_jsBody.value("query_id", std::string())
+                                     : std::string();
+    check(strWinnerId.size() == 32, "配额争用用例：成功发布报告编号合法");
+    check(readReportQuotaForTest(engine, strProject) == uint64_t{10000},
+          "配额争用用例：配额恰好到达上限一次");
+    const ReportVisibility afterPublish = scanReportVisibilityForTest(engine, strProject);
+    check(afterPublish.m_u64Total == uint64_t{10000} &&
+              afterPublish.m_u64Visible == uint64_t{10000},
+          "配额争用用例：无超限报告落盘（total=" +
+              std::to_string(afterPublish.m_u64Total) +
+              ", visible=" + std::to_string(afterPublish.m_u64Visible) + "）");
+    if (!strWinnerId.empty()) {
+        check(engine.lineageGetQuery(strProject, strWinnerId, 0, std::string()).m_nStatus == 200,
+              "配额争用用例：成功报告可读");
+    }
+
+    if (strWinnerId.size() == 32) {
+        // 两个调用方以不同幂等 key 并发清理同一报告：apply 串行，只允许一份递减。
+        std::atomic<bool> bPurgeGo{false};
+        EngineResult purgeOne;
+        EngineResult purgeTwo;
+        std::thread purgeThreadOne([&] {
+            while (!bPurgeGo.load()) {
+                std::this_thread::yield();
+            }
+            purgeOne = engine.lineagePurgeQuery(
+                strProject, strWinnerId,
+                sp::Json{{"expected_revision", 1}, {"reason", "并发清理一"}}, strUserId,
+                strSession, "purge-contend-one");
+        });
+        std::thread purgeThreadTwo([&] {
+            while (!bPurgeGo.load()) {
+                std::this_thread::yield();
+            }
+            purgeTwo = engine.lineagePurgeQuery(
+                strProject, strWinnerId,
+                sp::Json{{"expected_revision", 1}, {"reason", "并发清理二"}}, strUserId,
+                strSession, "purge-contend-two");
+        });
+        bPurgeGo.store(true);
+        purgeThreadOne.join();
+        purgeThreadTwo.join();
+
+        const bool bOneOk = purgeOne.m_nStatus == 200;
+        const bool bTwoOk = purgeTwo.m_nStatus == 200;
+        check(bOneOk != bTwoOk, "配额争用用例：不同 key 并发清理恰好一个成功");
+        const EngineResult &failedPurge = bOneOk ? purgeTwo : purgeOne;
+        check(failedPurge.m_nStatus == 409 &&
+                  failedPurge.m_jsBody["error"].value("code", "") == "invalid_state",
+              "配额争用用例：另一清理调用命中已清理状态");
+        check(readReportQuotaForTest(engine, strProject) == uint64_t{9999},
+              "配额争用用例：并发清理只递减一次");
+        const ReportVisibility afterPurge = scanReportVisibilityForTest(engine, strProject);
+        check(afterPurge.m_u64Total == uint64_t{10000} &&
+                  afterPurge.m_u64Visible == uint64_t{9999},
+              "配额争用用例：清理后可见数为 9999");
+        check(engine.lineageGetQuery(strProject, strWinnerId, 0, std::string()).m_nStatus == 410,
+              "配额争用用例：被清理报告不可见");
+
+        // 空出一个名额后必须可重新准入：新报告成功，可见数回到上限。
+        EngineResult readmitted = engine.lineageQuery(
+            strProject, "TRACE", sp::Json{{"root", jsPackage["subject"]}}, strUserId, strSession);
+        check(readmitted.m_nStatus == 200,
+              "配额争用用例：清理后重新准入成功(" + std::to_string(readmitted.m_nStatus) + ")");
+        check(readReportQuotaForTest(engine, strProject) == uint64_t{10000},
+              "配额争用用例：重新准入后配额回到上限");
+        const ReportVisibility afterReadmit = scanReportVisibilityForTest(engine, strProject);
+        check(afterReadmit.m_u64Total == uint64_t{10001} &&
+                  afterReadmit.m_u64Visible == uint64_t{10000},
+              "配额争用用例：重新准入后可见数仍等于上限");
+        check(engine.lineageGetQuery(strProject, strWinnerId, 0, std::string()).m_nStatus == 410,
+              "配额争用用例：重新准入不复活已清理报告");
+    }
+    engine.stop();
+    setBeforeVersionedProposeHookForTest(engine, {});
+}
+
+// CV45：一次性激活的失败/成功/重放与生产者门控。全部直接投喂 apply，验证：
+// - 失败激活不留下 marker、回执或 CV45 水位；
+// - 成功激活把 marker+回执+水位 45 同批落盘；
+// - 同索引重放不重复推进 revision/水位；
+// - 旧 lineage_admin 可关闭 enabled 但不得清除 marker；
+// - marker 激活后旧 CV 发布在读取包之前即被拒绝；marker 缺失时 CV45 发布被拒绝；
+// - 无关 op / 旧 lineage_admin 带 cv45 必须 halt。
+void testCv45AtomicOutboxGate(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+
+    const std::string strProject = "22222222222222222222222222222222";
+    const std::string strUserId = "cv45-test-admin";
+    const std::string strSession = std::string(64, 'c');
+    const std::string strFeatureKey = "lineage/feature";
+
+    auto fnActivationCommand = [&](uint64_t u64Expected, const std::string &strKey,
+                                   const std::string &strFp) {
+        return sp::Json{
+            {"op", cmd::kLineageAtomicOutboxActivateV1},
+            {"cv", cmd::kAtomicOutboxCommandVersion},
+            {"enabled", true},
+            {"expected_revision", u64Expected},
+            {"atomic_outbox", true},
+            {"updated_at", "2026-12-07T00:00:00Z"},
+            {"now_ms", int64_t{1765000000000}},
+            {"lineage_idempotency",
+             sp::Json{{"tenant", "lineage"}, {"key", strKey}, {"fingerprint", strFp}}},
+            {"idempotency_tenant", "admin"},
+            {"idempotency_key", strKey},
+            {"idempotency_fingerprint", strFp}};
+    };
+
+    // ---- 失败激活：CAS 不匹配，不留下任何持久证据 ----------------
+    {
+        const fs::path pathDb = pathRoot / "cv45-activation-fail";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv45 失败激活：引擎启动");
+        waitEngineLeader(engine, "cv45 失败激活");
+        check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+              "cv45 失败激活：管理员会话就绪");
+        MetaState *pMeta = metaStateForTest(engine);
+        const uint64_t u64Before = pMeta->maxCommandVersion();
+        const sp::Json jsCmd = fnActivationCommand(5, "cv45-fail", "fp-fail");
+        const std::string strResult = applyLineageUserAtIndexForTest(
+            engine, sp::dumpJson(jsCmd), strProject, strUserId, strSession, "admin", 7101);
+        const sp::Json jsResult = sp::parseJsonStrict(strResult, "cv45 fail result");
+        check(!jsResult.value("ok", true), "cv45 失败激活：CAS 不匹配返回业务失败");
+        check(jsResult.value("code", std::string()) == "lineage_revision_conflict",
+              "cv45 失败激活：返回 revision conflict");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 失败激活：不推进命令版本水位");
+        check(!pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey).has_value(),
+              "cv45 失败激活：不写功能记录");
+        check(!pMeta->getGeneric(MetaState::cfIdempotency(),
+                                 keyIdempotency("admin", "cv45-fail")).has_value(),
+              "cv45 失败激活：不写幂等回执");
+
+        // 缺少复制态幂等身份：gateway 的 key 不能替代 apply 校验，拒绝且不写任何状态。
+        sp::Json jsNoIdem = fnActivationCommand(0, "cv45-no-idem", "fp-no-idem");
+        jsNoIdem.erase("idempotency_tenant");
+        jsNoIdem.erase("idempotency_key");
+        jsNoIdem.erase("idempotency_fingerprint");
+        const sp::Json jsNoIdemResult = sp::parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, sp::dumpJson(jsNoIdem), strProject,
+                                           strUserId, strSession, "admin", 7102),
+            "cv45 no idem");
+        check(!jsNoIdemResult.value("ok", true) &&
+                  jsNoIdemResult.value("code", std::string()) == "invalid_request",
+              "cv45 失败激活：缺少幂等身份被拒绝");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 失败激活：缺少幂等身份不推进水位");
+        check(!pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey).has_value(),
+              "cv45 失败激活：缺少幂等身份不写 marker");
+
+        // 回执原始字节损坏：必须 storage_failure，不能当作缺省后重新激活。
+        check(pMeta->putGeneric(MetaState::cfIdempotency(),
+                                keyIdempotency("admin", "cv45-corrupt"), "{bad json"),
+              "cv45 失败激活：损坏回执种子写入");
+        const sp::Json jsCorrupt = fnActivationCommand(0, "cv45-corrupt", "fp-corrupt");
+        const sp::Json jsCorruptResult = sp::parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, sp::dumpJson(jsCorrupt), strProject,
+                                           strUserId, strSession, "admin", 7103),
+            "cv45 corrupt receipt");
+        check(jsCorruptResult.value("storage_failure", false),
+              "cv45 失败激活：损坏回执返回 storage_failure");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 失败激活：损坏回执不推进水位");
+        check(!pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey).has_value(),
+              "cv45 失败激活：损坏回执不写 marker");
+
+        // 合法 JSON 但 response 不满足严格激活回执形状：marker 非 true / revision 非正数。
+        auto fnSeedReceipt = [&](const std::string &strKey) {
+            return pMeta->putGeneric(
+                MetaState::cfIdempotency(), keyIdempotency("admin", strKey),
+                sp::dumpJson(sp::Json{
+                    {"status", 200},
+                    {"fingerprint", "fp-" + strKey},
+                    {"tenant", "admin"},
+                    {"key", strKey},
+                    {"response", sp::Json{{"atomic_outbox", false},
+                                          {"enabled", true},
+                                          {"revision", uint64_t{1}}}}}));
+        };
+        check(fnSeedReceipt("cv45-bad-marker"), "cv45 失败激活：坏 marker 回执种子写入");
+        const sp::Json jsBadMarker = fnActivationCommand(0, "cv45-bad-marker",
+                                                         "fp-cv45-bad-marker");
+        const sp::Json jsBadMarkerResult = sp::parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, sp::dumpJson(jsBadMarker), strProject,
+                                           strUserId, strSession, "admin", 7104),
+            "cv45 bad marker receipt");
+        check(jsBadMarkerResult.value("storage_failure", false),
+              "cv45 失败激活：回执 marker 非 true 返回 storage_failure");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 失败激活：坏 marker 回执不推进水位");
+
+        auto fnSeedBadRevision = [&]() {
+            return pMeta->putGeneric(
+                MetaState::cfIdempotency(), keyIdempotency("admin", "cv45-bad-rev"),
+                sp::dumpJson(sp::Json{
+                    {"status", 200},
+                    {"fingerprint", "fp-cv45-bad-rev"},
+                    {"tenant", "admin"},
+                    {"key", "cv45-bad-rev"},
+                    {"response", sp::Json{{"atomic_outbox", true},
+                                          {"enabled", true},
+                                          {"revision", uint64_t{0}}}}}));
+        };
+        check(fnSeedBadRevision(), "cv45 失败激活：坏 revision 回执种子写入");
+        const sp::Json jsBadRev = fnActivationCommand(0, "cv45-bad-rev", "fp-cv45-bad-rev");
+        const sp::Json jsBadRevResult = sp::parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, sp::dumpJson(jsBadRev), strProject,
+                                           strUserId, strSession, "admin", 7105),
+            "cv45 bad revision receipt");
+        check(jsBadRevResult.value("storage_failure", false),
+              "cv45 失败激活：回执 revision 非正数返回 storage_failure");
+        check(!pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey).has_value(),
+              "cv45 失败激活：坏 revision 回执不写 marker");
+        engine.stop();
+    }
+
+    // ---- 成功激活、同索引重放、旧开关不得清除 marker ----------------
+    {
+        const fs::path pathDb = pathRoot / "cv45-activation-ok";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv45 成功激活：引擎启动");
+        waitEngineLeader(engine, "cv45 成功激活");
+        check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+              "cv45 成功激活：管理员会话就绪");
+        MetaState *pMeta = metaStateForTest(engine);
+        const sp::Json jsCmd = fnActivationCommand(0, "cv45-ok", "fp-ok");
+        const std::string strResult = applyLineageUserAtIndexForTest(
+            engine, sp::dumpJson(jsCmd), strProject, strUserId, strSession, "admin", 7201);
+        const sp::Json jsResult = sp::parseJsonStrict(strResult, "cv45 ok result");
+        check(jsResult.value("ok", false), "cv45 成功激活：apply 成功");
+        check(jsResult.value("response", sp::Json::object()).value("revision", uint64_t{0}) == 1,
+              "cv45 成功激活：revision=1");
+        check(pMeta->maxCommandVersion() == cmd::kAtomicOutboxCommandVersion,
+              "cv45 成功激活：水位=45");
+        const auto optFeature = pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey);
+        check(optFeature.has_value(), "cv45 成功激活：功能记录落盘");
+        if (optFeature.has_value()) {
+            const sp::Json jsFeature = sp::parseJsonStrict(*optFeature, "cv45 feature");
+            check(jsFeature.value("atomic_outbox", false),
+                  "cv45 成功激活：atomic_outbox=true");
+            check(jsFeature.value("enabled", false), "cv45 成功激活：enabled=true");
+            check(jsFeature.value("revision", uint64_t{0}) == 1,
+                  "cv45 成功激活：记录 revision=1");
+        }
+        check(pMeta->getGeneric(MetaState::cfIdempotency(),
+                                keyIdempotency("admin", "cv45-ok")).has_value(),
+              "cv45 成功激活：幂等回执同批落盘");
+        EngineResult capability = engine.lineageCapability(strProject);
+        check(capability.m_nStatus == 200 &&
+                  capability.m_jsBody.value("atomic_outbox", false),
+              "cv45 成功激活：能力上报 marker");
+
+        // 同索引重放：返回原结果，不重复推进 revision/水位。
+        const std::string strReplay = applyLineageUserAtIndexForTest(
+            engine, sp::dumpJson(jsCmd), strProject, strUserId, strSession, "admin", 7201);
+        const sp::Json jsReplay = sp::parseJsonStrict(strReplay, "cv45 replay");
+        check(jsReplay.value("ok", false), "cv45 重放：成功");
+        check(jsReplay.value("response", sp::Json::object()).value("revision", uint64_t{0}) == 1,
+              "cv45 重放：返回原 revision/body");
+        check(pMeta->maxCommandVersion() == cmd::kAtomicOutboxCommandVersion,
+              "cv45 重放：水位仍为 45");
+        const auto optFeatureReplay = pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey);
+        check(optFeatureReplay.has_value() &&
+                  sp::parseJsonStrict(*optFeatureReplay, "cv45 replay feature")
+                          .value("revision", uint64_t{0}) == 1,
+              "cv45 重放：revision 仍为 1");
+
+        // 旧 lineage_admin 关闭 enabled：保留 marker，revision 前进。
+        const sp::Json jsOld = {
+            {"op", cmd::kLineageAdmin},
+            {"enabled", false},
+            {"expected_revision", uint64_t{1}},
+            {"updated_at", "2026-12-07T00:00:01Z"},
+            {"now_ms", int64_t{1765000000001}}};
+        const std::string strOld = applyLineageUserAtIndexForTest(
+            engine, sp::dumpJson(jsOld), strProject, strUserId, strSession, "admin", 7202);
+        check(sp::parseJsonStrict(strOld, "cv45 old admin").value("ok", false),
+              "cv45 旧开关：apply 成功");
+        const auto optFeatureOld = pMeta->getGeneric(MetaState::cfMeta(), strFeatureKey);
+        check(optFeatureOld.has_value(), "cv45 旧开关：功能记录仍存在");
+        if (optFeatureOld.has_value()) {
+            const sp::Json jsFeature = sp::parseJsonStrict(*optFeatureOld, "cv45 old feature");
+            check(!jsFeature.value("enabled", true), "cv45 旧开关：enabled=false");
+            check(jsFeature.value("atomic_outbox", false),
+                  "cv45 旧开关：不得清除 atomic_outbox");
+            check(jsFeature.value("revision", uint64_t{0}) == 2,
+                  "cv45 旧开关：revision 前进到 2");
+        }
+
+        // marker 激活后旧 CV 发布必须在读取包之前被拒绝，且不推进水位。
+        const sp::Json jsOldPublish = {
+            {"op", cmd::kPublishVersionV3},
+            {"cv", uint64_t{6}},
+            {"project_id", strProject},
+            {"package_id", std::string(32, 'a')},
+            {"version", 1},
+            {"manifest_digest", std::string(64, 'b')},
+            {"version_json", "{}"},
+            {"package_json", "{}"},
+            {"idempotency_key", "old-publish"}};
+        const std::string strOldPublish =
+            applyCommandForTest(engine, sp::dumpJson(jsOldPublish), 7203);
+        const sp::Json jsOldPublishResult =
+            sp::parseJsonStrict(strOldPublish, "cv45 old publish");
+        check(!jsOldPublishResult.value("ok", true) &&
+                  jsOldPublishResult.value("code", std::string()) ==
+                      "lineage_atomic_outbox_required",
+              "cv45 生产者：marker 激活后旧 CV 发布被拒绝");
+        check(pMeta->maxCommandVersion() == cmd::kAtomicOutboxCommandVersion,
+              "cv45 生产者：旧 CV 拒绝不改变水位");
+        engine.stop();
+    }
+
+    // ---- marker+enabled：发布 outbox 必须恰好一个、身份与事实摘要一致 ----
+    {
+        const fs::path pathDb = pathRoot / "cv45-publish-outbox";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv45 发布 outbox：引擎启动");
+        waitEngineLeader(engine, "cv45 发布 outbox");
+        check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+              "cv45 发布 outbox：管理员会话就绪");
+        MetaState *pMeta = metaStateForTest(engine);
+        const sp::Json jsActivate = fnActivationCommand(0, "cv45-publish-activate", "fp-pub");
+        const sp::Json jsActivateResult = sp::parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, sp::dumpJson(jsActivate), strProject,
+                                           strUserId, strSession, "admin", 7401),
+            "cv45 publish activation");
+        check(jsActivateResult.value("ok", false),
+              "cv45 发布 outbox：激活成功");
+
+        const std::string strPkg = std::string(32, 'd');
+        PackageStore package;
+        package.m_strPackageId = strPkg;
+        package.m_strProjectId = strProject;
+        package.m_u64NextVersion = 2;
+        package.m_u64LatestVersion = 0;
+        package.m_strCreatedAt = "2026-12-07T00:00:00Z";
+        pMeta->putPackageMeta(strPkg, packageToJson(package));
+        const sp::Json jsManifest = {
+            {"entries", sp::Json::array({{{"path", "raw/data.bin"},
+                                          {"sha256", std::string(64, 'e')},
+                                          {"role", "raw"}}})}};
+        const std::string strManifestDigest =
+            sp::sha256Hex(sp::canonicalJson(jsManifest));
+        VersionStore version;
+        version.m_strPackageId = strPkg;
+        version.m_u64Version = 1;
+        version.m_u64ExpectedParent = 0;
+        version.m_strState = "DRAFT";
+        version.m_strNote = "unit";
+        version.m_optManifest = jsManifest;
+        version.m_strManifestDigest = strManifestDigest;
+        version.m_strCreatedAt = "2026-12-07T00:00:00Z";
+        pMeta->putPackageVersion(strPkg, 1, sp::dumpJson(versionToJson(version, 0)));
+        VersionStore hinted = version;
+        hinted.m_strPublishedAt = "2026-12-07T00:00:01Z";
+        const std::string strVersionJson = sp::dumpJson(versionToJson(hinted, 0));
+        const std::string strPackageJson = packageToJson(package);
+        const sp::Json jsIdentity = {{"package_id", strPkg},
+                                     {"version", uint64_t{1}},
+                                     {"manifest_digest", strManifestDigest}};
+        lineage::AdapterContext lineageCtx;
+        sp::Json jsFact;
+        std::string strFactError;
+        check(lineage::projectPlatformPackage(jsIdentity, jsManifest, lineageCtx, jsFact,
+                                              strFactError),
+              "cv45 发布 outbox：测试平台包事实生成");
+        const std::string strExpectedOutbox =
+            sp::sha256Hex(sp::canonicalJson(jsFact)).substr(0, 32);
+
+        auto fnPublish = [&](const sp::Json &jsOutbox) {
+            return sp::Json{{"op", cmd::kPublishVersionV3},
+                            {"cv", cmd::kAtomicOutboxCommandVersion},
+                            {"project_id", strProject},
+                            {"package_id", strPkg},
+                            {"version", 1},
+                            {"manifest_digest", strManifestDigest},
+                            {"version_json", strVersionJson},
+                            {"package_json", strPackageJson},
+                            {"idempotency_key", "cv45-publish"},
+                            {"lineage_outbox", jsOutbox}};
+        };
+        const uint64_t u64Watermark = pMeta->maxCommandVersion();
+
+        const sp::Json jsMissing = sp::parseJsonStrict(
+            applyCommandForTest(engine, sp::dumpJson(fnPublish(sp::Json::array())), 7402),
+            "cv45 publish missing outbox");
+        check(!jsMissing.value("ok", true) &&
+                  jsMissing.value("code", std::string()) == "lineage_projection_required",
+              "cv45 发布 outbox：缺失事实被拒绝");
+        check(pMeta->maxCommandVersion() == u64Watermark,
+              "cv45 发布 outbox：缺失事实不推进水位");
+
+        const sp::Json jsBadId = sp::parseJsonStrict(
+            applyCommandForTest(
+                engine,
+                sp::dumpJson(fnPublish(sp::Json::array(
+                    {{{"outbox_id", std::string(32, '0')},
+                      {"fact", jsFact},
+                      {"created_at", "2026-12-07T00:00:02Z"}}}))),
+                7403),
+            "cv45 publish bad id");
+        check(!jsBadId.value("ok", true) &&
+                  jsBadId.value("code", std::string()) == "lineage_projection_required",
+              "cv45 发布 outbox：outbox_id 与事实摘要不一致被拒绝");
+        check(pMeta->maxCommandVersion() == u64Watermark,
+              "cv45 发布 outbox：伪造 id 不推进水位");
+
+        // 同包/版本但不同 Manifest 摘要：即使 outbox_id 与事实自洽也必须拒绝。
+        sp::Json jsBadDigest = jsFact;
+        jsBadDigest["subject"]["digest"] = std::string(64, 'f');
+        const std::string strBadDigestOutbox =
+            sp::sha256Hex(sp::canonicalJson(jsBadDigest)).substr(0, 32);
+        const sp::Json jsDigestMismatch = sp::parseJsonStrict(
+            applyCommandForTest(
+                engine,
+                sp::dumpJson(fnPublish(sp::Json::array(
+                    {{{"outbox_id", strBadDigestOutbox},
+                      {"fact", jsBadDigest},
+                      {"created_at", "2026-12-07T00:00:02Z"}}}))),
+                7405),
+            "cv45 publish digest mismatch");
+        check(!jsDigestMismatch.value("ok", true) &&
+                  jsDigestMismatch.value("code", std::string()) ==
+                      "lineage_projection_required",
+              "cv45 发布 outbox：Manifest 摘要不匹配被拒绝");
+        check(pMeta->maxCommandVersion() == u64Watermark,
+              "cv45 发布 outbox：摘要不匹配不推进水位");
+
+        const sp::Json jsValid = sp::parseJsonStrict(
+            applyCommandForTest(
+                engine,
+                sp::dumpJson(fnPublish(sp::Json::array(
+                    {{{"outbox_id", strExpectedOutbox},
+                      {"fact", jsFact},
+                      {"created_at", "2026-12-07T00:00:03Z"}}}))),
+                7404),
+            "cv45 publish valid");
+        check(jsValid.value("ok", false),
+              "cv45 发布 outbox：合法事实路径成功");
+        check(pMeta->getGeneric(MetaState::cfMeta(),
+                                "lineage/outbox/" + encodeSegment(strProject) + "/" +
+                                    strExpectedOutbox)
+                  .has_value(),
+              "cv45 发布 outbox：事实按已验证身份落盘");
+        check(pMeta->maxCommandVersion() == u64Watermark,
+              "cv45 发布 outbox：生产者成功不另行提升水位");
+        engine.stop();
+    }
+
+    // ---- marker 缺失时 CV45 发布拒绝；无关 op/旧 lineage_admin 带 CV45 halt ----
+    {
+        const fs::path pathDb = pathRoot / "cv45-producer-missing-marker";
+        fs::remove_all(pathDb);
+        sp::Config config = makeEngineConfig(pathDb);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv45 生产者缺 marker：引擎启动");
+        waitEngineLeader(engine, "cv45 生产者缺 marker");
+        MetaState *pMeta = metaStateForTest(engine);
+        const uint64_t u64Before = pMeta->maxCommandVersion();
+        const sp::Json jsPublish = {
+            {"op", cmd::kPublishVersionV3},
+            {"cv", cmd::kAtomicOutboxCommandVersion},
+            {"project_id", strProject},
+            {"package_id", std::string(32, 'a')},
+            {"version", 1},
+            {"manifest_digest", std::string(64, 'b')},
+            {"version_json", "{}"},
+            {"package_json", "{}"},
+            {"idempotency_key", "cv45-missing-marker"}};
+        const sp::Json jsPublishResult = sp::parseJsonStrict(
+            applyCommandForTest(engine, sp::dumpJson(jsPublish), 7301), "cv45 publish");
+        check(!jsPublishResult.value("ok", true) &&
+                  jsPublishResult.value("code", std::string()) ==
+                      "lineage_atomic_outbox_required",
+              "cv45 生产者：marker 缺失时拒绝 CV45 发布");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 生产者：拒绝不推进水位");
+
+        const std::string strUnrelated = applyCommandForTest(
+            engine,
+            R"({"op":"put_node","node_id":"n","endpoint":"e","state":"ACTIVE","voter":1,"cv":45})",
+            7302);
+        check(strUnrelated.find("apply_halted") != std::string::npos,
+              "cv45 版本：无关 op 带 45 必须 halt");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 版本：halt 不推进水位");
+
+        const std::string strOldAdminCv45 = applyCommandForTest(
+            engine,
+            R"({"op":"lineage_admin","enabled":true,"expected_revision":0,"cv":45})",
+            7303);
+        check(strOldAdminCv45.find("apply_halted") != std::string::npos,
+              "cv45 版本：旧 lineage_admin 带 45 必须 halt");
+        check(pMeta->maxCommandVersion() == u64Before,
+              "cv45 版本：旧 op halt 不推进水位");
+        engine.stop();
+    }
+}
+
+
+void testCv47PurgeGuardAndMapping(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    using namespace sp::engine::lineage;
+    const fs::path pathDb = pathRoot / "lineage-cv47-purge-guard";
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv47 purge guard: engine start");
+    waitEngineLeader(engine, "cv47 purge guard");
+    const std::string strProject = "33333333333333333333333333333333";
+    const std::string strUserId = "lineage-cv47-admin";
+    const std::string strSession = std::string(64, 'd');
+    check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+          "cv47 purge guard: admin session");
+    check(engine.lineageAdmin(true, 0, int64_t{1760000000000}, strUserId, strSession).m_nStatus ==
+              200,
+          "cv47 purge guard: enable lineage");
+    MetaState &meta = engine.metaForTest();
+    check(meta.putGeneric(MetaState::cfMeta(), "feature/report_blob_gate",
+                          sp::dumpJson(sp::Json{{"enabled", true}})),
+          "cv47 purge guard: seed gate");
+
+    const std::string strQueryA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string strQueryB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string strQueryMissing = "cccccccccccccccccccccccccccccccc";
+    const std::string strSha = std::string(64, 'e');
+    const auto fnReportKey = [&](const std::string &strQuery) {
+        return "lineage/query/" + encodeSegment(strProject) + "/" + strQuery;
+    };
+    const auto fnSeedReport = [&](const std::string &strQuery, uint64_t u64Revision,
+                                  bool bPurged) {
+        return meta.putGeneric(
+            MetaState::cfMeta(), fnReportKey(strQuery),
+            sp::dumpJson(sp::Json{{"schema_version", 2},
+                                  {"query_id", strQuery},
+                                  {"revision", u64Revision},
+                                  {"report_sha256", strSha},
+                                  {"observed_at", "2026-12-07T00:00:00Z"},
+                                  {"purged", bPurged}}));
+    };
+    const auto fnQuotaKey = "lineage/quota/" + encodeSegment(strProject);
+    const auto fnMarkerKey = "lineage/quota_reconcile/" + encodeSegment(strProject);
+    check(fnSeedReport(strQueryA, 1, false) && fnSeedReport(strQueryB, 2, false),
+          "cv47 purge guard: seed reports");
+    check(meta.putGeneric(MetaState::cfMeta(), fnQuotaKey,
+                          sp::dumpJson(sp::Json{{"reports", 5}})),
+          "cv47 purge guard: seed quota");
+    const auto fnQuota = [&]() {
+        return readMetaJsonForTest(engine, fnQuotaKey).value("reports", uint64_t{0});
+    };
+
+    // PUBLISH guard is before any placement/fence/planner work.
+    check(meta.putGeneric(MetaState::cfMeta(), fnMarkerKey,
+                          sp::dumpJson(sp::Json{{"state", "IN_PROGRESS"}})),
+          "cv47 purge guard: seed reconcile marker");
+    sp::Json jsPublishCommand = sp::parseJsonStrict(
+        cmd::encodeLineageReportBlobPublish(sp::Json{{"project_id", strProject},
+                                                     {"query_id", strQueryA}}),
+        "cv47 publish guard command");
+    sp::Json jsPublishGuard = sp::parseJsonStrict(
+        applyLineageUserForTest(engine, sp::dumpJson(jsPublishCommand), strProject,
+                                strUserId, strSession, "data.read"),
+        "cv47 publish guard result");
+    check(!jsPublishGuard.value("ok", false) &&
+              jsPublishGuard.value("code", std::string()) == "lineage_quota_reconciling",
+          "cv47 publish guard: reconciling -> 503 code");
+
+    // Purge guard via the public route + translate mapping.
+    EngineResult purgeBlocked = engine.lineagePurgeQuery(
+        strProject, strQueryA, sp::Json{{"expected_revision", 1}, {"reason", "guard"}},
+        strUserId, strSession, "cv47-purge-guard-1");
+    check(purgeBlocked.m_nStatus == 503 &&
+              purgeBlocked.m_jsBody["error"].value("code", "") ==
+                  "lineage_quota_reconciling",
+          "cv47 purge guard: reconciling -> 503");
+    check(fnQuota() == 5, "cv47 purge guard: no decrement during reconcile");
+
+    check(meta.putGeneric(MetaState::cfMeta(), fnMarkerKey,
+                          sp::dumpJson(sp::Json{{"state", "DONE"}})),
+          "cv47 purge guard: finish reconcile marker");
+    EngineResult purgeFirst = engine.lineagePurgeQuery(
+        strProject, strQueryA, sp::Json{{"expected_revision", 1}, {"reason", "guard"}},
+        strUserId, strSession, "cv47-purge-guard-1");
+    check(purgeFirst.m_nStatus == 200, "cv47 purge: first 200");
+    check(fnQuota() == 4, "cv47 purge: decremented once");
+    EngineResult purgeReplay = engine.lineagePurgeQuery(
+        strProject, strQueryA, sp::Json{{"expected_revision", 1}, {"reason", "guard"}},
+        strUserId, strSession, "cv47-purge-guard-1");
+    check(purgeReplay.m_nStatus == 200, "cv47 purge: same scoped key replay 200");
+    check(fnQuota() == 4, "cv47 purge: replay does not decrement");
+
+    EngineResult purgeOtherKey = engine.lineagePurgeQuery(
+        strProject, strQueryA, sp::Json{{"expected_revision", 1}, {"reason", "guard"}},
+        strUserId, strSession, "cv47-purge-guard-2");
+    check(purgeOtherKey.m_nStatus == 410 &&
+              purgeOtherKey.m_jsBody["error"].value("code", "") ==
+                  "lineage_query_purged",
+          "cv47 purge: different key after purge -> 410");
+    EngineResult purgeConflict = engine.lineagePurgeQuery(
+        strProject, strQueryB, sp::Json{{"expected_revision", 1}, {"reason", "guard"}},
+        strUserId, strSession, "cv47-purge-guard-3");
+    check(purgeConflict.m_nStatus == 409 &&
+              purgeConflict.m_jsBody["error"].value("code", "") ==
+                  "lineage_revision_conflict",
+          "cv47 purge: revision conflict -> 409");
+    EngineResult purgeMissing = engine.lineagePurgeQuery(
+        strProject, strQueryMissing,
+        sp::Json{{"expected_revision", 1}, {"reason", "guard"}}, strUserId, strSession,
+        "cv47-purge-guard-4");
+    check(purgeMissing.m_nStatus == 404 &&
+              purgeMissing.m_jsBody["error"].value("code", "") == "not_found",
+          "cv47 purge: missing report -> 404");
+    check(fnQuota() == 4, "cv47 purge: errors do not decrement");
+
+    engine.stop();
+}
+
+void testCv47ReadStorageFailureStopsLastApplied(const fs::path &pathRoot) {
+    using namespace sp;
+    using namespace sp::engine;
+    const fs::path pathDb = pathRoot / "lineage-cv47-read-storage-failure";
+    fs::remove_all(pathDb);
+    sp::Config config = makeEngineConfig(pathDb);
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv47 read failure: engine start");
+    waitEngineLeader(engine, "cv47 read failure");
+
+    const std::string strProject = "44444444444444444444444444444444";
+    const std::string strQuery = "55555555555555555555555555555555";
+    const std::string strBlob = "66666666666666666666666666666666";
+    const std::string strBody = R"({"query_id":")" + strQuery + R"(","nodes":[],"edges":[]})";
+    const std::string strSha = sha256Hex(strBody);
+    const std::string strChunk = strSha;
+    const std::string strUserId = "lineage-cv47-rf-admin";
+    const std::string strSession = std::string(64, 'e');
+    check(seedLineageAdminSessionForTest(engine, strProject, strUserId, strSession),
+          "cv47 read failure: admin session");
+    check(engine.lineageAdmin(true, 0, int64_t{1760000000000}, strUserId, strSession).m_nStatus ==
+              200,
+          "cv47 read failure: enable lineage");
+    MetaState &meta = engine.metaForTest();
+    check(meta.putGeneric(MetaState::cfMeta(), "feature/report_blob_gate",
+                          dumpJson(Json{{"enabled", true}})),
+          "cv47 read failure: seed gate");
+
+    Placement placement;
+    const uint32_t u32PgId = placement.pgForObject(strBlob);
+    const Json jsFenceFields = {
+        {"placement_epoch", uint64_t{0}},
+        {"placement_state", "IDLE"},
+        {"pg_id", uint64_t{u32PgId}},
+        {"target_replicas", Json::array({"node-1"})}};
+
+    const uint64_t u64IndexBase = raftAppliedIndexForTest(engine);
+    const auto fnCheckStorageFailureApply = [&](const std::string &strLabel,
+                                                const std::string &strFailPrefix,
+                                                const std::string &strEncodedCmd,
+                                                uint64_t u64Idx) {
+        const uint64_t u64MaxVerBefore = meta.maxCommandVersion();
+        meta.failNextReadForTest(strFailPrefix);
+        const Json jsRes = parseJsonStrict(
+            applyLineageUserAtIndexForTest(engine, strEncodedCmd, strProject, strUserId,
+                                           strSession, "data.manage", u64Idx),
+            strLabel);
+        check(!jsRes.value("ok", true) && jsRes.value("storage_failure", false),
+              strLabel + ": apply sets storage_failure=true, got=" + dumpJson(jsRes));
+        check(meta.maxCommandVersion() == u64MaxVerBefore,
+              strLabel + ": maxCommandVersion unchanged on storage failure");
+        check(!engine.applyHalted(), strLabel + ": storage failure does not set applyHalted");
+    };
+
+    // 1) STAGE
+    Json jsStage = jsFenceFields;
+    jsStage["project_id"] = strProject;
+    jsStage["query_id"] = strQuery;
+    jsStage["report_sha256"] = strSha;
+    jsStage["blob_id"] = strBlob;
+    jsStage["size_bytes"] = static_cast<uint64_t>(strBody.size());
+    jsStage["chunk_id"] = strChunk;
+    jsStage["chunk_length"] = static_cast<uint64_t>(strBody.size());
+    jsStage["observed_at"] = "2026-12-14T00:00:00Z";
+    jsStage["as_of_registration_seq"] = uint64_t{0};
+    jsStage["idempotency_tenant"] = "lineage_report_blob";
+    jsStage["idempotency_key"] = "cv47-rf-stage-1";
+    jsStage["idempotency_fingerprint"] = std::string(64, '1');
+    jsStage["idempotency_created_at_ms"] = int64_t{1760000000000};
+    const std::string strStageCmd = cmd::encodeLineageReportBlobStage(jsStage);
+
+    fnCheckStorageFailureApply("cv47 rf stage(stage-gen)", "lineage/report-blob/stage-gen/",
+                               strStageCmd, u64IndexBase + 100);
+    fnCheckStorageFailureApply("cv47 rf stage(reconcile)", "lineage/quota_reconcile/",
+                               cmd::encodeLineageReportBlobPurge(
+                                   {{"project_id", strProject},
+                                    {"query_id", strQuery},
+                                    {"expected_revision", 1},
+                                    {"purged_at", "2026-12-14T00:00:01Z"},
+                                    {"reason", "reconcile read fail"},
+                                    {"idempotency_tenant", "lineage_report_blob"},
+                                    {"idempotency_key", "cv47-rf-purge-reconcile"},
+                                    {"idempotency_fingerprint", std::string(64, '0')},
+                                    {"idempotency_created_at_ms", int64_t{1760000000000}}}),
+                               u64IndexBase + 101);
+
+    const Json jsStageOk = parseJsonStrict(
+        applyLineageUserAtIndexForTest(engine, strStageCmd, strProject, strUserId, strSession,
+                                       "data.manage", u64IndexBase + 102),
+        "cv47 stage ok");
+    check(jsStageOk.value("ok", false),
+          "cv47 rf stage: succeeds once readable: " + dumpJson(jsStageOk));
+    const Json jsStageResp = jsStageOk.value("response", Json::object());
+    const uint64_t u64StageGen = jsStageResp.value("stage_generation", uint64_t{0});
+    const uint64_t u64ChunkGen = jsStageResp.value("chunk_generation", uint64_t{0});
+    check(u64StageGen > 0 && u64ChunkGen > 0, "cv47 rf stage: allocations returned");
+
+    // 2) CHUNK-COMMIT
+    Json jsChunkCommit = jsFenceFields;
+    jsChunkCommit["project_id"] = strProject;
+    jsChunkCommit["blob_id"] = strBlob;
+    jsChunkCommit["chunk_id"] = strChunk;
+    jsChunkCommit["chunk_length"] = static_cast<uint64_t>(strBody.size());
+    jsChunkCommit["chunk_generation"] = u64ChunkGen;
+    jsChunkCommit["created_at_ms"] = int64_t{1760000000000};
+    jsChunkCommit["durable_replicas"] = Json::array({"node-1"});
+    jsChunkCommit["replica_proofs"] = Json::array(
+        {Json{{"node_id", "node-1"},
+              {"chunk_id", strChunk},
+              {"generation", u64ChunkGen},
+              {"length", static_cast<uint64_t>(strBody.size())},
+              {"durable", true},
+              {"bytes_verified", true}}});
+    const std::string strChunkCommitCmd =
+        cmd::encodeLineageReportBlobChunkCommit(jsChunkCommit);
+    fnCheckStorageFailureApply("cv47 rf chunk-commit(fence)", "lineage/report-blob/fence/",
+                               strChunkCommitCmd, u64IndexBase + 103);
+
+    const Json jsChunkCommitOk = parseJsonStrict(
+        applyLineageUserAtIndexForTest(engine, strChunkCommitCmd, strProject, strUserId,
+                                       strSession, "data.manage", u64IndexBase + 104),
+        "cv47 chunk-commit ok");
+    check(jsChunkCommitOk.value("ok", false),
+          "cv47 rf chunk-commit: succeeds once readable: " + dumpJson(jsChunkCommitOk));
+
+    // 3) PUBLISH
+    Json jsPublish = jsFenceFields;
+    jsPublish["project_id"] = strProject;
+    jsPublish["query_id"] = strQuery;
+    jsPublish["report_sha256"] = strSha;
+    jsPublish["blob_id"] = strBlob;
+    jsPublish["size_bytes"] = static_cast<uint64_t>(strBody.size());
+    jsPublish["stage_generation"] = u64StageGen;
+    jsPublish["chunk_id"] = strChunk;
+    jsPublish["chunk_length"] = static_cast<uint64_t>(strBody.size());
+    jsPublish["chunk_generation"] = u64ChunkGen;
+    jsPublish["durable_replicas"] = Json::array({"node-1"});
+    jsPublish["header"] = Json{{"query_id", strQuery}, {"nodes", Json::array()}};
+    jsPublish["observed_at"] = "2026-12-14T00:00:00Z";
+    jsPublish["created_at_ms"] = int64_t{1760000000000};
+    jsPublish["idempotency_tenant"] = "lineage_report_blob";
+    jsPublish["idempotency_key"] = "cv47-rf-publish-1";
+    jsPublish["idempotency_fingerprint"] = std::string(64, '2');
+    jsPublish["idempotency_created_at_ms"] = int64_t{1760000000000};
+    const std::string strPublishCmd = cmd::encodeLineageReportBlobPublish(jsPublish);
+    fnCheckStorageFailureApply("cv47 rf publish(quota)", "lineage/quota/",
+                               strPublishCmd, u64IndexBase + 105);
+
+    const Json jsPublishOk = parseJsonStrict(
+        applyLineageUserAtIndexForTest(engine, strPublishCmd, strProject, strUserId, strSession,
+                                       "data.manage", u64IndexBase + 106),
+        "cv47 publish ok");
+    check(jsPublishOk.value("ok", false),
+          "cv47 rf publish: succeeds once readable: " + dumpJson(jsPublishOk));
+
+    // 4) PURGE: inject one-shot read failure on real single-replica Raft commit+apply path.
+    // First apply fails with storage_failure (halting lastApplied until retry succeeds),
+    // then Raft retries and completes the purge cleanly instead of misclassifying as corrupt.
+    meta.failNextReadForTest("lineage/quota/");
+    const EngineResult purgeRes = engine.lineagePurgeQuery(
+        strProject, strQuery, Json{{"expected_revision", 1}, {"reason", "rf raft retry"}},
+        strUserId, strSession, "cv47-rf-purge-raft-1");
+    check(purgeRes.m_nStatus == 200,
+          "cv47 rf purge: single-replica Raft retries after storage_failure and succeeds: " +
+              dumpJson(purgeRes.m_jsBody));
+    const Json jsReportAfter = readMetaJsonForTest(
+        engine, "lineage/query/" + encodeSegment(strProject) + "/" + strQuery);
+    check(jsReportAfter.value("purged", false),
+          "cv47 rf purge: report actually purged on retry");
+
+    // Direct apply check for PURGE owner read failure as well (after re-seeding report+owner).
+    check(meta.putGeneric(MetaState::cfMeta(),
+                          "lineage/query/" + encodeSegment(strProject) + "/" + strQuery,
+                          dumpJson(Json{{"schema_version", 2},
+                                        {"query_id", strQuery},
+                                        {"revision", 1},
+                                        {"report_blob_id", strBlob},
+                                        {"report_sha256", strSha},
+                                        {"observed_at", "2026-12-14T00:00:00Z"},
+                                        {"purged", false}})),
+          "cv47 rf purge: re-seed report for direct owner check");
+    fnCheckStorageFailureApply("cv47 rf purge(owner)", "lineage/report-blob/owner/",
+                               cmd::encodeLineageReportBlobPurge(
+                                   {{"project_id", strProject},
+                                    {"query_id", strQuery},
+                                    {"expected_revision", 1},
+                                    {"purged_at", "2026-12-14T00:00:02Z"},
+                                    {"reason", "owner read fail"},
+                                    {"idempotency_tenant", "lineage_report_blob"},
+                                    {"idempotency_key", "cv47-rf-purge-owner"},
+                                    {"idempotency_fingerprint", std::string(64, '3')},
+                                    {"idempotency_created_at_ms", int64_t{1760000000000}}}),
+                               raftAppliedIndexForTest(engine) + 10);
+
+    engine.stop();
+    fs::remove_all(pathDb);
+}
+
 int main() {
     const char *szRoot = std::getenv("SP_ENGINE_UNIT_ROOT");
     const fs::path pathRoot = (szRoot != nullptr && *szRoot != '\0')
@@ -5078,10 +6314,15 @@ int main() {
     testEntityRevisions(pathRoot);
     testLineageCorrectionChain(pathRoot);
     testLineageCommands(pathRoot);
+    testCv45AtomicOutboxGate(pathRoot);
     testLineageMaintenanceQuota(pathRoot);
+    testCv47PurgeGuardAndMapping(pathRoot);
+    testCv47ReadStorageFailureStopsLastApplied(pathRoot);
     testLineageReconcilePagingReplay(pathRoot);
     testLineageMaintenanceLease(pathRoot);
     testLineageMaintenanceReclaim(pathRoot);
+    testLineageRebuildInterleavedIngest(pathRoot);
+    testLineageReportQuotaContention(pathRoot);
     testIngestRecordsPlanEquivalence(pathRoot);
     testIngestRecordsPlanDeleteRules(pathRoot);
     testIngestRecordsPlanCrossCfAtomic(pathRoot);

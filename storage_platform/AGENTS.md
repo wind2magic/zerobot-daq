@@ -39,3 +39,18 @@ History uses `web: ...` and `fix(scope): ...`, often with Chinese descriptions. 
 ## Architecture & Configuration
 
 Keep API gateways on `StorageEngine` interfaces; do not read RocksDB keys directly. Consult `docs/api.md` for shared HTTP/SDK/UI contracts. Read configuration defaults in `include/common/config.h`; keep credentials out of commits.
+
+## Multi-Agent Collaboration
+
+- The main agent owns task decomposition, shared contracts, integration, and final verification. Subagents do not start automatically; dispatch them explicitly with the task tool when the rules below call for it.
+- Delegate only when work has independent file/module boundaries and enough scope to benefit from parallel work. Keep small, single-file, sequential, or tightly coupled changes with the main agent. Use the smallest useful batch; do not spawn agents just to fill roles.
+- Before dispatch, assign each worker exclusive paths and state the goal, relevant interfaces, non-goals, acceptance criteria, and focused check. Do not let multiple workers edit the same file. The main agent owns shared contracts and resolves conflicts.
+- Use `scout` for read-only investigation when a subsystem or call path is not yet mapped. Give findings and file references to the implementation owner; do not ask scout to implement.
+- Use `task` for a substantial, isolated implementation slice. Use `sonic` only for mechanical edits or bounded data collection that needs little reasoning.
+- Use `reviewer` after a meaningful implementation when correctness, API compatibility, storage behavior, or concurrency risks warrant an independent review. Provide the relevant diff and contract. Reviewers report findings; the main agent decides and integrates fixes.
+- Use `security-reviewer` when changes cross authentication, authorization, credentials, untrusted input, file transfer, or worker trust boundaries. Do not treat a general code review as a substitute for security review.
+- For frontend work, do not assume the `ui` model role routes work automatically. Use a discovered UI-specific agent or explicitly selected Minimax model only when the current session exposes it; otherwise keep the work with the main agent or a normal `task` worker and state the actual model limitation.
+- Keep coordination shallow: the main agent is the default dispatcher. Do not let workers create more workers unless an explicitly scoped review needs read-only `scout` research and the agent policy permits it.
+- Each worker runs only fast, focused checks for its owned slice. After all edits are complete, the main agent runs the narrowest checks covering the integrated change, including named edge cases, and reports skipped checks. Never run checks while edits are still arriving.
+- Do not parallelize work that shares an API/proto/config contract until the main agent has defined that contract. The contract owner updates its callers and tests; other workers implement against the agreed interface.
+- A model role or model override selects a model only; it does not dispatch an agent. Agent selection remains an explicit scheduling decision.

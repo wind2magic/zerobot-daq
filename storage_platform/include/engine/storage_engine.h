@@ -619,7 +619,8 @@ public:
     // csrf_digest/scope/expires_at/session_kind 等字段。非空 strProjectId 只改变本次
     // 授权视图（浏览器会话），不持久化切换项目；无授权统一返回 404。
     virtual EngineResult webSession(const std::string &strSessionDigest,
-                                    const std::string &strProjectId = "") = 0;
+                                    const std::string &strProjectId = "",
+                                    bool bTouch = true) = 0;
     virtual EngineResult webSelectProject(const std::string &strSessionDigest,
                                           const std::string &strProjectId) = 0;
     virtual EngineResult webRenewCsrf(const std::string &strSessionDigest,
@@ -722,6 +723,21 @@ public:
      * @param bQc false=标注激活（cv33），true=独立 QC 激活（cv35）；两族键与
      *            Profile kind 分离，未绑定的凭据不能跨 purpose 读取。
      */
+    virtual EngineResult qcWorkerReadinessGet(const std::string &, const std::string &,
+                                              const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "QC Worker 就绪登记未实现"}}}}};
+    }
+    virtual EngineResult qcWorkerReadinessPut(const std::string &, const std::string &,
+                                              const std::string &, const Json &,
+                                              const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "QC Worker 就绪登记未实现"}}}}};
+    }
+    virtual EngineResult qcWorkerReadinessHeartbeat(const std::string &, const Json &) {
+        return {501, {{"error", {{"code", "not_supported"},
+                                 {"message", "QC Worker 心跳未实现"}}}}};
+    }
     virtual EngineResult aiProjectActivationGet(const std::string &, bool bQc = false) {
         (void)bQc;
         return {501, {{"error", {{"code", "not_supported"},
@@ -896,6 +912,23 @@ public:
     /** @brief 管理端功能开关；写入需持久幂等，网关在 apply 内落幂等记录。 */
     virtual EngineResult lineageSetFeature(const std::string &, const std::string &,
                                            const Json &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"}}}}};
+    }
+    /**
+     * @brief Phase A report Blob gate 的一次性固定激活（CV47）。
+     *
+     * 管理员会话 + 当前已提交 voter+learner 的 CV47 同步能力探测后直接提交；不接受转发，
+     * apply 再做精确 marker CAS 与幂等回放。缺失 marker 表示 legacy 行为。
+     */
+    virtual EngineResult lineageEnableReportBlobGate(const std::string &, const std::string &,
+                                                     const Json &, const std::string &) {
+        return {501, {{"error", {{"code", "not_supported"}}}}};
+    }
+    /** @brief CV47 Phase B retire gate 的一次性固定激活；Phase A + chunk_gc_v2 必须已启用。 */
+    virtual EngineResult lineageEnableReportBlobRetireGate(const std::string &,
+                                                           const std::string &,
+                                                           const Json &,
+                                                           const std::string &) {
         return {501, {{"error", {{"code", "not_supported"}}}}};
     }
     virtual EngineResult lineageCreateRebuild(const std::string &, const Json &,

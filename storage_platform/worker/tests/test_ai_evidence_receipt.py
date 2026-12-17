@@ -66,7 +66,9 @@ k_golden_canonical = (
 k_golden_evidence_digest = (
     "f2f6ead1e45d2fe1a336288e7ddc4ed45ed3dd27ae4237dfe817b6b63a0cc3df")
 k_golden_request_digest = (
-    "cffe628bdf3001a368a67b92b6eaf3128e6c0517c485ad710626385ce0f2af30")
+    # 标注请求体在提示词/结果 schema 加入 `note` 后发生变化；此摘要随之更新。
+    # Pass 3 再次变化：label_id 变为可选、规则 3 改为自由文本 clip 标签与整窗切分。
+    "a6f298c4d968d8a70714509e3cab712295c9dde327e5d622aef39e93537b5c89")
 
 
 def _pinned() -> receipt.PinnedEvidenceRefs:

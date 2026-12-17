@@ -31,6 +31,7 @@
 #include "engine/command.h"
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
+#include "engine/lineage_report_ownership.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
 #include "engine/webrecord.h"
@@ -617,6 +618,36 @@ bool DistributedEngine::scanBlobProtection(const std::string &strBlobId,
     return true;
 }
 
+namespace {
+
+/** @brief 报告 stage/owner hold 的点查结论；读取失败不得退化成“没有保护”。 */
+enum class ReportBlobHoldState {
+    kAbsent,
+    kHeld,
+    kReadError,
+};
+
+/**
+ * @brief 点查 `lineage/report-stage/<seg(blob)>` 与 `lineage/report-owner/<seg(blob)>`。
+ *
+ * 两族键都落在 meta CF，任一存在（值即使损坏或未知格式）就构成 typed 报告保留/归属。
+ * 读取失败必须与“键不存在”区分：调用方按既有 storage failure 处理并重试，绝不据此
+ * 删除字节。本函数只做存在性判定，不解释记录内容，也不提供通用扫描。
+ */
+ReportBlobHoldState readReportBlobHold(MetaState *pMeta, const std::string &strBlobId) {
+    try {
+        const bool bStage = pMeta->getGeneric(
+            MetaState::cfMeta(), lineage_report_ownership::stageKey(strBlobId)).has_value();
+        const bool bOwner = pMeta->getGeneric(
+            MetaState::cfMeta(), lineage_report_ownership::ownerKey(strBlobId)).has_value();
+        return (bStage || bOwner) ? ReportBlobHoldState::kHeld : ReportBlobHoldState::kAbsent;
+    } catch (const std::exception &) {
+        return ReportBlobHoldState::kReadError;
+    }
+}
+
+}  // namespace
+
 std::string DistributedEngine::applyBlobGcCommand(const Json &jsCmd, bool bPurge) {
     const std::string strObjectId = stringOrEmpty(jsCmd, "object_id");
     const std::string strSourcePackageId = stringOrEmpty(jsCmd, "source_package_id");
@@ -656,6 +687,20 @@ std::string DistributedEngine::applyBlobGcCommand(const Json &jsCmd, bool bPurge
     if (!bSourceRefers) {
         return blobGcResult(kBlobGcSourceChanged, strObjectId,
                             "source_does_not_reference_blob");
+    }
+    // - ②b typed 报告保护：`lineage/report-stage/<seg(blob)>` 与
+    //   `lineage/report-owner/<seg(blob)>` 是权威保留/归属。任一键存在（值即使损坏或未知
+    //   格式）都不得进入本命令的任何破坏性写入；返回既有 still_referenced 保护结果，且
+    //   protected_by 不为 tombstone，使普通包路径保留来源版本 DELETED 供重试，不把
+    //   “被报告 hold 保护”伪装成“被已删除包墓碑保护”而推进 PURGED。
+    //   真实本地读取错误按既有 storage failure 重试，不得静默当成没有保护。
+    const ReportBlobHoldState eReportHold = readReportBlobHold(m_meta.get(), strObjectId);
+    if (eReportHold == ReportBlobHoldState::kReadError) {
+        return applyStorageFailureResult("血缘报告保护记录读取失败");
+    }
+    if (eReportHold == ReportBlobHoldState::kHeld) {
+        return blobGcResult(kBlobGcStillReferenced, strObjectId,
+                            "protected_by_report_owner", "live_version");
     }
     // - ③ 目标对象记录：回收（purge）要求它已是墓碑；删除要求它还不是墓碑。
     const auto optObject = m_meta->getObject(strObjectId);

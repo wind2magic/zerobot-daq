@@ -152,6 +152,7 @@ public:
     std::string m_strStreamBody;
     std::string m_strWebSessionDigest;
     std::string m_strWebSessionProject;
+    bool m_bWebSessionTouch = true;
     std::string m_strLoginUser;
     // 标注预览重绑捕获的翻译入参（项目必须来自路径，不能取自会话当前项目）。
     std::string m_strRebindProject;
@@ -618,9 +619,10 @@ private:
         return resultFor("webLogin");
     }
     EngineResult webSession(const std::string &strSessionDigest,
-                            const std::string &strProjectId) override {
+                            const std::string &strProjectId, bool bTouch) override {
         m_strWebSessionDigest = strSessionDigest;
         m_strWebSessionProject = strProjectId;
+        m_bWebSessionTouch = bTouch;
         return resultFor("webSession");
     }
     EngineResult webSelectProject(const std::string &, const std::string &) override {

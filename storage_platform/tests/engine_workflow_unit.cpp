@@ -3969,6 +3969,15 @@ void testEventConfirmations() {
               fnExpect(setEvents, true, true))
               .empty(),
           "语义确认：逐条覆盖通过");
+    auto jsRejected = fnConfirm("e1");
+    jsRejected["semantic_status"] = "rejected";
+    auto strictAccept = fnExpect(setEvents, true, true);
+    strictAccept.m_bStrictAcceptSemantics = true;
+    check(!workflow::validateEventConfirmations(
+               fnInput(sp::Json::array({jsRejected, fnConfirm("e2")}), sp::Json()),
+               strictAccept)
+               .empty(),
+          "人工审核：任一事件语义不成立时不能确认合格");
     check(!workflow::validateEventConfirmations(
                fnInput(sp::Json::array({fnConfirm("e1")}), sp::Json()),
                fnExpect(setEvents, true, true))
@@ -4180,6 +4189,75 @@ void testCapabilityContractVersions() {
     check(sp::engine::conversionCapabilitiesMatch(
               sp::Json::object(), {{"config_contract_versions", sp::Json::array({"0"})}}),
           "能力匹配：任务未要求时不约束契约版本");
+}
+
+// Worker presence 观察窗的精确边界：恰好 300000ms 仍在窗口内，300001ms 才移除。
+// 时钟由测试缝替换，观察与建议字段仍走生产实现，不等待真实 300s。
+void testWorkerPresenceExpiryBoundary(const fs::path &pathRoot) {
+    DistributedEngine engine(workflowConfig(pathRoot / "worker-presence-expiry"),
+                             manualMetricsComponentsForTest());
+    const int64_t i64BaseMs = 1780000000000;
+    int64_t i64NowMs = i64BaseMs;
+    setWorkerPresenceClockForTest(engine, [&i64NowMs] { return i64NowMs; });
+
+    const sp::Json jsRequired = {{"modes", sp::Json::array({"annotated_multimodal_v1"})}};
+    const sp::Json jsCaps = jsRequired;
+    observeQualityWorkerClaimForTest(engine, kProject, "presence-edge", jsCaps, 5);
+    sp::Json jsPresence = qualityWorkerPresenceAdvisoryForTest(
+        engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 1 &&
+              jsPresence.value("compatible_workers", int64_t{-1}) == 1,
+          "presence 边界：刚观察到的 Worker 计入 observed/compatible");
+
+    i64NowMs = i64BaseMs + 299999;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 1,
+          "presence 边界：299999ms 仍在窗口内");
+
+    // 恰好 300000ms：purge 使用 `< oldest`，相等不删除。
+    i64NowMs = i64BaseMs + 300000;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 1,
+          "presence 边界：恰好 300000ms 仍保留");
+
+    i64NowMs = i64BaseMs + 300001;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 0 &&
+              jsPresence.value("compatible_workers", int64_t{-1}) == 0,
+          "presence 边界：300001ms 后才移除");
+
+    // 过期后重新观察建立新条目；窗口内再次观察必须刷新同一 (project, worker) 的 last_seen，
+    // 而不是新增第二条。刷新后按新的起点重新计算整段 300s。
+    i64NowMs = i64BaseMs + 300001;
+    observeQualityWorkerClaimForTest(engine, kProject, "presence-edge", jsCaps, 5);
+    const int64_t i64RefreshedAtMs = i64BaseMs + 450000;
+    i64NowMs = i64RefreshedAtMs;
+    observeQualityWorkerClaimForTest(engine, kProject, "presence-edge", jsCaps, 5);
+    i64NowMs = i64RefreshedAtMs + 299999;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 1,
+          "presence 边界：刷新后 299999ms 仍在窗口内");
+    i64NowMs = i64RefreshedAtMs + 300000;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 1,
+          "presence 边界：刷新后恰好 300000ms 仍保留");
+    i64NowMs = i64RefreshedAtMs + 300001;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 5, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 0,
+          "presence 边界：刷新后 300001ms 移除");
+
+    // 超大 Worker ID 使窗口标记为不完整（counts=null），该标记同样在恰好 300000ms 恢复。
+    i64NowMs = i64BaseMs;
+    observeQualityWorkerClaimForTest(engine, kProject, std::string(129, 'w'), sp::Json(), 6);
+    i64NowMs = i64BaseMs + 299999;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 6, jsRequired);
+    check(jsPresence["observed_workers"].is_null() &&
+              jsPresence["compatible_workers"].is_null(),
+          "presence 边界：不完整窗口在 299999ms 仍返回 null");
+    i64NowMs = i64BaseMs + 300000;
+    jsPresence = qualityWorkerPresenceAdvisoryForTest(engine, kProject, true, 6, jsRequired);
+    check(jsPresence.value("observed_workers", int64_t{-1}) == 0,
+          "presence 边界：不完整窗口在恰好 300000ms 恢复计数");
 }
 
 // 覆盖要求按冻结配置逐路/逐规则；契约 0 保持旧最小要求。
@@ -8967,6 +9045,7 @@ int main(int argc, char **argv) {
     testIssuesFilteredPaging(pathRoot);
     testRetryTaskIdentity(pathRoot);
     testCapabilityContractVersions();
+    testWorkerPresenceExpiryBoundary(pathRoot);
     testMmReportFrozenCoverage();
     testReviewDefinitionBinding(pathRoot);
     testIssueSummaryProjection();

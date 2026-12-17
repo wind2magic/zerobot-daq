@@ -100,6 +100,8 @@ bool validateAnnotationReview(const Json &jsReview, bool bEventDecision, std::st
  * - u64DurationUs 为 0 表示时长未知，此时只做下界与 kind 校验。
  * - 未知键一律拒绝，草稿与提交同一口径，避免"草稿里有、发布后没有"。
  * - `record` 必须缺省或 "event"。
+ * - `label_id` 可选：缺省/空串表示 clip 标签尚未提升为项目标签，由 `note` 承载标签
+ *   文本；显式给出时必须是 32 位小写十六进制。
  * - `attrs` 只接受 arm ∈ {left,right,both} 与 ≤64 字符的 object_id（`[A-Za-z0-9_.:-]`）。
  * @param nMaxEvents    每 episode 的事件数上限。
  * @param nMaxNoteBytes 备注的 UTF-8 字节上限。

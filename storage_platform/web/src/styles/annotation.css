@@ -2,7 +2,7 @@
  *
  * 负责的区域：
  * - 工作台：占满应用可用视口，从上到下是右栏操作区、相机网格、时间轴与事件轨道，
- *   底部为工具、检查器与标签预设。
+ *   底部为工具与事件检查器（标签预设由管理员维护，工作台内不再提供）。
  * - 审核工作台：左「画面 + 全片时间轴」，右「状态 → 问题行 → 决策」。
  *
  * 断点契约：
@@ -509,6 +509,9 @@ details.wb-banner > .wb-banner {
   white-space: nowrap;
   text-overflow: ellipsis;
   box-sizing: border-box;
+  /* 文字垂直居中：单行与两行标注词都在条内居中，不贴顶。 */
+  display: flex;
+  align-items: center;
   /* 事件条只用于选中；起止由两端手柄调整，不再用 grab 暗示整体拖动。 */
   cursor: pointer;
   touch-action: none;
@@ -518,6 +521,13 @@ details.wb-banner > .wb-banner {
 /* 选中不再借用事件蓝色：深色 2px 内环 + 6px 外晕，与任何标签色都不撞。 */
 .event.selected {
   box-shadow: 0 0 0 2px var(--text), 0 0 0 6px var(--accent-tint);
+}
+
+/* 编辑中的事件条：让出裁剪（行内编辑器可以比窄条更宽），并压在播放头与邻条之上。
+   几何不变（仍是同一条、同样的宽高与位置），打开编辑器不会推动任何布局。 */
+.event.editing {
+  overflow: visible;
+  z-index: 3;
 }
 
 /* 标签色只由描边与极浅填充表达，不加侧边色条：单侧粗色条会盖过事件边框，也挤压文字。 */
@@ -532,8 +542,44 @@ details.wb-banner > .wb-banner {
   background: transparent;
 }
 
+/* 瞬时事件：条本身只有 18px 命中区，放不下文字；字幕放到菱形旁单独一行，
+   不进命中区、不改变任何布局。放开裁剪并压在同轨邻条之上，避免文字被盖住。 */
+.event.point {
+  overflow: visible;
+  z-index: 2;
+}
+
 .event.point .event-text {
-  display: none;
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  max-height: none;
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-left: 8px;
+  max-width: 180px;
+  padding: 1px 6px;
+  border-radius: var(--radius-button);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--event-font);
+  line-height: var(--event-line-h);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+  /* 字幕不参与命中：单击与拖动仍然落在 18px 菱形上。 */
+  pointer-events: none;
+}
+
+/* 靠右边界时翻到菱形左侧，否则会被轨道容器的 overflow-x 裁掉。 */
+.event.point.point-label-left .event-text {
+  left: auto;
+  right: 100%;
+  margin-left: 0;
+  margin-right: 8px;
 }
 
 .event.point::before {
@@ -563,7 +609,8 @@ details.wb-banner > .wb-banner {
   outline-color: var(--on-accent);
 }
 
-/* 事件条上的较小 caret：标签菜单的显式入口；双击/右键也打开同一菜单。 */
+/* 事件条上的较小 caret：标签菜单的显式入口（只在多个启用标签时出现）；右键与
+   Shift+Enter 打开同一菜单。 */
 .event-caret {
   position: absolute;
   /* 让开右侧 12px 边界手柄，避免两个命中区重叠。 */
@@ -583,7 +630,8 @@ details.wb-banner > .wb-banner {
   cursor: pointer;
 }
 
-.event.selected {
+/* 只有真的渲染了 caret 时才让出右侧空间；单标签项目里文字能用满整条。 */
+.event.selected.has-caret {
   padding-right: 30px;
 }
 
@@ -626,43 +674,146 @@ details.wb-banner > .wb-banner {
   color: var(--text-2);
 }
 
-/* 标注词是自由文本（空格菜单里的输入框）：预设标签按钮列表已随交互改版移除，
-   .event-menu-list / .event-menu-item 一并删除，避免留下无消费者的死样式。 */
-.event-menu-input {
+/* 标签菜单仍是按钮列表（多个启用标签时才需要切换标签），弹层内不做自由输入：
+   标注词在事件条上就地编辑，不在菜单里。 */
+.event-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.event-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
-  box-sizing: border-box;
   padding: 5px 8px;
-  border: var(--hairline-width) solid var(--hairline);
+  border: 0;
   border-radius: var(--radius-control);
-  background: var(--bg-elevated);
+  background: transparent;
   color: var(--text);
   font: inherit;
   font-size: var(--type-aux-size);
-  /* 输入框在弹层里，聚焦光晕不能溢出 220px 的面板；用描边而非外扩 shadow。 */
+  text-align: left;
+  cursor: pointer;
 }
 
-.event-menu-input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-tint);
+.event-menu-item:hover:not(:disabled) {
+  background: var(--tint-gray-bg);
 }
 
-.event-menu-input:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+.event-menu-item.active {
+  background: var(--accent-tint);
+  font-weight: 600;
 }
 
-.event-menu-input::placeholder {
+.event-menu-item:disabled {
   color: var(--text-3);
-  opacity: 1;
+  cursor: not-allowed;
+}
+
+.event-menu-item .swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-control-mini);
+}
+
+.event-menu-item .muted {
+  margin-left: auto;
 }
 
 .timeline-empty-hint {
   margin-left: auto;
 }
 
+/* 事件条文字：自由文本（备注优先），最多两行，超出省略号收尾——完整文本在 title
+   与 aria-label 里仍可取到。命中区留给事件条本身，文字不拦截指针。
+   white-space: normal 把备注里的换行折叠成空格：换行不丢，只是不撑破事件条。 */
 .event-text {
   pointer-events: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  max-height: calc(var(--event-line-h) * 2);
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 行内编辑器：绝对定位叠在事件条上，打开/关闭都不改变任何布局。
+   窄条里也保持最小宽度；靠右边界时改为右对齐（.anchor-right）。 */
+.event-editor-wrap {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  z-index: 2;
+  width: calc(100% - 4px);
+  min-width: 200px;
+  transform: translateY(-50%);
+}
+
+.event-editor-wrap.anchor-right {
+  left: auto;
+  right: 2px;
+}
+
+.event-editor {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--event-font);
+  line-height: var(--event-line-h);
+  /* 编辑器是叠在事件条上的浮层：不允许拖拽改变它的大小（那会挤压时间轴）。 */
+  resize: none;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+/* 计数出现时给输入框右侧留位，计数不压住文字。 */
+.event-editor.has-count {
+  padding-right: 64px;
+}
+
+.event-editor:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-tint);
+}
+
+.event-editor:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 字节计数：只在接近上限时出现，贴在输入框右端内侧，不拦截指针。 */
+.event-editor-count {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: var(--type-micro-size);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.event-editor-count.at-limit {
+  color: var(--tint-red-fg);
+  font-weight: 600;
 }
 
 .event .handle {
@@ -813,8 +964,7 @@ details.wb-banner > .wb-banner {
 
 /* 实底（见 .timeline-wrap 处的层数说明）：面板静止不透明，去掉每帧模糊。 */
 .wb-tools,
-.wb-inspector,
-.wb-labels {
+.wb-inspector {
   border: var(--hairline-width) solid var(--hairline);
   border-radius: var(--radius-card);
   background: var(--material-card-strong);
@@ -832,14 +982,107 @@ details.wb-banner > .wb-banner {
   padding: 6px 10px;
 }
 
-.wb-inspector,
-.wb-labels {
+/* AI 标注：工具栏里的普通按钮（沿用全局 button 的大小/边框/焦点环），不引入新视觉语言。
+   外层小盒子只按按钮宽度参与 .wb-tools 的 flex 换行，状态行绝对定位在盒子下方，
+   因此状态文字再长也不会把工具栏撑成第二行。 */
+.wb-ai {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   flex: none;
 }
 
+/* 预留状态带的高度（按钮在工具栏内、状态带在其正下方）。预留发生在工具栏内部下方，
+   时间轴在其上方，位置不变。 */
+.wb-ai.has-status.lines-1 {
+  margin-bottom: 26px;
+}
+
+.wb-ai.has-status.lines-2 {
+  margin-bottom: 46px;
+}
+
+.wb-ai-run {
+  white-space: nowrap;
+}
+
+/* 窄屏（≤720）可见文字换成短形式「AI」，让工具栏少占一行；可访问名由 aria-label
+   固定为「AI 标注」，命中区高度与内边距不变。 */
+.wb-ai-run-short {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .wb-ai-run-full {
+    display: none;
+  }
+
+  .wb-ai-run-short {
+    display: inline;
+  }
+}
+
+/* 状态带：绝对定位、右对齐、纵向堆叠，不参与 .wb-tools 的 flex 换行。 */
+.wb-ai-statuses {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+/* 紧凑状态行：只给一句够行动的话。视觉截断，读屏与 title 仍读到全文。
+   色调用 tone-* 前缀，避免撞上全局 .error / .banner 那类带底色与内边距的提示条。 */
+.wb-ai-status {
+  max-width: min(46ch, 70vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+  color: var(--text-2);
+}
+
+.wb-ai-status.tone-warn {
+  color: var(--tint-orange-fg);
+}
+
+.wb-ai-status.tone-error {
+  color: var(--tint-red-fg);
+}
+
+.wb-inspector {
+  flex: none;
+}
+
+/* 工具栏里的"新建用标签"选择器：只在多个启用标签时出现，与工具栏其它控件同高。 */
+.wb-create-label select {
+  min-height: var(--control-h-small);
+  padding: 3px 8px;
+  border-radius: var(--radius-control);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  max-width: 160px;
+}
+
+/* 没有启用标签时的一条可执行说明：与工具栏同一条带，不另起一张卡。 */
+.wb-tools-notice {
+  margin: 0;
+  padding: 6px 10px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--tint-orange-bg);
+  color: var(--tint-orange-fg);
+  font-size: var(--type-aux-size);
+}
+
 /* 可折叠卡：摘要行本身是点击入口，展开/收起不改变卡片视觉。 */
-.wb-precheck > summary,
-.wb-labels-details > summary {
+.wb-precheck > summary {
   display: flex;
   align-items: baseline;
   gap: 8px;
@@ -850,30 +1093,23 @@ details.wb-banner > .wb-banner {
   color: var(--text-2);
 }
 
-.wb-precheck > summary::-webkit-details-marker,
-.wb-labels-details > summary::-webkit-details-marker {
+.wb-precheck > summary::-webkit-details-marker {
   display: none;
 }
 
-.wb-precheck > summary::after,
-.wb-labels-details > summary::after {
+.wb-precheck > summary::after {
   content: "展开";
   margin-left: auto;
   font-weight: 500;
   color: var(--blue);
 }
 
-.wb-precheck[open] > summary::after,
-.wb-labels-details[open] > summary::after {
+.wb-precheck[open] > summary::after {
   content: "收起";
 }
 
 .wb-precheck-body {
   margin-top: 10px;
-}
-
-.wb-labels-details[open] > summary {
-  margin-bottom: 8px;
 }
 
 /* 右栏底部渐隐：提示还有内容，不制造"卡片到这儿就结束"的错觉。 */
@@ -887,8 +1123,7 @@ details.wb-banner > .wb-banner {
   pointer-events: none;
 }
 
-.wb-inspector h3,
-.wb-labels h3 {
+.wb-inspector h3 {
   font-size: var(--type-aux-size);
   font-weight: 600;
   margin: 0 0 8px;
@@ -1293,8 +1528,7 @@ details.wb-banner > .wb-banner {
   }
 
   .wb-tools,
-  .wb-inspector,
-  .wb-labels {
+  .wb-inspector {
     max-height: none;
     overflow: visible;
   }
@@ -1319,7 +1553,6 @@ details.wb-banner > .wb-banner {
   .timeline-wrap,
   .wb-tools,
   .wb-inspector,
-  .wb-labels,
   .cam-label,
   .cam-controls,
   .rwc-bar,
@@ -1423,8 +1656,7 @@ details.wb-banner > .wb-banner {
 
 /* 底栏面板高度固定，内部滚动条保持细窄（不遮挡内容）。 */
 .wb-tools,
-.wb-inspector,
-.wb-labels {
+.wb-inspector {
   scrollbar-width: thin;
 }
 
@@ -1871,7 +2103,7 @@ details.wb-banner > .wb-banner {
   min-width: 360px;
   max-width: 480px;
   min-height: 0;
-  overflow: hidden;
+  overflow: auto;
   border: var(--hairline-width) solid var(--hairline);
   border-radius: var(--radius-card);
   background: var(--material-card);
@@ -1881,6 +2113,33 @@ details.wb-banner > .wb-banner {
 .rwc-ai-qc {
   flex: none;
   scroll-margin-top: 8px;
+}
+/* AI QC stays in document flow; small screens scroll the page, not a clipped panel. */
+.rwc-ai-qc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.rwc-ai-qc-header h2 {
+  margin: 0;
+}
+
+.rwc-ai-qc-start {
+  min-height: var(--control-h-touch);
+}
+
+.rwc-ai-qc-window {
+  display: grid;
+  gap: var(--space-1);
+  max-width: 100%;
+  margin-top: var(--space-2);
+}
+
+.rwc-ai-qc-window select {
+  max-width: 100%;
 }
 
 /* AI 质检结果：在工作台（固定高度）之外的兄弟区域，按页面自然流排布。
@@ -2301,13 +2560,20 @@ details.wb-banner > .wb-banner {
   }
 
   .rwc-split {
+    flex: none;
     flex-direction: column;
   }
 
+  .rwc-stage {
+    flex: none;
+  }
+
   .rwc-side {
+    flex: none;
     min-width: 0;
     max-width: none;
-    min-height: 320px;
+    min-height: 0;
+    overflow: visible;
   }
 
   .rwc-video {

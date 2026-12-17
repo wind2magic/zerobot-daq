@@ -582,6 +582,8 @@
   .draftFields { grid-template-columns: minmax(0, 1fr); }
   .manualRow { grid-template-columns: minmax(0, 1fr); }
   .planMeta { grid-template-columns: minmax(0, 1fr); }
+  .previewForm { grid-template-columns: minmax(0, 1fr); }
+  .legendRow > div { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 640px) {
@@ -628,4 +630,163 @@
   min-width: 0;
   text-align: right;
   overflow-wrap: anywhere;
+}
+
+/* ---- 复采建议预览 ---- */
+
+/* 来源与核验口径：两行说明，徽标只作辅助，文字本身讲清谁声明、谁核验。 */
+.legendRow {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.legendRow > div {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.legendRow dt { margin: 0; }
+.legendRow dd { margin: 0; color: var(--text-2); }
+
+.previewForm {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-3);
+}
+
+.previewForm .field { margin-bottom: 0; }
+
+.previewResult { margin-top: var(--space-3); }
+
+.basisBlock { margin-bottom: var(--space-3); }
+
+.digestRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 2px 0;
+  font-size: var(--type-aux-size);
+}
+
+/* 人工下一步：非请求类决策用橙色左边框，提示这是待办而不是结论。 */
+.nextBox,
+.nextBoxManual {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--tint-blue-fg);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+}
+
+.nextBoxManual { border-left-color: var(--tint-orange-fg); }
+
+.nextBox .detailLabel,
+.nextBoxManual .detailLabel { margin-top: 0; }
+
+.bindingPanel {
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-sunken);
+}
+
+.bindingPanel .subHead { margin-top: 0; }
+
+/* ---- 承接的采集工作（只读投影）----
+   面板本身是凹陷面，任务条目抬回 --bg-elevated，让「一条任务」在密集数据里仍能一眼分块；
+   结项记录再向内缩一级，用左侧发丝线表示从属，不靠缩进数字猜层级。 */
+
+.workSummary {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--hairline);
+}
+
+.workSummaryHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-2);
+}
+
+.workSummaryHead .subHead { margin: 0; }
+
+.workSummary .metricStrip { margin-bottom: var(--space-2); }
+
+.workList {
+  list-style: none;
+  margin: var(--space-2) 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.workItem {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  font-size: var(--type-aux-size);
+  line-height: var(--type-aux-lh);
+}
+
+.workItemHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.workMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--space-3);
+  margin-top: 4px;
+  color: var(--text-2);
+}
+
+.workLine {
+  margin: 4px 0 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.closureList {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  padding: 0 0 0 var(--space-3);
+  border-left: 2px solid var(--hairline);
+  display: grid;
+  gap: var(--space-2);
+}
+
+.closureItem { min-width: 0; }
+
+.closureHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .workItem { padding: var(--space-2); }
+  .closureList { padding-left: var(--space-2); }
 }

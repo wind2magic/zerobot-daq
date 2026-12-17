@@ -1737,6 +1737,7 @@ void testAdmissionOverHttp() {
                            {"attrs", Json{{"arm", "left"}, {"object_id", nullptr}}},
                            {"evidence_ids", Json::array({idOf('8')})},
                            {"rationale", "fixture success"},
+                           {"note", "fixture note caption"},
                            {"confidence", 0.5}}})},
         {"limitations", Json::array()}};
     Json jsSuccessBody = {{"attempt", 1},
@@ -1764,8 +1765,10 @@ void testAdmissionOverHttp() {
               resultGet.m_strBody.find("\"applicable\":true") != std::string::npos &&
               resultGet.m_strBody.find("\"stale\":false") != std::string::npos &&
               resultGet.m_strBody.find("\"suggestion_id\"") != std::string::npos &&
-              resultGet.m_strBody.find("\"locator\"") != std::string::npos,
-          "HTTP 成功：GET result 返回稳定投影/证据定位");
+              resultGet.m_strBody.find("\"locator\"") != std::string::npos &&
+              resultGet.m_strBody.find("\"note\":\"fixture note caption\"") !=
+                  std::string::npos,
+          "HTTP 成功：GET result 返回稳定投影/证据定位/候选 note");
     const RawHttpResponse successReplay = httpRequest(
         config.m_nPort, "POST", strSuccessResultPath, strPlainToken, std::string(),
         dumpJson(jsSuccessBody));
@@ -3169,6 +3172,197 @@ void testProductionSyncQcOverHttp() {
     fs::remove_all(pathRoot, ecRemove);
 }
 
+// 标注整集授权：宽窗口创建、超过批准窗口拒绝，以及换代后的旧任务绑定 stale。
+void testProductionAnnotationWideWindowAndStale() {
+    const fs::path pathRoot = fs::path("/tmp/opencode") /
+        ("sp-ai-annotation-wide-" + std::to_string(static_cast<long long>(::getpid())));
+    std::error_code ecRemove;
+    fs::remove_all(pathRoot, ecRemove);
+    ServerFixture fixture(pathRoot, true);
+    fixture.m_input.m_strProject = idOf('4');
+    fixture.m_input.m_strPackage = idOf('5');
+    fixture.m_input.m_strPreviewPackage = idOf('6');
+    fixture.m_input.m_strQcPackage = idOf('7');
+    fixture.m_input.m_strHdf5Package = idOf('9');
+    fixture.m_input.m_u64EpisodeDurationUs = 15949000;
+    fixture.m_input.m_vEpisodeEvents = Json::array(
+        {Json{{"event_id", idOf('a')}, {"kind", "interval"},
+              {"label_id", idOf('9')}, {"start_us", 500000}, {"end_us", 2500000},
+              {"attrs", Json{{"arm", "left"}}}},
+         Json{{"event_id", idOf('b')}, {"kind", "interval"},
+              {"label_id", idOf('9')}, {"start_us", 5000000}, {"end_us", 7000000}},
+         Json{{"event_id", idOf('c')}, {"kind", "interval"},
+              {"label_id", idOf('9')}, {"start_us", 9000000}, {"end_us", 11000000}},
+         Json{{"event_id", idOf('d')}, {"kind", "interval"},
+              {"label_id", idOf('9')}, {"start_us", 12000000}, {"end_us", 15000000}}});
+    fixture.m_input.m_strAnnotationDigest =
+        sha256Hex(fixture.m_input.annotationJsonl());
+    fixture.start();
+    fixture.clearAnnotationBase();
+
+    const std::string strCameraPath = "previews/000007/front.mp4";
+    const std::string strCameraBlob = idOf('8');
+    fixture.storeBlob(strCameraBlob, "wide annotation camera bytes");
+    Json jsIndex = fixture.m_input.previewIndexJson(15949000);
+    jsIndex["episodes"][0]["cameras"]["front"] = strCameraPath;
+    jsIndex["episodes"][0]["camera_durations_us"]["front"] = 15949000;
+    fixture.storeBlob(fixture.m_input.m_strPreviewIndexBlobId, dumpJson(jsIndex));
+    Json jsPreviewManifest = fixture.m_input.previewManifest();
+    jsPreviewManifest["entries"].push_back(
+        Json{{"path", strCameraPath}, {"role", "raw"}, {"blob_id", strCameraBlob}});
+    seedVersion(fixture.meta(), fixture.m_input.m_strPreviewPackage,
+                fixture.m_input.m_u64PreviewVersion, "PUBLISHED", jsPreviewManifest,
+                fixture.m_input.m_strPackage, 1, fixture.m_input.m_u64PreviewVersion);
+
+    Json jsModel{{"base_url", ai::kOpenAiNamedBaseUrl},
+                 {"protocol", ai::kOpenAiChatCompletionsProtocol},
+                 {"model", "deepseek-v4.1-flash"},
+                 {"expected_response_model", "deepseek-v4.1-flash"},
+                 {"output_mode", ai::kOpenAiOutputModePromptJson},
+                 {"chat_token_field", ai::kOpenAiChatTokenFieldMaxTokens}};
+    Json jsSave = jsModel;
+    jsSave["expected_revision"] = fixture.m_u64ConfigRevision;
+    check(fixture.engine.aiOpenAiConfigPut(fixture.m_strAdmin, fixture.m_strSession,
+                                          jsSave, "wide-annotation-model")
+                  .m_nStatus == 200,
+          "宽标注：保存 R4 Chat 配置");
+    const auto saved = fixture.engine.aiOpenAiConfigGet();
+    jsModel["revision"] = saved.m_jsBody.at("revision");
+    jsModel["sha256"] = saved.m_jsBody.at("activation_sha256");
+
+    const std::string strWorkerUser = idOf('3');
+    (void)applyCommandForTest(fixture.engine, cmd::encodeCreateWebUser(
+        strWorkerUser, "wide-worker", "wide-worker", "unused-hash", "Wide Worker",
+        fixture.m_i64Now, false));
+    WebUserProjectRecord grant;
+    grant.m_strUserId = strWorkerUser;
+    grant.m_strProjectId = fixture.m_strProject;
+    grant.m_jsPermissions = Json::array({"data.read", "data.convert"});
+    grant.m_bCanWrite = true;
+    check(fixture.meta().putGeneric(MetaState::cfMeta(),
+                                    keyUserProject(strWorkerUser, fixture.m_strProject),
+                                    encodeUserProject(grant)),
+          "宽标注：Worker 项目权限");
+    const auto registration = fixture.engine.aiRegisterWorker(
+        fixture.m_strAdmin, fixture.m_strSession,
+        Json{{"user_id", strWorkerUser}, {"project_id", fixture.m_strProject},
+             {"enabled", true}},
+        "wide-annotation-register");
+    check(registration.m_nStatus == 201, "宽标注：登记专用 Worker");
+    const auto strWorkerId =
+        registration.m_jsBody.at("worker_registration_id").get<std::string>();
+    const auto u64Revision = registration.m_jsBody.at("revision").get<std::uint64_t>();
+    const std::string strGeneration = std::to_string(u64Revision);
+    Json jsActivation{
+        {"expected_revision", 0}, {"authorization_generation", "1"},
+        {"profile", {{"id", "wide-annotation"}, {"kind", "annotation"}}},
+        {"config", jsModel},
+        {"worker", {{"registration_id", strWorkerId},
+                    {"registration_revision", u64Revision},
+                    {"credential_generation", strGeneration}}},
+        {"camera", "front"},
+        {"labels", Json::array({Json{{"label_id", idOf('9')}, {"kind", "interval"}}})},
+        {"window", {{"window_us", 15949000},
+                    {"input_mode", "image"},
+                    {"max_calls_per_attempt", 1},
+                    {"max_output_tokens", 4096}}},
+        {"evidence", {{"source", "local_admin_provisioned"},
+                       {"kind", "operator_declaration"},
+                       {"artifact_sha256", digestOf('e')},
+                       {"attested_by", fixture.m_strAdmin},
+                       {"attested_at_ms", fixture.m_i64Now - 1000},
+                       {"expires_at_ms", fixture.m_i64Now + 3600000},
+                       {"base_url", jsModel.at("base_url")},
+                       {"model", jsModel.at("model")},
+                       {"config_sha256", jsModel.at("sha256")},
+                       {"credential_generation", strGeneration}}}};
+    const auto activated = fixture.engine.aiProjectActivationPut(
+        fixture.m_strAdmin, fixture.m_strSession, fixture.m_strProject, jsActivation,
+        "wide-annotation-activate");
+    check(activated.m_nStatus == 200,
+          "宽标注：15.949 秒授权写入 " + dumpJson(activated.m_jsBody));
+    auto activationGet = fixture.engine.aiProjectActivationGet(fixture.m_strProject);
+    check(activationGet.m_nStatus == 200 &&
+              activationGet.m_jsBody.value("enabled", false) &&
+              activationGet.m_jsBody.at("window").value("window_us", uint64_t{0}) ==
+                  15949000,
+          "宽标注：授权读取保留实际窗口");
+    const auto capability = fixture.engine.aiCapability(fixture.m_strProject);
+    check(capability.m_nStatus == 200 &&
+              capability.m_jsBody.value("max_window_us", uint64_t{0}) == 15949000,
+          "宽标注：能力投影返回已批准窗口而非 60 秒上限，便于工作台识别越权 "
+          + dumpJson(capability.m_jsBody));
+
+    Json jsCreate{
+        {"package_id", fixture.m_input.m_strPackage},
+        {"source_version", 3},
+        {"source_manifest_digest", manifestDigestOf(fixture.m_input.annotationManifest())},
+        {"episode_index", fixture.m_input.m_u64Episode},
+        {"task_kind", "ANNOTATION_CANDIDATE"},
+        {"start_us", 0},
+        {"end_us", 15949000},
+        {"modalities", Json::array({"image"})},
+        {"config_revision", jsModel.at("revision")},
+        {"outbound_consent", true},
+        {"activation_policy_digest", activationGet.m_jsBody.at("policy_digest")},
+        {"activation_generation", "1"}};
+    const auto created = fixture.engine.aiCreateTaskAdmission(
+        fixture.m_strProject, jsCreate, fixture.m_strAdmin, fixture.m_strSession,
+        "wide-annotation-create");
+    check(created.m_nStatus == 201,
+          "宽标注：整集窗口创建任务 " + dumpJson(created.m_jsBody));
+    const std::string strTaskId = created.m_jsBody.value("task_id", std::string());
+    check(!strTaskId.empty(), "宽标注：创建响应包含任务 ID");
+
+    Json jsNextGeneration = jsActivation;
+    jsNextGeneration["expected_revision"] = 1;
+    jsNextGeneration["authorization_generation"] = "2";
+    check(fixture.engine
+                  .aiProjectActivationPut(fixture.m_strAdmin, fixture.m_strSession,
+                                          fixture.m_strProject, jsNextGeneration,
+                                          "wide-annotation-generation")
+                  .m_nStatus == 200,
+          "宽标注：同材料换代成功");
+    Json jsCredential{{"expected_registration_revision", u64Revision},
+                      {"expires_at_ms", fixture.m_i64Now + 300000}};
+    const auto credential = fixture.engine.aiWorkerCredentialIssue(
+        fixture.m_strAdmin, fixture.m_strSession, strWorkerId, jsCredential,
+        "wide-annotation-credential");
+    check(credential.m_nStatus == 201, "宽标注：签发专用 Worker 凭据");
+    const auto claim = fixture.engine.aiClaimTaskV2(
+        fixture.m_strProject, strTaskId, Json{{"schema_version", 2}}, strWorkerUser,
+        tokenDigest(credential.m_jsBody.at("token").get<std::string>()));
+    check(claim.m_nStatus == 409 && claim.m_jsBody.contains("error") &&
+              claim.m_jsBody["error"].value("code", std::string()) == "ai_stale",
+          "宽标注：旧代际绑定的任务领取返回 ai_stale " + dumpJson(claim.m_jsBody));
+
+    Json jsNarrower = jsNextGeneration;
+    jsNarrower["expected_revision"] = 2;
+    jsNarrower["authorization_generation"] = "3";
+    jsNarrower["window"]["window_us"] = 10000000;
+    check(fixture.engine
+                  .aiProjectActivationPut(fixture.m_strAdmin, fixture.m_strSession,
+                                          fixture.m_strProject, jsNarrower,
+                                          "wide-annotation-narrower")
+                  .m_nStatus == 200,
+          "宽标注：缩小批准窗口需要新代际并成功");
+    activationGet = fixture.engine.aiProjectActivationGet(fixture.m_strProject);
+    Json jsOverApproved = jsCreate;
+    jsOverApproved["activation_policy_digest"] =
+        activationGet.m_jsBody.at("policy_digest");
+    jsOverApproved["activation_generation"] = "3";
+    const auto rejected = fixture.engine.aiCreateTaskAdmission(
+        fixture.m_strProject, jsOverApproved, fixture.m_strAdmin, fixture.m_strSession,
+        "wide-annotation-over-approved");
+    check(rejected.m_nStatus == 400 && rejected.m_jsBody.contains("error") &&
+              rejected.m_jsBody["error"].value("message", std::string()).find(
+                  "批准上限") != std::string::npos,
+          "宽标注：任务窗口超过批准窗口拒绝 " + dumpJson(rejected.m_jsBody));
+
+    fixture.engine.stop();
+    fs::remove_all(pathRoot, ecRemove);
+}
+
 void testResultWrongVersionHalt() {
     check(cmd::minimumCommandVersionForOp(cmd::kAiTaskClaimV1) ==
               cmd::kAiOpenAiCommandVersion &&
@@ -4144,6 +4338,7 @@ int runEngineAiTasksUnitTests(const fs::path &pathRoot) {
     testProductionQcOverHttp();
     testProductionEpisodeQcOverHttp();
     testProductionSyncQcOverHttp();
+    testProductionAnnotationWideWindowAndStale();
     testWrongVersionHalt();
     testResultWrongVersionHalt();
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "

@@ -135,6 +135,14 @@ async function attachStub(page) {
         episode: jsPreviewIndex.episodes.find((jsItem) => jsItem.episode_index === nEpisode) ?? null });
     }
     if (strPath === '/v1/quality/capability') return json({ enabled: false, command_version: 7 });
+    // 侧栏挂载时会探测采集任务能力；本冒烟不测该功能，按真实契约回 enabled:false 即可。
+    if (strPath === '/v1/collection-tasks/capability' && strMethod === 'GET') {
+      return json({ enabled: false });
+    }
+    // 标注工作台挂载时会探测 AI 能力；本冒烟不测该功能，回 enabled:false 即可。
+    if (strPath === '/v1/ai/capability' && strMethod === 'GET') {
+      return json({ enabled: false });
+    }
     vUnexpected.push(`${strMethod} ${strPath}`);
     return json({ error: { code: 'unexpected_route', message: strPath } }, 404);
   });
@@ -512,11 +520,11 @@ async function main() {
     await runCheck('数据包表 390/720/900/1024/1440：列集分档、无文档/表格横向溢出、操作列可达',
       async () => {
         const vCases = [
-          { nWidth: 390, bType: false, bTask: false, bTime: false, bDevice: false, bSub: true },
-          { nWidth: 720, bType: false, bTask: false, bTime: true, bDevice: false, bSub: true },
-          { nWidth: 900, bType: true, bTask: true, bTime: true, bDevice: false, bSub: true },
-          { nWidth: 1024, bType: false, bTask: false, bTime: true, bDevice: false, bSub: true },
-          { nWidth: 1440, bType: true, bTask: true, bTime: true, bDevice: true, bSub: false },
+          { nWidth: 390, bRestack: true, bType: false, bTask: false, bTime: false, bDevice: false, bSub: true },
+          { nWidth: 720, bRestack: false, bType: false, bTask: false, bTime: true, bDevice: false, bSub: true },
+          { nWidth: 900, bRestack: false, bType: true, bTask: true, bTime: true, bDevice: false, bSub: true },
+          { nWidth: 1024, bRestack: false, bType: false, bTask: false, bTime: true, bDevice: false, bSub: true },
+          { nWidth: 1440, bRestack: false, bType: true, bTask: true, bTime: true, bDevice: true, bSub: false },
         ];
         for (const jsCase of vCases) {
           const page = await newPage();
@@ -536,16 +544,25 @@ async function main() {
               const el = document.querySelector(strSelector);
               return el !== null && getComputedStyle(el).display !== 'none';
             };
+            // ≤639px 容器走“一条记录一行”的重排：<table> 结构保留给读屏，但表头
+            // 整体以 clip-path 视觉隐藏（position:absolute），此后各列不再作为独立列
+            // 呈现，字段信息改由 .package-sub 二级行承载。列可见性因此必须把重排态
+            // 排除在外，否则会把“表头已被整体隐藏”误判成“该列仍显示”。
+            const elHead = document.querySelector('table.package-table thead');
+            const bRestack = elHead !== null &&
+              getComputedStyle(elHead).position === 'absolute';
+            const fnColVisible = (strSelector) => !bRestack && fnVisible(strSelector);
             const elScroll = document.querySelector('.table-scroll');
             return {
               nDoc: document.documentElement.scrollWidth,
               nView: window.innerWidth,
+              bRestack,
               bAction: !!document.querySelector('table.package-table td.col-actions a'),
-              bType: fnVisible('table.package-table th.col-type'),
-              bTask: fnVisible('table.package-table th.col-task'),
-              bTime: fnVisible('table.package-table th.col-time'),
-              bDevice: fnVisible('table.package-table th.col-device'),
-              bLatest: fnVisible('table.package-table th.col-ver-latest'),
+              bType: fnColVisible('table.package-table th.col-type'),
+              bTask: fnColVisible('table.package-table th.col-task'),
+              bTime: fnColVisible('table.package-table th.col-time'),
+              bDevice: fnColVisible('table.package-table th.col-device'),
+              bLatest: fnColVisible('table.package-table th.col-ver-latest'),
               bSub: fnVisible('table.package-table .package-sub'),
               nTableScroll: elScroll ? elScroll.scrollWidth - elScroll.clientWidth : -1,
             };
@@ -555,6 +572,7 @@ async function main() {
           assert.ok(jsGeom.nTableScroll <= 1,
             `${jsCase.nWidth}px 表格容器不应横向溢出（${jsGeom.nTableScroll}px）`);
           assert.ok(jsGeom.bAction, `${jsCase.nWidth}px 操作列仍应存在`);
+          assert.equal(jsGeom.bRestack, jsCase.bRestack, `${jsCase.nWidth}px 是否走“一条记录一行”重排`);
           assert.equal(jsGeom.bType, jsCase.bType, `${jsCase.nWidth}px 类型列显示状态`);
           assert.equal(jsGeom.bTask, jsCase.bTask, `${jsCase.nWidth}px 任务列显示状态`);
           assert.equal(jsGeom.bTime, jsCase.bTime, `${jsCase.nWidth}px 采集时间列显示状态`);
@@ -726,7 +744,7 @@ async function main() {
         const vTargets = [
           ['标注', '#/annotation', '标注 · 转换后的数据集'],
           ['审核', '#/review', '审核 · 已标注的数据'],
-          ['抽样', '#/sampling', '抽样 · 请选择数据包'],
+          ['抽样', '#/sampling', '抽样 · 质检数据集'],
         ];
         for (const [strLabel, strHash, strHeading] of vTargets) {
           const locItem = page.locator('aside.sidebar .nav-item', { hasText: strLabel });
@@ -744,14 +762,21 @@ async function main() {
           assert.equal(await locItem.getAttribute('aria-current'), 'page',
             `「${strLabel}」应成为当前项（aria-current=page）`);
         }
-        // 落地页只做引导：按钮把用户带到数据包列表，不在此发数据请求。
-        await page.getByRole('button', { name: '去选择数据包' }).click();
-        await page.waitForFunction(() => location.hash === '#/packages', null, { timeout: 5000 });
+        // 抽样入口是独立的质检数据集列表（不再回落到“请选择数据包”引导页）：
+        // 空态只引导到同为质检功能的审核列表，不猜默认包。点过去后路由与标题都要真实成立。
+        const locEmptyLink = page.getByRole('link', { name: /去审核列表/ });
+        await locEmptyLink.waitFor({ timeout: 10000 });
+        assert.equal(await page.evaluate(() => location.hash), '#/sampling',
+          '抽样落地页不得自行跳到带包参数的路由');
+        await locEmptyLink.click();
+        await page.waitForFunction(() => location.hash === '#/review', null, { timeout: 5000 });
+        await page.getByRole('heading', { name: /审核 · 已标注的数据/ })
+          .waitFor({ timeout: 10000 });
         await page.close();
       });
 
-    // ============ P0-5 方案⑤：折叠态只显图标、不溢出（桌面）；窄屏抽屉 9 项不溢出 ============
-    await runCheck('P0-5 方案⑤：折叠态只显图标且图标不被裁、无横向溢出；窄屏抽屉 9 项不溢出',
+    // ============ P0-5 方案⑤：折叠态只显图标、不溢出（桌面）；窄屏抽屉含帮助入口且不溢出 ============
+    await runCheck('P0-5 方案⑤：折叠态只显图标且图标不被裁、无横向溢出；窄屏抽屉含「操作说明」且不溢出',
       async () => {
         // 折叠态由 localStorage 偏好驱动（App 侧读 sp.sidebar === "1"）。
         const page = await newPage();
@@ -789,12 +814,18 @@ async function main() {
           const elNav = document.querySelector('.side-nav');
           return {
             nOverflow: elNav.scrollWidth - elNav.clientWidth,
-            nItems: document.querySelectorAll('aside.sidebar .nav-item').length,
           };
         });
-        assert.equal(jsNarrow.nItems, 9, `侧栏应有 9 个导航项（数据/质量/系统三组），实际 ${jsNarrow.nItems}`);
         assert.ok(jsNarrow.nOverflow <= 1,
           `窄屏抽屉不得横向溢出（scrollWidth-clientWidth=${jsNarrow.nOverflow}px）`);
+        // 只断言帮助入口存在且可导航：不钉死总数，新增功能页不应让这条随项数变脆。
+        const locManual = page.locator('aside.sidebar .nav-item', { hasText: '操作说明' });
+        assert.equal(await locManual.count(), 1,
+          '窄屏抽屉应有且仅有 1 个「操作说明」入口');
+        await locManual.click();
+        await page.waitForFunction(() => location.hash === '#/manual', null, { timeout: 5000 });
+        const locManualHeading = page.getByRole('heading', { name: '操作说明', exact: true });
+        await locManualHeading.waitFor({ timeout: 10000 });
         await page.close();
       });
 

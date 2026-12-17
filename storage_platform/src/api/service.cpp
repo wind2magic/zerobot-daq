@@ -14,8 +14,12 @@
 
 #include <unistd.h>
 
+#include <charconv>
 #include <chrono>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <system_error>
 
 #include "common/crypto.h"
 #include "common/error.h"
@@ -32,6 +36,67 @@ namespace {
 bool isMediaProjectRoute(const std::string &strRouteName);
 
 }  // namespace
+
+// ---- 主机 CPU（/proc/stat 聚合行） ----
+//
+// 只读取内核提供的累计计数器，进程内保存上一份样本；/metrics 抓取不碰 /proc。
+// 内核对 iowait 的维护并不保证单调（已知可在某些配置/虚拟化下回退），因此任何
+// 计数器回退都按"未知"处理，不能把负增量截断成 0。
+
+bool parseHostCpuStat(const std::string &strStat, HostCpuCounters &out) {
+    std::istringstream streamStat(strStat);
+    std::string strLine;
+    while (std::getline(streamStat, strLine)) {
+        if (strLine.size() < 3U || strLine.compare(0, 3U, "cpu") != 0) continue;
+        if (strLine.size() == 3U) return false;  // 聚合行缺少全部字段。
+        const char cSeparator = strLine[3];
+        if (cSeparator != ' ' && cSeparator != '\t') continue;  // cpu0 等分核行。
+        std::istringstream streamFields(strLine.substr(3));
+        HostCpuCounters countersParsed;
+        for (size_t nIndex = 0; nIndex < countersParsed.m_arrCounters.size(); ++nIndex) {
+            std::string strField;
+            if (!(streamFields >> strField)) return false;
+            uint64_t u64Value = 0;
+            const char *szBegin = strField.data();
+            const char *szEnd = szBegin + strField.size();
+            const auto [szParsed, eError] = std::from_chars(szBegin, szEnd, u64Value, 10);
+            // from_chars 对无符号拒绝负号与前缀；必须整段消费，避免 "12x" 被接受。
+            if (eError != std::errc() || szParsed != szEnd) return false;
+            countersParsed.m_arrCounters[nIndex] = u64Value;
+        }
+        out = countersParsed;
+        return true;
+    }
+    return false;
+}
+
+double hostCpuBusyRatio(const HostCpuCounters &prev, const HostCpuCounters &cur) {
+    constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
+    uint64_t u64TotalDelta = 0;
+    uint64_t u64BusyDelta = 0;
+    for (size_t nIndex = 0; nIndex < cur.m_arrCounters.size(); ++nIndex) {
+        const uint64_t u64Prev = prev.m_arrCounters[nIndex];
+        const uint64_t u64Cur = cur.m_arrCounters[nIndex];
+        if (u64Cur < u64Prev) return kUnknown;  // 计数器回退（含 iowait）即不可信。
+        const uint64_t u64Delta = u64Cur - u64Prev;
+        if (u64TotalDelta > std::numeric_limits<uint64_t>::max() - u64Delta) return kUnknown;
+        u64TotalDelta += u64Delta;
+        // idle(3) 与 iowait(4) 计入总时间，但不计入 busy。
+        if (nIndex != 3U && nIndex != 4U) {
+            if (u64BusyDelta > std::numeric_limits<uint64_t>::max() - u64Delta) return kUnknown;
+            u64BusyDelta += u64Delta;
+        }
+    }
+    if (u64TotalDelta == 0) return kUnknown;
+    return static_cast<double>(u64BusyDelta) / static_cast<double>(u64TotalDelta);
+}
+
+bool metricsSampleFresh(int64_t i64NowMs, int64_t i64SampleMs, int nRefreshSeconds) {
+    if (i64SampleMs == 0) return false;  // 从未采样。
+    // 与既有临时指标口径一致：时钟回拨导致样本"来自未来"时按 0 龄处理。
+    const int64_t i64Age = i64NowMs > i64SampleMs ? i64NowMs - i64SampleMs : 0;
+    return i64Age <= static_cast<int64_t>(nRefreshSeconds) * 3000;
+}
 
 Semaphore::Semaphore(int nLimit) : m_nLimit(nLimit) {}
 
@@ -117,11 +182,46 @@ void ApiService::sampleTemporaryMetrics() {
         logWarn("metrics.tmp_bytes_scan_failed", {{"error", errorScan.what()}});
         Metrics::instance().increment("sp_tmp_bytes_collection_errors_total");
     }
-    std::lock_guard<std::mutex> lkMetrics(m_mtxTemporaryMetrics);
-    m_optTemporaryBytes = optBytes;
-    m_dDiskAvailableRatio = dRatio;
-    m_i64TemporarySampleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    {
+        std::lock_guard<std::mutex> lkMetrics(m_mtxTemporaryMetrics);
+        m_optTemporaryBytes = optBytes;
+        m_dDiskAvailableRatio = dRatio;
+        m_i64TemporarySampleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    sampleHostCpuMetrics();
+}
+
+// 采样主机 CPU：读 /proc/stat 的聚合 cpu 行，与上一份样本求区间增量。
+//
+// - 首次采样只有累计值，没有区间，比例为未知（NaN）。
+// - 读失败、坏值、计数器回退、零增量或溢出都写 NaN 并丢弃基准，绝不当成 0 busy。
+// - 与临时指标共用 m_mtxTemporaryMetrics；抓取线程只读缓存，不做文件 I/O。
+void ApiService::sampleHostCpuMetrics() {
+    HostCpuCounters countersCurrent;
+    bool bParsed = false;
+    std::ifstream streamStat("/proc/stat");
+    if (streamStat) {
+        std::ostringstream bufferStat;
+        bufferStat << streamStat.rdbuf();
+        bParsed = parseHostCpuStat(bufferStat.str(), countersCurrent);
+    }
+    if (!bParsed) {
+        logWarn("metrics.host_cpu_sample_failed", {});
+    }
+    const int64_t i64Now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lkMetrics(m_mtxTemporaryMetrics);
+    if (bParsed) {
+        m_dHostCpuBusyRatio = m_optPreviousHostCpu.has_value()
+                                  ? hostCpuBusyRatio(*m_optPreviousHostCpu, countersCurrent)
+                                  : std::numeric_limits<double>::quiet_NaN();
+        m_optPreviousHostCpu = countersCurrent;
+    } else {
+        m_dHostCpuBusyRatio = std::numeric_limits<double>::quiet_NaN();
+        m_optPreviousHostCpu.reset();
+    }
+    m_i64HostCpuSampleMs = i64Now;
 }
 
 // 启动引擎网关；失败时写错误文案并返回 false。
@@ -134,6 +234,47 @@ bool ApiService::startEngine(std::string &strError) {
 }
 
 void ApiService::authenticate(RequestContext &ctxRequest) {
+    // CV48: parse/size/whitelist and raw header cardinality precede every session read.
+    const bool bQcHeartbeatRoute =
+        ctxRequest.m_strRouteName == "POST /v1/quality/worker-heartbeat";
+    if (bQcHeartbeatRoute) {
+        validateQcWorkerHeartbeatBody(ctxRequest);
+        const HttpRequest &req = ctxRequest.m_request;
+        if (req.headerCount("authorization") != 1) {
+            auditAuth(ctxRequest, "auth.unauthorized", "failure",
+                      {{"reason", "heartbeat_authorization_count"}});
+            throw err::unauthorized("QC Worker 心跳需要且只允许一个 Authorization: Bearer");
+        }
+        const std::string strAuth = req.headerOr("authorization", std::string());
+        const std::string strPrefix = "Bearer ";
+        if (strAuth.size() <= strPrefix.size() ||
+            strAuth.compare(0, strPrefix.size(), strPrefix) != 0 ||
+            strAuth.find(',') != std::string::npos) {
+            auditAuth(ctxRequest, "auth.unauthorized", "failure",
+                      {{"reason", "heartbeat_authorization_shape"}});
+            throw err::unauthorized("QC Worker 心跳只接受唯一 Bearer 令牌");
+        }
+        if (req.headerCount("cookie") != 0) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "heartbeat_cookie"}});
+            throw err::unauthorized("QC Worker 心跳不接受 Cookie");
+        }
+        if (req.headerCount("x-project-id") != 0) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "heartbeat_project_override"}});
+            throw err::invalidRequest("QC Worker 心跳不接受项目覆盖");
+        }
+        if (req.headerCount("x-user-id") != 0) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "heartbeat_user_override"}});
+            throw err::invalidRequest("QC Worker 心跳不接受用户覆盖");
+        }
+        if (!req.m_strQuery.empty()) {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "heartbeat_query"}});
+            throw err::invalidRequest("QC Worker 心跳不接受查询串");
+        }
+    }
     const AuthMode eMode = ctxRequest.m_pRoute != nullptr
                                ? ctxRequest.m_pRoute->m_eAuthMode
                                : AuthMode::kLegacyOrSession;
@@ -214,12 +355,24 @@ void ApiService::authenticate(RequestContext &ctxRequest) {
         std::optional<WebSessionInfo> m_optSession;
         bool m_bExpired = false;
     };
-    auto fnResolve = [this, &ctxRequest](const std::string &strCredential,
-                                        const std::string &strProjectId,
-                                        bool bCookie) -> CredentialResult {
+    // CV45：受控功能开关路由先做 no-touch 鉴权，避免 exact 503（低 voter/learner、
+    // 只读回放、malformed 激活）在 preflight 之前落一条 touch_web_session。
+    //
+    // 请求体在认证阶段尚未读取，无法只对显式 atomic_outbox:true 做无副作用 preparse；
+    // 因此本路由整体 no-touch，普通功能开关也不再刷新 last_seen。CSRF、角色、凭据
+    // 解析顺序与错误优先级完全不变；handler 仍在同一请求内完成原有 CAS/提交。
+    const bool bNoTouch =
+        ctxRequest.m_strRouteName == "POST /v1/admin/features/lineage" ||
+        ctxRequest.m_strRouteName == "POST /v1/admin/lineage/report-blob-gate/enable" ||
+        ctxRequest.m_strRouteName == "POST /v1/admin/lineage/report-blob-retire-gate/enable" ||
+        bQcHeartbeatRoute;
+    auto fnResolve = [this, &ctxRequest, bNoTouch](const std::string &strCredential,
+                                                  const std::string &strProjectId,
+                                                  bool bCookie) -> CredentialResult {
         CredentialResult result;
         try {
-            result.m_optSession = m_upWebAuth->resolveSession(strCredential, strProjectId);
+            result.m_optSession = m_upWebAuth->resolveSession(strCredential, strProjectId,
+                                                              !bNoTouch);
             return result;
         } catch (Error &errorSession) {
             if (errorSession.m_strCode != "session_expired") {
@@ -339,6 +492,14 @@ void ApiService::authenticate(RequestContext &ctxRequest) {
         if (!bCookieSession && bProjectScopedSession && !strHeaderProject.empty() && optSession->m_strProjectId != strHeaderProject) throw err::notFound("对象不存在");
         if (!optSession.has_value()) throw err::unauthorized("登录已失效");
         const WebSessionInfo &infoSession = *optSession;
+        if (bQcHeartbeatRoute && infoSession.m_strKind != "program") {
+            auditAuth(ctxRequest, "auth.forbidden", "denied",
+                      {{"reason", "heartbeat_not_program"}});
+            throw err::forbidden("QC Worker 心跳只接受 program 会话");
+        }
+        if (bQcHeartbeatRoute && infoSession.m_strProjectId.empty()) {
+            throw err::projectRequired("会话尚未选择项目");
+        }
         const std::string strExpectedUser = ctxRequest.m_request.headerOr("x-user-id", std::string());
         if (!strExpectedUser.empty() && strExpectedUser != infoSession.m_strUserId) {
             auditAuth(ctxRequest, "auth.forbidden", "denied", {{"reason", "user_mismatch"}});

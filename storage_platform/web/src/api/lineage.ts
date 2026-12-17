@@ -259,6 +259,11 @@ export interface LineageLimits {
 export interface LineageCapability {
   enabled: boolean;
   command_version: 11;
+  /**
+   * 全局 lineage feature 的原子 outbox 激活标记。旧服务端可省略；该值不是每个项目的
+   * 独立开关，项目能力读取只是回显全局标记。
+   */
+  atomic_outbox?: boolean;
   automatic_registration: boolean;
   external_import: boolean;
   supported_kinds: string[];
@@ -632,6 +637,8 @@ export interface LineageMaintenanceTask {
 export interface LineageFeatureRecord {
   revision: number;
   enabled: boolean;
+  /** 全局原子 outbox 激活标记；旧服务端响应可省略。 */
+  atomic_outbox?: boolean;
   updated_at: string;
   updated_by: LineageId;
 }
@@ -1354,14 +1361,24 @@ export class LineageClient {
     return this.request("GET", `/v1/lineage/backfills/${strId}`, { signal });
   }
 
-  /** POST /v1/admin/features/lineage：管理员开关能力（expected_revision CAS）。 */
+  /**
+   * POST /v1/admin/features/lineage：管理员开关能力（expected_revision CAS）。
+   *
+   * `optAtomicOutbox` 是全局 feature 上的可选原子 outbox 激活标记；缺省时不发送该字段
+   * （兼容旧服务端），显式布尔值才进入请求体。标记只升不降。
+   */
   setFeature(
     bEnabled: boolean,
     nExpectedRevision: number,
     strKey?: string,
+    optAtomicOutbox?: boolean,
   ): Promise<LineageFeatureRecord> {
     return this.request("POST", "/v1/admin/features/lineage", {
-      json: { expected_revision: nExpectedRevision, enabled: bEnabled },
+      json: {
+        expected_revision: nExpectedRevision,
+        enabled: bEnabled,
+        ...(optAtomicOutbox === undefined ? {} : { atomic_outbox: optAtomicOutbox }),
+      },
       idempotencyKey: strKey,
     });
   }

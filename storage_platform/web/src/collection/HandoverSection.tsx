@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { ApiClient, describeApiError, SpApiError } from "../api/client";
+import { ApiClient, describeApiError, SpApiError, type PackagePage, type PackageSummary } from "../api/client";
 import { useConfirmAction } from "../components/ConfirmDialog";
 import { CopyableId } from "../components/CopyableId";
 import {
@@ -27,7 +27,7 @@ import {
   byteLength, formatOrderRef, formatTime, intentKey, kMaxTextBytes, obj, text,
   type CollectionOrder,
 } from "./model";
-import { CollectionTaskApi } from "./taskApi";
+import { CollectionTaskApi, type TransferPage } from "./taskApi";
 import styles from "../pages/collectionTask.module.css";
 
 /** 常见的服务端业务码 → 人能照做的动作。 */
@@ -249,6 +249,127 @@ function ReceiptView({ receipt }: { receipt: ReturnReceipt }) {
   );
 }
 
+function TransferPicker({ api, taskId, kind, onSelect }: {
+  api: ApiClient;
+  taskId: string;
+  kind: "handovers" | "returns";
+  onSelect: (id: string) => void;
+}) {
+  const [page, setPage] = useState<TransferPage | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function load(cursor?: string) {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await new CollectionTaskApi(api).listTransfers(taskId, kind, cursor, controller.signal);
+      if (!controller.signal.aborted) setPage(result);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(describeFailure(err).message);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <div>
+    <button type="button" disabled={busy} onClick={() => void load()}>
+      {kind === "handovers" ? "浏览已签发交接" : "浏览已登记回执"}
+    </button>
+    {busy && <p role="status">正在读取记录…</p>}
+    {error && <p role="alert">{error}</p>}
+    {page?.items.length === 0 && <p>当前页没有记录。</p>}
+    {!!page?.items.length && <label>
+      {kind === "handovers" ? "选择交接" : "选择回执"}
+      <select value="" onChange={(event) => onSelect(event.target.value)}>
+        <option value="" disabled>请选择</option>
+        {page.items.map((item) => <option key={item.transfer_id} value={item.transfer_id}>
+          {item.transfer_id}{item.status ? ` · ${returnBatchLabel(item.status)}` : ""}
+        </option>)}
+      </select>
+    </label>}
+    {page?.next_cursor && <button type="button" disabled={busy}
+      onClick={() => void load(page.next_cursor ?? undefined)}>下一页</button>}
+  </div>;
+}
+
+function ReturnPackagePicker({ api, taskId, onSelect }: {
+  api: ApiClient;
+  taskId: string;
+  onSelect: (artifact: ReturnArtifact) => void;
+}) {
+  const [page, setPage] = useState<PackagePage | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function load(pkg?: PackageSummary, cursor?: string) {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      if (pkg) {
+        const info = await api.getVersion(pkg.package_id, pkg.version, controller.signal);
+        const entry = info.manifest?.entries.find((file) => file.path === "manifest.json" && file.role === "raw");
+        if (info.state !== "PUBLISHED" || info.manifest?.metadata.tags?.kind !== "collection_capture" || !entry) {
+          throw new Error("该发布版本缺少采集回流清单");
+        }
+        const parsed = parseReturnArtifact(JSON.stringify({
+          package_id: pkg.package_id, version: pkg.version, path: entry.path,
+          sha256: entry.sha256, manifest_digest: info.manifest_digest,
+        }));
+        if (!parsed.value) throw new Error(`固定引用无效：${parsed.error ?? ""}`);
+        const bytes = await api.getBlobBytes(entry.blob_id, {
+          signal: controller.signal, maxBytes: 8 * 1024 * 1024,
+        });
+        const manifest = obj(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+        if (text(obj(manifest.collection_task_ref).collection_task_id) !== taskId) {
+          throw new Error("该返回包属于另一个采集任务");
+        }
+        if (!controller.signal.aborted) onSelect(parsed.value);
+      } else {
+        const result = await api.listPackages({
+          tags: { kind: "collection_capture" }, limit: 50, cursor, signal: controller.signal,
+        });
+        if (!controller.signal.aborted) setPage(result);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(describeFailure(err).message);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <div>
+    <button type="button" disabled={busy} onClick={() => void load()}>浏览已发布返回包</button>
+    {busy && <p role="status">正在读取返回包…</p>}
+    {error && <p role="alert">{error}</p>}
+    {page?.items.length === 0 && <p>当前页没有已发布的返回包。</p>}
+    {!!page?.items.length && <label>
+      返回包版本
+      <select value="" disabled={busy} onChange={(event) => {
+        const selected = page.items.find((item) => item.package_id === event.target.value);
+        if (selected) void load(selected);
+      }}>
+        <option value="" disabled>请选择</option>
+        {page.items.map((item) => <option key={item.package_id} value={item.package_id}>
+          {item.tags.transfer_id || item.package_id} · v{item.version}
+        </option>)}
+      </select>
+    </label>}
+    {page?.next_cursor && <button type="button" disabled={busy}
+      onClick={() => void load(undefined, page.next_cursor ?? undefined)}>下一页</button>}
+  </div>;
+}
+
 export interface HandoverSectionProps {
   /** 已绑定当前项目与用户的客户端。 */
   api: ApiClient;
@@ -422,9 +543,8 @@ export function HandoverSection({
     }
   }
 
-  async function loadHandover() {
+  async function loadHandover(strTransfer = strLookupId.trim()) {
     const strTask = strTaskId;
-    const strTransfer = strLookupId.trim();
     if (!isTransferId(strTransfer)) {
       setStrHandoverError({ message: "transfer_id 格式无效。", hint: "使用 1–64 位字母、数字、- 或 _。", code: "" });
       return;
@@ -545,9 +665,8 @@ export function HandoverSection({
     await submitReturn(artifact, true);
   }
 
-  async function loadReturn() {
+  async function loadReturn(strTransfer = strReturnLookupId.trim()) {
     const strTask = strTaskId;
-    const strTransfer = strReturnLookupId.trim();
     if (!isTransferId(strTransfer)) {
       setStrReturnError({ message: "transfer_id 格式无效。", hint: "使用 1–64 位字母、数字、- 或 _。", code: "" });
       return;
@@ -650,6 +769,8 @@ export function HandoverSection({
           <p className={styles.footnote}>
             只读用户也可按 transfer_id 读取；读取不会改变任务状态。
           </p>
+          <TransferPicker key={`${api.scopeId}|${strTaskId}|${optHandover?.transfer_id ?? ""}`}
+            api={api} taskId={strTaskId} kind="handovers" onSelect={(id) => void loadHandover(id)} />
           <div className={styles.lookupRow}>
             <div className={styles.field}>
               <label htmlFor={`${idPrefix}-lookup`}>transfer_id</label>
@@ -686,9 +807,11 @@ export function HandoverSection({
         <div className={styles.handoverPanel}>
           <h4>登记返回包</h4>
           <p className={styles.footnote}>
-            粘贴离线工具生成的固定引用；返回包文件先用既有工具发布，此处不提供上传。
+            先用离线工具发布返回包，再选择版本或填写固定引用。
             登记不会把条目算作质检通过或合格。
           </p>
+          {bReturnFormEnabled && <ReturnPackagePicker key={`${api.scopeId}|${strTaskId}`}
+            api={api} taskId={strTaskId} onSelect={(artifact) => setStrArtifactRaw(JSON.stringify(artifact, null, 2))} />}
           {bPendingReturnsEnabled && jsReturnRetry.pendingReference > 0 && optReceipt !== null && (
             <div className={styles.note} role="status" data-testid="pending-return-retry">
               <p>
@@ -741,6 +864,8 @@ export function HandoverSection({
           <p className={styles.footnote}>
             回执可以迟到；按返回包 transfer_id 读取，显示平台接收结论与执行方报告事实。
           </p>
+          <TransferPicker key={`${api.scopeId}|${strTaskId}|${optReceipt?.transfer_id ?? ""}`}
+            api={api} taskId={strTaskId} kind="returns" onSelect={(id) => void loadReturn(id)} />
           <div className={styles.lookupRow}>
             <div className={styles.field}>
               <label htmlFor={`${idPrefix}-return-lookup`}>transfer_id</label>

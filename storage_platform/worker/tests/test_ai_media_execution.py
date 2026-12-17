@@ -308,6 +308,7 @@ def _annotation_model(result: media.MaterializeResult) -> Dict[str, Any]:
             "evidence_ids": [str_evidence],
             "rationale": "合成片段中的抓取候选。",
             "confidence": 0.8,
+            "note": "机械臂接近并抓取目标物体。",
         }],
         "limitations": [],
     }

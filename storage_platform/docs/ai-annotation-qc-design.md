@@ -405,8 +405,11 @@ Responses input_tokens/output_tokens 与 Chat prompt_tokens/completion_tokens，
 为有限枚举数组：`SPARSE_FRAMES|OCCLUSION|STATE_UNKNOWN|ACTION_UNKNOWN|TIME_UNCERTAIN`，只能表示已输入数据的限制。
 缺口和 limitations 分开保存，模型不能删除 Worker 记录的输入缺口。
 
-标注 item 为 `{kind,label_id,start_us,end_us,attrs,evidence_ids,rationale,confidence}`；kind 为 interval/point，
-attrs 固定 `{arm,object_id}`，值可 null，arm 为 left/right/both；非空 object_id 满足既有属性约束。
+标注 item 为 `{kind,start_us,end_us,attrs,evidence_ids,rationale,confidence,note}`，`label_id` 可省略
+（2026-12-10：无预设标签时模型只输出自由文本 `note`，它就是该 clip 自己的标签；激活批准了标签时才出现
+可选的 `label_id`，且必须取自该 kind 的冻结白名单；`note` 对每条 item 必填、非空、≤512 UTF-8 字节）。
+kind 为 interval/point，attrs 固定 `{arm,object_id}`，值可 null，arm 为 left/right/both；
+非空 object_id 满足既有属性约束。
 QC item 为 `{category,severity,rule_id,start_us,end_us,evidence_ids,message,recommendation,confidence}`；
 category 固定 `ANNOTATION_BOUNDARY|LABEL_SEMANTICS|VISUAL_QUALITY|SIGNAL_CONSISTENCY|INPUT_LIMITATION`，
 severity 为 INFO/P1/P2/P3，rule_id 为已输入规则 ID 或 `AI:<category>`。confidence 为 `[0,1]` 有限数或 null，

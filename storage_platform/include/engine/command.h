@@ -142,7 +142,48 @@ inline constexpr uint64_t kSelectWebProjectV2CommandVersion = 39;
 // - apply 侧只接受 `quality_workflow` + `operation=snapshot-freeze` 的结构；低 cv 历史
 //   quality_workflow 命令仍按各自历史语义重放。
 inline constexpr uint64_t kTrainingFreezeUniqueSourceCommandVersion = 40;
-inline constexpr uint64_t kCurrentCommandVersion = kTrainingFreezeUniqueSourceCommandVersion;
+// 41 = 固定复采提案承接与确认，同批写入任务 × 场景承诺。此版本只接受复采建议，
+// 历史 cv41 复采命令的重放语义与绑定形状保持逐字节不变。
+inline constexpr uint64_t kActiveLearningProposalCommandVersion = 41;
+// 42 = 定向复采取消、缺额结项与额度结算。
+inline constexpr uint64_t kRecollectionSettlementCommandVersion = 42;
+// 43 = 固定待标注提案承接与确认。只承接 annotate_existing 建议，独立 op/版本；
+// 不得把 cv41 的复采语义扩展到待标注，也不得让 cv43 执行复采入账。
+inline constexpr uint64_t kActiveLearningAnnotationProposalCommandVersion = 43;
+// 44 = 自动 Placement（P3）的固定复制边界。三条独立 op：
+//   - placement_auto_begin：IDLE/COMPLETE -> PLANNING，持久化 prior 状态/节点与目标；
+//   - placement_auto_start：PLANNING -> RUNNING，推进 epoch 并持久化自动标记与生效带宽；
+//   - placement_auto_abort：PLANNING -> prior IDLE/COMPLETE，恢复原活动节点。
+// 独立字面量：只有全体成员明确支持 44 才允许提交；旧 cv43 二进制重放这些 op 时因
+// cv 高于其最高支持版本 fail-stop，而不是把自动迁移当成旧的手动迁移静默接受。
+inline constexpr uint64_t kPlacementAutoCommandVersion = 44;
+// 45 = 全局单调 atomic_outbox 激活边界。独立 op：
+//   - lineage_atomic_outbox_activate_v1：一次性激活全局 marker；必须 atomic_outbox=true。
+// 旧 cv44 二进制重放该 op 时因 cv 高于其最高支持版本 fail-stop；普通 lineage_admin 仍
+// 保持 cv=11，不能用 cv45 的 lineage_admin 绕过激活语义。
+inline constexpr uint64_t kAtomicOutboxCommandVersion = 45;
+// 46 = 血缘投影（CV46）独立命令族 `lineage_projection_v1` 的固定复制边界。
+// 只有全体成员明确支持 46 才允许提交 begin/page/finish/retire；旧 cv45 二进制重放该 op
+// 时因 cv 高于其最高支持版本 fail-stop，不会把投影切换当成旧维护命令静默接受。
+inline constexpr uint64_t kLineageProjectionCommandVersion = 46;
+// 47 = Phase A report Blob 独立命令族（`lineage_report_blob_*`）的固定复制边界。
+// 只有全体已提交 voter+learner 明确支持 47 才允许激活 gate 或提交 stage/commit/publish/
+// purge；旧 cv46 二进制重放这些 op 时因 cv 高于其最高支持版本 fail-stop，而不是把新的
+// 写前 hold/typed owner 语义当成历史 query publish/purge 静默接受。常量固定为 47，不随
+// 未来最高版本漂移。
+inline constexpr uint64_t kLineageReportBlobCommandVersion = 47;
+// 48 = QC Worker readiness 登记与心跳的固定复制边界。两个独立 op：
+//   - set_qc_worker_readiness_v1：管理员登记/停用 + generation CAS；
+//   - qc_worker_heartbeat_v1：Program Bearer 心跳，Leader-only、30s 节奏。
+inline constexpr uint64_t kQcWorkerReadinessCommandVersion = 48;
+// 49 = 复采结项与取消闭环语义收紧的固定复制边界：
+//   - 普通结项对带 recollection_allocation 的任务强制执行单安全结清校验；
+//   - completed/cancelled 任务允许 cancel-request / cancel-confirm 补齐停单回执；
+//   - active_learning/collection_task 范围检查纳入已结项/已取消任务的未结清执行单。
+// 旧 cv<=48 命令保持原字节重放语义不变（历史 Raft 日志重放与旧节点结果一致）。
+inline constexpr uint64_t kRecollectionStrictCloseCommandVersion = 49;
+inline constexpr uint64_t kCurrentCommandVersion =
+    kRecollectionStrictCloseCommandVersion;
 // 块记录与上传分片引用原子登记；旧成员必须先升级，不能忽略新字段继续施加。
 inline constexpr uint64_t kUploadPartAtomicCommandVersion = 8;
 // 基线版本：无 cv 字段的存量日志按此处理。
@@ -196,6 +237,8 @@ inline constexpr uint64_t kLineageCommandVersion = 11;
 //   `lineage_query_purge` 的墓碑形状、`lineage_rebuild` 的阶段字段）保持字节级语义不变；
 //   维护族只**新增**动作，不改旧 op 的语义。
 inline constexpr uint64_t kLineageMaintenanceCommandVersion = 24;
+/** @brief CV47 report Blob Phase B / adoption fixed ops. */
+inline constexpr uint64_t kReportBlobCommandVersion = 47;
 // 25 = 线上反馈 FULL raw 的复制预留/旧包接管（reserve_feedback_raw_v1）的历史最低登记版本。
 //
 // - 独立字面量：登记值固定为 25，不随 kCurrentCommandVersion 漂移，旧 cv25 日志因此仍被
@@ -346,6 +389,11 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         {"placement_advance", 5},
         {"placement_retire_ack", 5},
         {"placement_retire_complete", 5},
+        // cv=44：自动 Placement 的 begin/start/abort。独立 op 名与版本边界；apply 分支
+        // 与登记同批提交。
+        {"placement_auto_begin", kPlacementAutoCommandVersion},
+        {"placement_auto_start", kPlacementAutoCommandVersion},
+        {"placement_auto_abort", kPlacementAutoCommandVersion},
         {"repair_control", 5},
         {"claim_repair_task_v2", 5},
         {"report_repair_task_v2", 5},
@@ -454,6 +502,11 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         // cv=10：能力感知领取。apply 分支与登记同批提交；旧 claim_conversion 不登记，
         // 保持基线 cv=1 与历史语义（旧二进制只认基线，才能在混跑窗口继续领取旧任务）。
         {"claim_conversion_v2", kClaimConversionCapabilityCommandVersion},
+        // cv=45：独立原子 outbox 激活 op。登记与 apply 分支同批提交；旧二进制重放时
+        // 先因版本上限 fail-stop，而不是把 marker 激活当普通 lineage_admin 静默接受。
+        {"lineage_atomic_outbox_activate_v1", kAtomicOutboxCommandVersion},
+        {"set_qc_worker_readiness_v1", kQcWorkerReadinessCommandVersion},
+        {"qc_worker_heartbeat_v1", kQcWorkerReadinessCommandVersion},
         {"lineage_admin", kLineageCommandVersion},
         {"lineage_ingest", kLineageCommandVersion},
         {"lineage_import_commit", kLineageCommandVersion},
@@ -470,12 +523,33 @@ inline uint64_t minimumCommandVersionForOp(const std::string &strOp) {
         // 都只经维护 op 提交；`lineage_query_purge_v2` 只新增"墓碑+计数同批"语义。
         {"lineage_maintenance_v1", kLineageMaintenanceCommandVersion},
         {"lineage_query_purge_v2", kLineageMaintenanceCommandVersion},
+        // cv=47：report Blob Phase B / adoption fixed ops。与 apply 分支同批登记。
+        {"lineage_report_blob_retire_gate_activate_v1", kReportBlobCommandVersion},
+        {"lineage_report_blob_retire", kReportBlobCommandVersion},
+        {"lineage_report_blob_retire_complete", kReportBlobCommandVersion},
+        {"lineage_report_blob_adopt_scan", kReportBlobCommandVersion},
+        {"lineage_report_blob_retire_scan", kReportBlobCommandVersion},
+        // cv46：投影 begin/page/finish/retire。独立 op 名让旧二进制先因版本上限 fail-stop；
+        // 登记表与 apply 分支同批提交。
+        {"lineage_projection_v1", kLineageProjectionCommandVersion},
+        // cv47：Phase A report Blob gate 激活与 stage/chunk-commit/publish/purge。
+        // 全部固定为字面 47，登记与 apply 分支同批提交。
+        {"lineage_report_blob_gate_activate_v1", kLineageReportBlobCommandVersion},
+        {"lineage_report_blob_stage_v1", kLineageReportBlobCommandVersion},
+        {"lineage_report_blob_chunk_commit_v1", kLineageReportBlobCommandVersion},
+        {"lineage_report_blob_publish_v1", kLineageReportBlobCommandVersion},
+        {"lineage_report_blob_purge_v1", kLineageReportBlobCommandVersion},
         // 主动学习人工工作流：旧 cv=14 唯一 op；类型化结果走独立 cv=15 op；
         // 复采当前有效性复核走独立 cv=16 op。
         {"active_learning_v1", kActiveLearningCommandVersion},
         {"active_learning_typed_result_v1", kActiveLearningTypedResultCommandVersion},
         {"active_learning_recollection_recheck_v1",
          kActiveLearningRecollectionRecheckCommandVersion},
+        {"active_learning_proposal_v1", kActiveLearningProposalCommandVersion},
+        {"active_learning_annotation_proposal_v1",
+         kActiveLearningAnnotationProposalCommandVersion},
+        {"active_learning_recollection_cancel_v1", kRecollectionSettlementCommandVersion},
+        {"collection_task_recollection_settlement_v1", kRecollectionSettlementCommandVersion},
         // 采集任务与执行单管理：独立 cv=17 复制边界；登记与 apply 分支同批提交。
         {"collection_task_v1", kCollectionTaskCommandVersion},
         // 采集任务修订模型：cv=18；旧任务继续走 cv=17。
@@ -591,6 +665,11 @@ inline constexpr char kPruneAdminAudit[] = "prune_admin_audit";
 inline constexpr char kPutObject[] = "put_object";
 inline constexpr char kDeleteObject[] = "delete_object";
 inline constexpr char kPutChunk[] = "put_chunk";
+// 自动 Placement（cv=44）：Leader 维护线程提交的三条状态转移命令。独立 op 名保证旧
+// 二进制在重放时 fail-stop，而不是把手动 placement_begin 的语义套到自动尝试上。
+inline constexpr char kPlacementAutoBegin[] = "placement_auto_begin";
+inline constexpr char kPlacementAutoStart[] = "placement_auto_start";
+inline constexpr char kPlacementAutoAbort[] = "placement_auto_abort";
 inline constexpr char kAllocChunkGenerations[] = "alloc_chunk_generations";
 inline constexpr char kPutPackageVersion[] = "put_package_version";
 inline constexpr char kPutPackageMeta[] = "put_package_meta";
@@ -804,6 +883,12 @@ inline constexpr char kSetQualityProjectActivation[] = "set_quality_project_acti
 // - lineage_ingest：内部登记一批已规范化的 native_fact；apply 重新校验规范性与注册表，
 //   事实/实体/边/项目序号在同一 WriteBatch 提交。不开放为 HTTP 写接口。
 inline constexpr char kLineageAdmin[] = "lineage_admin";
+// cv45：全局单调 atomic_outbox 激活。独立 op/精确版本，必须 atomic_outbox=true；
+// 缺省/false 仍走 lineage_admin 的旧 CAS 语义，不能清除已激活 marker。
+inline constexpr char kLineageAtomicOutboxActivateV1[] =
+    "lineage_atomic_outbox_activate_v1";
+inline constexpr char kQcWorkerReadinessSetV1[] = "set_qc_worker_readiness_v1";
+inline constexpr char kQcWorkerHeartbeatV1[] = "qc_worker_heartbeat_v1";
 inline constexpr char kLineageIngest[] = "lineage_ingest";
 // 固定水位查询报告：发布把完整已枚举报告与摘要一次提交；清理写轻量墓碑，报告正文不再返回。
 inline constexpr char kLineageImportCommit[] = "lineage_import_commit";
@@ -820,6 +905,14 @@ inline constexpr char kActiveLearningV1[] = "active_learning_v1";
 inline constexpr char kActiveLearningTypedResultV1[] = "active_learning_typed_result_v1";
 inline constexpr char kActiveLearningRecollectionRecheckV1[] =
     "active_learning_recollection_recheck_v1";
+inline constexpr char kActiveLearningProposalV1[] = "active_learning_proposal_v1";
+// 固定待标注提案承接（cv=43）：只承接 annotate_existing，独立于 cv41 复采提案。
+inline constexpr char kActiveLearningAnnotationProposalV1[] =
+    "active_learning_annotation_proposal_v1";
+inline constexpr char kActiveLearningRecollectionCancelV1[] =
+    "active_learning_recollection_cancel_v1";
+inline constexpr char kCollectionTaskRecollectionSettlementV1[] =
+    "collection_task_recollection_settlement_v1";
 // 采集任务与执行单管理（cv=17）：任务生命周期、固定 Episode 登记、重新核验、处置、
 // 结项与重开都只经这一条 op 提交；未知子操作在 apply 内拒绝。
 inline constexpr char kCollectionTaskV1[] = "collection_task_v1";
@@ -838,6 +931,13 @@ inline constexpr char kCollectionTaskOrderReportV1[] = "collection_task_order_re
 inline constexpr char kCollectionTaskCompletionV1[] = "collection_task_completion_v1";
 inline constexpr char kLineageImportState[] = "lineage_import_state";
 inline constexpr char kLineageImportTransition[] = "lineage_import_transition";
+inline constexpr char kLineageReportBlobRetire[] = "lineage_report_blob_retire";
+inline constexpr char kLineageReportBlobRetireComplete[] =
+    "lineage_report_blob_retire_complete";
+inline constexpr char kLineageReportBlobAdoptScan[] = "lineage_report_blob_adopt_scan";
+inline constexpr char kLineageReportBlobRetireScan[] = "lineage_report_blob_retire_scan";
+inline constexpr char kLineageReportBlobRetireGateActivateV1[] =
+    "lineage_report_blob_retire_gate_activate_v1";
 inline constexpr char kLineageQueryPublish[] = "lineage_query_publish";
 inline constexpr char kLineageQueryPurge[] = "lineage_query_purge";
 // cv24 报告清理：与 cv11 `lineage_query_purge` 同形输入，但在墓碑之外**同批**递减
@@ -913,6 +1013,19 @@ inline constexpr char kAiTaskCreateQcSyncEpisodeV1[] =
 // 血缘维护族（cv=24）。单个 op、多 action：报告配额校正、导入租约续期与退役 building
 // 代回收共用同一 apply 分支，未知 action 在 apply 内拒绝。
 inline constexpr char kLineageMaintenanceV1[] = "lineage_maintenance_v1";
+// cv46：血缘投影命令族。begin 由公开重建 API 以 admin 提交；page/finish/retire 由
+// 同步公开路径或系统维护以 internal 提交。
+inline constexpr char kLineageProjectionV1[] = "lineage_projection_v1";
+// cv47：Phase A report Blob 独立命令族。gate 激活是全局管理动作；stage/chunk-commit/
+// publish 由只读 trace/impact 路由在 gate 启用后提交（仍沿用 data.read 授权）；purge 是
+// data.manage。每个 op 在 apply 内重新校验精确 gate/fence/幂等身份。
+inline constexpr char kLineageReportBlobGateActivateV1[] =
+    "lineage_report_blob_gate_activate_v1";
+inline constexpr char kLineageReportBlobStageV1[] = "lineage_report_blob_stage_v1";
+inline constexpr char kLineageReportBlobChunkCommitV1[] =
+    "lineage_report_blob_chunk_commit_v1";
+inline constexpr char kLineageReportBlobPublishV1[] = "lineage_report_blob_publish_v1";
+inline constexpr char kLineageReportBlobPurgeV1[] = "lineage_report_blob_purge_v1";
 /**
  * @brief 创建不可变项目质量配置（cv=10）。
  * @param jsConfig 配置正文；apply 再次校验并据此重算摘要与 config_id。
@@ -954,6 +1067,43 @@ std::string encodeLineageAdmin(bool bEnabled, uint64_t u64ExpectedRevision,
                                const std::string &strIdempotencyTenant = std::string(),
                                const std::string &strIdempotencyKey = std::string(),
                                const std::string &strIdempotencyFingerprint = std::string());
+/**
+ * @brief 一次性激活全局 atomic_outbox marker（cv=45）。
+ *
+ * @param u64ExpectedRevision 当前功能记录 revision；apply 内严格 CAS。
+ * @param bEnabled 同一批次写入的功能开关值；marker 可与 enabled=false 共存。
+ * @param u64LeaderTerm/u64LeaderEpoch/u64ExpectedConfIndex 提交侧同步探测时的
+ *        Leader 身份与已提交配置索引；最终 append 围栏据此拒绝换任/配置变化。
+ * @note apply 不读时钟；\p strUpdatedAt 仅作为记录字段由入口固化。
+ */
+std::string encodeLineageAtomicOutboxActivate(
+    bool bEnabled, uint64_t u64ExpectedRevision, const std::string &strUpdatedAt,
+    int64_t i64NowMs, uint64_t u64LeaderTerm, uint64_t u64LeaderEpoch,
+    uint64_t u64ExpectedConfIndex, const std::string &strIdempotencyTenant,
+    const std::string &strIdempotencyKey, const std::string &strIdempotencyFingerprint);
+/**
+ * @brief 激活 Phase A report Blob gate（cv=47，固定独立 op）。
+ *
+ * @param strExpectedMode `absent` 或 `exact`；`exact` 时 \p strExpectedValue 必须是当前
+ *        marker 的原始字节（严格 CAS；损坏/异值一律冲突）。
+ * @param strActivationId 32hex 激活身份；同幂等键重试必须保持不变。
+ * @param strFingerprint 64hex 规范化激活输入指纹；写入 marker 与回执供严格回放。
+ * @param u64LeaderTerm/u64LeaderEpoch/u64ExpectedConfIndex 提交侧同步探测的 Leader 身份与
+ *        已提交配置索引；最终 append 围栏据此拒绝换任/配置变化。
+ */
+std::string encodeLineageReportBlobGateActivate(
+    const std::string &strExpectedMode, const std::string &strExpectedValue,
+    const std::string &strActivationId, const std::string &strFingerprint, int64_t i64NowMs,
+    uint64_t u64LeaderTerm, uint64_t u64LeaderEpoch, uint64_t u64ExpectedConfIndex,
+    const std::string &strIdempotencyTenant, const std::string &strIdempotencyKey);
+/** @brief STAGE 命令（cv=47）：正文由受信路由构造，apply 重新校验全部身份/fence。 */
+std::string encodeLineageReportBlobStage(Json jsFields);
+/** @brief 精确 chunk inventory 登记（cv=47）；不使用普通代际分配路径。 */
+std::string encodeLineageReportBlobChunkCommit(Json jsFields);
+/** @brief PUBLISH（cv=47）：携带 durable 副本证明与 v2 回执头。 */
+std::string encodeLineageReportBlobPublish(Json jsFields);
+/** @brief 逻辑 PURGE（cv=47）：只写墓碑/配额/typed owner，不物理删除。 */
+std::string encodeLineageReportBlobPurge(Json jsFields);
 /**
  * @brief 登记一批已规范化的 native_fact（内部命令）。
  * @param vFacts 已通过 lineage::normalizeNativeFact 的事实；apply 再次校验。
@@ -1882,6 +2032,28 @@ std::string encodePutTokenAdmin(const std::string &strDigest, const std::string 
  *   （§3.1 第 5 条），不提供在线撤销原语。
  */
 std::string encodeAdminEnableSafeBlobGc(const AdminEnvelope &env);
+/** @brief CV47 Phase B single-direction activation; Phase A + chunk_gc_v2 checked in apply. */
+std::string encodeLineageReportBlobRetireGateActivate(
+    const std::string &strExpectedMode, const std::string &strExpectedValue,
+    const std::string &strActivationId, const std::string &strFingerprint,
+    int64_t i64NowMs, uint64_t u64Term, uint64_t u64LeaderEpoch,
+    uint64_t u64ConfIndex, const std::string &strIdemTenant,
+    const std::string &strIdemKey);
+/** @brief Bounded legacy adoption page. */
+std::string encodeLineageReportBlobAdoptScan(uint64_t u64Limit);
+/** @brief Bounded PURGED candidate page (cursor only; caller issues retire). */
+std::string encodeLineageReportBlobRetireScan(uint64_t u64Limit, int64_t i64NowMs);
+/** @brief Phase B retire plan/apply command for one typed PURGED report. */
+std::string encodeLineageReportBlobRetire(const std::string &strProjectId,
+                                          const std::string &strQueryId,
+                                          const std::string &strBlobId,
+                                          int64_t i64NowMs);
+/** @brief Phase B completion with exact chunk/generation and per-replica outcomes. */
+std::string encodeLineageReportBlobRetireComplete(
+    const std::string &strProjectId, const std::string &strBlobId,
+    const std::string &strChunkId, uint64_t u64ChunkGeneration,
+    uint64_t u64OwnerGeneration, const std::string &strExpectedRetireValue,
+    const std::string &strExpectedOwnerValue, const std::vector<Json> &vReplicaOutcomes);
 std::string encodeAdminEnableChunkRefIndex(const AdminEnvelope &env);
 /**
  * @brief 第三个标记的管理命令层启用：cv 同样是字面 3（kCancelResolutionCommandVersion）。

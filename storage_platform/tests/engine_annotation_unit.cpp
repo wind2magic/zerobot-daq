@@ -2976,6 +2976,8 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
     const std::string strSid2(32, '3');
     const std::string strSid3(32, '4');
     const std::string strSidEdge(32, '5');
+    const std::string strSidNoLabel(32, 'a');
+    const std::string strSidNeither(32, 'b');
     const uint64_t u64StartUs = 0;
     const uint64_t u64EndUs = 9000000;
     const uint64_t u64LabelRevision = 7;
@@ -3187,6 +3189,17 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
     jsProjection.push_back(fnItem(strSid3, "interval", 4000000, 5000000, false,
                                   Json{{"arm", nullptr}, {"object_id", nullptr}}));
     jsProjection.push_back(fnItem(strSidEdge, "interval", 0, 1000000, true, Json::object()));
+    // 未提升 clip 标签：候选缺省 label_id，note 承载标签文本；另一条两者都没有应被拒绝。
+    Json jsNoLabelItem = fnItem(strSidNoLabel, "point", 6000000, 6000000, false, Json::object());
+    jsNoLabelItem.erase("label_id");
+    jsNoLabelItem["note"] = "未提升标签";
+    jsProjection.push_back(jsNoLabelItem);
+    Json jsNeitherItem = fnItem(strSidNeither, "point", 7000000, 7000000, false, Json::object());
+    jsNeitherItem.erase("label_id");
+    jsProjection.push_back(jsNeitherItem);
+    // 第二条候选带自由文本 note（含换行）：导入必须原样写入事件，且来源/导入摘要覆盖这段文本。
+    const std::string strAiNote = "AI 生成备注：\n夹取阶段";
+    jsProjection[1]["note"] = strAiNote;
     Json jsResult = {{"schema", "sp_ai_result_v1"}, {"items", Json::array()}};
     ai::AiWindowResultCommand result;
     result.m_strProjectId = strProject;
@@ -3226,6 +3239,71 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
               resWrongActor.m_jsBody["error"].value("code", std::string()) == "lease_conflict",
           "AI 导入：操作者非租约持有者 -> 409 lease_conflict");
 
+    // 标签停用后导入必须 ai_stale，且不推进草稿；恢复后继续正常流程。
+    AnnotationLabelSetRecord inactiveLabels = labels;
+    inactiveLabels.m_vLabels[0].m_bActive = false;
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProject),
+                            encodeAnnotationLabels(inactiveLabels)),
+          "AI 导入：标签停用写入");
+    EngineResult resStaleLabel = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1},
+        "ai-import-inactive-label", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resStaleLabel.m_nStatus == 409 &&
+              resStaleLabel.m_jsBody["error"].value("code", std::string()) == "ai_stale",
+          "AI 导入：停用标签 -> 409 ai_stale（实际 " +
+              std::to_string(resStaleLabel.m_nStatus) + " " +
+              sp::dumpJson(resStaleLabel.m_jsBody) + "）");
+    const auto optEpisodeAfterStaleRaw =
+        pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+    const auto optEpisodeAfterStale =
+        optEpisodeAfterStaleRaw.has_value()
+            ? decodeAnnotationEpisode(*optEpisodeAfterStaleRaw)
+            : std::optional<AnnotationEpisodeRecord>();
+    check(optEpisodeAfterStale.has_value() &&
+              optEpisodeAfterStale->m_u64DraftRevision == 0 &&
+              optEpisodeAfterStale->m_strDraftJson == "[]",
+          "AI 导入：停用标签拒绝不写草稿");
+    check(pMeta->putGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProject),
+                            encodeAnnotationLabels(labels)),
+          "AI 导入：标签恢复启用");
+
+    // 缺省 label_id + 非空 note：note 成为 clip 标签，事件不带 label_id；后续 AI 草稿
+    // 保存仍能对账（来源与事件都不含 label_id）。
+    EngineResult resNoLabelImport = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSidNoLabel},
+        "ai-import-nolabel", strUser, Json{{"session_digest", strSessionDigest}});
+    const Json jsNoLabelEvents =
+        resNoLabelImport.m_jsBody.value("events", Json::array());
+    check(resNoLabelImport.m_nStatus == 200 && jsNoLabelEvents.size() == 1 &&
+              !jsNoLabelEvents[0].contains("label_id") &&
+              jsNoLabelEvents[0].value("note", std::string()) == "未提升标签",
+          "AI 导入：缺省 label_id 的候选以 note 作为 clip 标签（实际 " +
+              std::to_string(resNoLabelImport.m_nStatus) + " " +
+              sp::dumpJson(resNoLabelImport.m_jsBody) + "）");
+    EngineResult resNoLabelSave = engine.annotationSaveDraftAi(
+        strProject, strPackageId, 0, strLeaseToken, 1, jsNoLabelEvents, Json::object(),
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resNoLabelSave.m_nStatus == 200 &&
+              resNoLabelSave.m_jsBody.value("draft_revision", uint64_t{0}) == 2,
+          "AI 保存：缺省 label_id 的 AI 事件对账成功（实际 " +
+              std::to_string(resNoLabelSave.m_nStatus) + " " +
+              sp::dumpJson(resNoLabelSave.m_jsBody) + "）");
+    // 既无 label_id 又无 note：整批拒绝，不写草稿。
+    EngineResult resNeither = engine.annotationAiImport(
+        strProject, strPackageId, 0, strLeaseToken, 2, strTaskId, {strSidNeither},
+        "ai-import-neither", strUser, Json{{"session_digest", strSessionDigest}});
+    check(resNeither.m_nStatus == 422 &&
+              resNeither.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_invalid_result",
+          "AI 导入：既无标签又无 note 的候选被拒绝（实际 " +
+              std::to_string(resNeither.m_nStatus) + " " +
+              sp::dumpJson(resNeither.m_jsBody) + "）");
+    // 恢复种子草稿，继续既有用例的修订号编号。
+    check(pMeta->putGeneric(MetaState::cfMeta(),
+                            keyAnnotationEpisode(strProject, strPackageId, 0),
+                            encodeAnnotationEpisode(episode)),
+          "AI 导入：恢复种子草稿");
+
     // 正常导入两条候选。
     EngineResult resImport = engine.annotationAiImport(
         strProject, strPackageId, 0, strLeaseToken, 0, strTaskId, {strSid1, strSid2},
@@ -3246,9 +3324,9 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
               !jsImported[1].value("attrs", Json::object()).contains("arm") &&
               jsImported[1].value("attrs", Json::object()).value("object_id", std::string()) ==
                   "obj-1" &&
-              jsImported[0].value("note", std::string("x")).empty() &&
+              jsImported[0].value("note", std::string("x")) == "reach" &&
               jsImported[0].value("event_id", std::string()).size() == 32,
-          "AI 导入：事件归一化（null attrs 省略、note 为空、确定性 ID）");
+          "AI 导入：事件归一化（null attrs 省略、缺 note 从标签名补齐、确定性 ID）");
     check(jsSourcesImported[0].value("task_id", std::string()) == strTaskId &&
               jsSourcesImported[0].value("window_id", std::string()) == create.m_strWindowId &&
               jsSourcesImported[0].value("result_digest", std::string()) == result.m_strResultDigest &&
@@ -3258,6 +3336,29 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
                       .value("label_revision", uint64_t{0}) == u64LabelRevision &&
               sp::dumpJson(jsSourcesImported).find("model prose") == std::string::npos,
           "AI 导入：来源为紧凑证据快照且不含模型正文");
+    // note 进入事件正文；有 label_id 但缺 note 的候选从项目标签名补齐。
+    check(jsImported[1].value("note", std::string()) == strAiNote,
+          "AI 导入：候选 note 写入事件");
+    const Json &jsSourceWithNote = jsSourcesImported[1];
+    const Json jsSourceEventWithNote =
+        jsSourceWithNote.value("source_event", Json::object());
+    check(jsSourceEventWithNote.value("note", std::string()) == strAiNote &&
+              jsSourceWithNote.value("source_event_digest", std::string()) ==
+                  sp::jsonDigest(jsSourceEventWithNote) &&
+              jsSourceWithNote.value("imported_event_digest", std::string()) ==
+                  sp::jsonDigest(jsImported[1]),
+          "AI 导入：note 进入来源快照并覆盖导入摘要");
+    Json jsSourceEventNoNote = jsSourceEventWithNote;
+    jsSourceEventNoNote["note"] = "";
+    check(sp::jsonDigest(jsSourceEventNoNote) !=
+              jsSourceWithNote.value("source_event_digest", std::string()),
+          "AI 导入：来源摘要确实覆盖 note 文本");
+    const Json jsSourceNoNote = jsSourcesImported[0].value("source_event", Json::object());
+    check(jsSourceNoNote.value("note", std::string("x")) == "reach" &&
+              jsSourcesImported[0].value("source_event_digest", std::string()) ==
+                  sp::jsonDigest(jsSourceNoNote) &&
+              jsImported[0].value("note", std::string("x")) == "reach",
+          "AI 导入：缺 note 的候选从标签名补齐 note");
 
     // 同一 Idempotency-Key 同正文重放：同一结果、不重复写事件。
     EngineResult resReplay = engine.annotationAiImport(
@@ -3382,6 +3483,112 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
     check(optAfterBadReason.has_value() && optAfterBadReason->m_u64DraftRevision == 4 &&
               optAfterBadReason->m_strLeaseTokenDigest == strLeaseDigest,
           "AI 保存：非法理由不推进修订号、不丢租约");
+    // 提升片段标签会让项目标签 revision 前进：只有当**每个**漂移来源都有自己的非空编辑理由、
+    // 且该来源事件引用的标签仍然启用时，才把该来源冻结的标签 revision 重新对齐到当前值。
+    // 本块在结束时恢复标签集与 episode 记录，不影响后续流程。
+    {
+        const auto optLabelsRaw =
+            pMeta->getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProject));
+        const auto optLabels = optLabelsRaw.has_value()
+            ? decodeAnnotationLabels(*optLabelsRaw)
+            : std::optional<AnnotationLabelSetRecord>();
+        check(optLabels.has_value() && optAfterBadReason.has_value(),
+              "标签集与草稿记录可读（用于模拟提升片段标签）");
+        if (optLabels.has_value() && optAfterBadReason.has_value()) {
+            const AnnotationLabelSetRecord labelsBefore = *optLabels;
+            const std::string strNewLabelId = std::string(32, 'a');
+            AnnotationLabelSetRecord promoted = labelsBefore;
+            promoted.m_u64Revision += 1;
+            AnnotationLabel newLabel;
+            newLabel.m_strLabelId = strNewLabelId;
+            newLabel.m_strName = "提升后的标签";
+            newLabel.m_strColor = "#445566";
+            newLabel.m_bActive = true;
+            promoted.m_vLabels.push_back(newLabel);
+            const auto fnPutLabels = [&](const AnnotationLabelSetRecord &jsSet) {
+                return pMeta->putGeneric(MetaState::cfMeta(),
+                                         keyAnnotationLabels(strProject),
+                                         encodeAnnotationLabels(jsSet));
+            };
+            check(fnPutLabels(promoted),
+                  "标签集新增启用标签并前进 revision（模拟提升片段标签）");
+
+            // 1) 完全没有理由：拒绝。
+            EngineResult resDrift = engine.annotationSaveDraftAi(
+                strProject, strPackageId, 0, strLeaseToken, 4, jsNoReason, Json::object(),
+                Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+            check(resDrift.m_nStatus == 409 &&
+                      resDrift.m_jsBody["error"].value("code", std::string()) == "ai_stale",
+                  "标签 revision 漂移且无理由仍拒绝（实际 " +
+                      std::to_string(resDrift.m_nStatus) + " " +
+                      sp::dumpJson(resDrift.m_jsBody) + "）");
+
+            // 2) 只有部分漂移来源带理由：仍拒绝。
+            Json jsOneReason = Json::object();
+            jsOneReason[strEvent0] = "提升片段标签为项目标签";
+            EngineResult resPartial = engine.annotationSaveDraftAi(
+                strProject, strPackageId, 0, strLeaseToken, 4, jsNoReason, Json::object(),
+                jsOneReason, strUser, Json{{"session_digest", strSessionDigest}});
+            check(resPartial.m_nStatus == 409 &&
+                      resPartial.m_jsBody["error"].value("code", std::string()) == "ai_stale",
+                  "只有部分漂移来源带理由仍拒绝（实际 " +
+                      std::to_string(resPartial.m_nStatus) + " " +
+                      sp::dumpJson(resPartial.m_jsBody) + "）");
+
+            // 3) 非提升类变更：让某个来源事件引用的标签停用，即使带理由也拒绝。
+            Json jsAllReasons = Json::object();
+            jsAllReasons[strEvent0] = "提升片段标签为项目标签";
+            jsAllReasons[strEvent1] = "标签集因提升片段标签而变更，本事件未改动";
+            AnnotationLabelSetRecord deactivated = labelsBefore;
+            deactivated.m_u64Revision += 2;
+            const std::string strEvent1Label =
+                jsNoReason[1].value("label_id", std::string());
+            for (AnnotationLabel &jsDeactivatedLabel : deactivated.m_vLabels) {
+                if (jsDeactivatedLabel.m_strLabelId == strEvent1Label) {
+                    jsDeactivatedLabel.m_bActive = false;
+                }
+            }
+            check(fnPutLabels(deactivated),
+                  "标签集停用来源事件引用的标签并前进 revision（非提升类变更）");
+            EngineResult resDeactivated = engine.annotationSaveDraftAi(
+                strProject, strPackageId, 0, strLeaseToken, 4, jsNoReason, Json::object(),
+                jsAllReasons, strUser, Json{{"session_digest", strSessionDigest}});
+            check(resDeactivated.m_nStatus == 409 &&
+                      resDeactivated.m_jsBody["error"].value("code", std::string()) ==
+                          "ai_stale",
+                  "来源自身标签已停用时即使带理由也拒绝（实际 " +
+                      std::to_string(resDeactivated.m_nStatus) + " " +
+                      sp::dumpJson(resDeactivated.m_jsBody) + "）");
+
+            // 4) 每个漂移来源都有理由、且改绑到新启用的标签：成功并全部重新对齐。
+            check(fnPutLabels(promoted), "恢复为提升后的标签集");
+            Json jsPromoted = jsNoReason;
+            jsPromoted[0]["label_id"] = strNewLabelId;
+            EngineResult resPromote = engine.annotationSaveDraftAi(
+                strProject, strPackageId, 0, strLeaseToken, 4, jsPromoted, Json::object(),
+                jsAllReasons, strUser, Json{{"session_digest", strSessionDigest}});
+            const Json jsPromoteSources =
+                resPromote.m_jsBody.value("ai_sources", Json::array());
+            bool bAligned = !jsPromoteSources.empty();
+            for (const Json &jsSource : jsPromoteSources) {
+                if (jsSource.value("baseline_target", Json::object())
+                        .value("label_revision", uint64_t{0}) != promoted.m_u64Revision) {
+                    bAligned = false;
+                }
+            }
+            check(resPromote.m_nStatus == 200 && bAligned,
+                  "逐来源理由且标签仍启用时重新对齐全部漂移来源（实际 " +
+                      std::to_string(resPromote.m_nStatus) + " " +
+                      sp::dumpJson(resPromote.m_jsBody) + "）");
+
+            // 恢复共享流程状态：标签集与 episode 记录回到本块之前。
+            check(fnPutLabels(labelsBefore), "恢复标签集");
+            check(pMeta->putGeneric(MetaState::cfMeta(),
+                                    keyAnnotationEpisode(strProject, strPackageId, 0),
+                                    encodeAnnotationEpisode(*optAfterBadReason)),
+                  "恢复草稿记录");
+        }
+    }
     // 删除有来源事件 -> REMOVED；同一 event_id 撤销恢复 -> ATTACHED。
     Json jsDeleted = Json::array();
     jsDeleted.push_back(jsImported[0]);
@@ -3505,6 +3712,54 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
           "AI 提交：第三条来源导入（实际 " + std::to_string(resThird.m_nStatus) + " " +
               sp::dumpJson(resThird.m_jsBody) + "）");
     Json jsThree = resThird.m_jsBody.value("events", Json::array());
+    // 直接改写持久化来源的冻结标签基准，精确复现“墓碑来源基准过期”而其余来源已对齐的场景。
+    const auto fnMutateStoredSourceBaseline =
+        [&](const std::string &strEventId, uint64_t u64Revision) -> bool {
+        const auto optRaw = metaStateForTest(reopened)->getGeneric(
+            MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0));
+        if (!optRaw.has_value()) return false;
+        const auto optRec = decodeAnnotationEpisode(*optRaw);
+        if (!optRec.has_value()) return false;
+        Json jsStoredSources;
+        try {
+            jsStoredSources = sp::parseJsonStrict(optRec->m_strAiSourcesJson, "AI 来源");
+        } catch (const std::exception &) {
+            return false;
+        }
+        if (!jsStoredSources.is_array()) return false;
+        bool bFound = false;
+        for (Json &jsStoredSource : jsStoredSources) {
+            if (!jsStoredSource.is_object() ||
+                jsStoredSource.value("event_id", std::string()) != strEventId) {
+                continue;
+            }
+            if (!jsStoredSource.contains("baseline_target")) return false;
+            jsStoredSource["baseline_target"]["label_revision"] = u64Revision;
+            bFound = true;
+        }
+        if (!bFound) return false;
+        AnnotationEpisodeRecord mutated = *optRec;
+        mutated.m_strAiSourcesJson = sp::dumpJson(jsStoredSources);
+        return metaStateForTest(reopened)->putGeneric(
+            MetaState::cfMeta(), keyAnnotationEpisode(strProject, strPackageId, 0),
+            encodeAnnotationEpisode(mutated));
+    };
+    // 仍在草稿中的陈旧来源必须继续被严格拒绝：把第一条来源的标签基准改为旧 revision，
+    // 提交在预检阶段返回 409 ai_stale，且不发布、不推进。
+    const std::string strRetainedEventId = jsThree[0].value("event_id", std::string());
+    check(fnMutateStoredSourceBaseline(strRetainedEventId, u64LabelRevision - 1),
+          "AI 提交：构造仍然保留的陈旧来源");
+    EngineResult resSubmitRetainedStale = reopened.annotationSubmit(
+        strProject, strPackageId, 0, strReopenLease, 7, 1, "ai-submit-retained-stale",
+        Json::object(), strUser, Json{{"session_digest", strSessionDigest}});
+    check(resSubmitRetainedStale.m_nStatus == 409 &&
+              resSubmitRetainedStale.m_jsBody["error"].value("code", std::string()) ==
+                  "ai_stale",
+          "AI 提交：仍在草稿中的陈旧来源 -> 409 ai_stale（实际 " +
+              std::to_string(resSubmitRetainedStale.m_nStatus) + " " +
+              sp::dumpJson(resSubmitRetainedStale.m_jsBody) + "）");
+    check(fnMutateStoredSourceBaseline(strRetainedEventId, u64LabelRevision),
+          "AI 提交：恢复仍保留来源的标签基准");
     Json jsNoReasonSubmit = jsThree;
     jsNoReasonSubmit[0]["note"] = "无理由提交";
     EngineResult resSaveRequired = reopened.annotationSaveDraftAi(
@@ -3547,6 +3802,11 @@ void testAnnotationAiImportProvenance(const fs::path &pathRoot) {
               resSaveFinal.m_jsBody.value("draft_revision", uint64_t{0}) == 9 &&
               resSaveFinal.m_jsBody.value("ai_sources", Json::array()).size() == 3,
           "AI 提交：有理由调整并删除第三条来源");
+    // 已删除来源（墓碑）的冻结基准在该项目标签 revision 前进后过期，但它已不在草稿事件中：
+    // 提交应跳过其基准复核与采纳，不得阻断仍对齐来源的发布。
+    const std::string strTombstoneEventId = jsThree[2].value("event_id", std::string());
+    check(fnMutateStoredSourceBaseline(strTombstoneEventId, u64LabelRevision - 1),
+          "AI 提交：将墓碑来源基准改为过期 revision");
     EngineResult resSubmit = reopened.annotationSubmit(
         strProject, strPackageId, 0, strReopenLease, 9, 1, "ai-submit-ok", Json::object(),
         strUser, Json{{"session_digest", strSessionDigest}});

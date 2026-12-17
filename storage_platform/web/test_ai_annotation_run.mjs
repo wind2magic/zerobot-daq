@@ -333,6 +333,152 @@ console.log("hook：capability 有限等待超时 fail closed");
 }
 
 // ============================================================================
+// 1b. 整集范围：能力窗口覆盖整集时范围精确为 0..durationUs（非整秒）
+// ============================================================================
+console.log("hook：整集范围精确等于 0..durationUs（非整秒）");
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { useAiAnnotationRun } = load("ai/useAiAnnotationRun.ts");
+  const context = { ...baseContext(), durationUs: 15_949_000 };
+  const fake = makeApi(); // max_window_us 60_000_000 覆盖整集
+  const h = makeProps({ api: fake.api, context });
+  let hook = await bootHook(useAiAnnotationRun, runtime, h.props);
+  check(hook.readiness.kind === "ready", "能力窗口覆盖整集时 ready");
+  check(hook.readiness.kind === "ready" &&
+        hook.readiness.profile.range.start_us === 0 &&
+        hook.readiness.profile.range.end_us === 15_949_000,
+    "范围精确为 0..durationUs，不退化为 max_window 或整秒");
+  if (hook.readiness.kind !== "ready") throw new Error("not ready");
+  await hook.authorizeRun(hook.readiness.profile);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  const jsCreate = fake.vCalls.find((call) => call.strMethod === "POST")?.jsOpts.json;
+  check(jsCreate !== undefined && jsCreate.start_us === 0 && jsCreate.end_us === 15_949_000,
+    "创建体发送与确认 scope 一致的整集范围");
+}
+
+// ============================================================================
+// 1c. 能力窗口小于整集时拒绝；等于整集时允许
+// ============================================================================
+console.log("hook：能力窗口小于整集时拒绝，等于整集时允许");
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { useAiAnnotationRun } = load("ai/useAiAnnotationRun.ts");
+  const fake = makeApi({ capability: { ...kCapability, max_window_us: 5_000_000 } });
+  const h = makeProps({ api: fake.api }); // durationUs 10s > 5s
+  let nNotify = 0;
+  h.props.fnNotify = () => { nNotify += 1; };
+  let hook = await bootHook(useAiAnnotationRun, runtime, h.props);
+  check(hook.readiness.kind === "not_ready", "窗口小于整集时 readiness 不 ready");
+  const strReason = hook.readiness.kind === "not_ready" ? hook.readiness.reason : "";
+  check(strReason.includes("超过当前授权的 AI 窗口") &&
+        strReason.includes("管理员") && strReason.includes("扩大"),
+    "拒绝原因说明整集超过授权窗口且需管理员扩大项目授权");
+  const nCallsBefore = fake.vCalls.length;
+  await hook.authorizeRun({
+    consent_scope_id: "stale-scope",
+    frozen_revision: "stale-rev",
+    host: kCapability.base_url,
+    model: kCapability.model,
+    modalities: ["图像"],
+    range: { start_us: 0, end_us: 10_000_000 },
+  });
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  check(fake.vCalls.length === nCallsBefore &&
+        fake.vCalls.every((call) => !call.strPath.includes("ai-tasks")),
+    "窗口小于整集时不创建任务");
+  check(nNotify >= 1, "窗口小于整集时授权请求被明确拒绝");
+}
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { useAiAnnotationRun } = load("ai/useAiAnnotationRun.ts");
+  const fake = makeApi({ capability: { ...kCapability, max_window_us: 5_000_000 } });
+  const context = { ...baseContext(), durationUs: 5_000_000 };
+  const h = makeProps({ api: fake.api, context });
+  let hook = await bootHook(useAiAnnotationRun, runtime, h.props);
+  check(hook.readiness.kind === "ready", "窗口等于整集时 ready");
+  check(hook.readiness.kind === "ready" &&
+        hook.readiness.profile.range.start_us === 0 &&
+        hook.readiness.profile.range.end_us === 5_000_000,
+    "等窗时范围仍是 0..durationUs");
+  if (hook.readiness.kind !== "ready") throw new Error("not ready");
+  await hook.authorizeRun(hook.readiness.profile);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  const jsCreate = fake.vCalls.find((call) => call.strMethod === "POST")?.jsOpts.json;
+  check(jsCreate !== undefined && jsCreate.end_us === 5_000_000,
+    "等窗时按整集范围创建任务");
+}
+
+// ============================================================================
+// 1d. 时长 / 能力窗口变化使 consent scope 失效
+// ============================================================================
+console.log("hook：duration/max_window 变化使 consent scope 失效");
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { useAiAnnotationRun } = load("ai/useAiAnnotationRun.ts");
+  const context = baseContext(); // durationUs 10s
+  const fake = makeApi();
+  const h = makeProps({ api: fake.api, context });
+  let hook = await bootHook(useAiAnnotationRun, runtime, h.props);
+  if (hook.readiness.kind !== "ready") throw new Error("not ready");
+  const jsOldProfile = hook.readiness.profile;
+  check(jsOldProfile.range.end_us === 10_000_000, "初始整集范围 0..10s");
+
+  context.durationUs = 15_949_000;
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  check(hook.readiness.kind === "ready", "时长变化后仍 ready");
+  if (hook.readiness.kind !== "ready") throw new Error("not ready after duration change");
+  const jsNewProfile = hook.readiness.profile;
+  check(jsNewProfile.range.start_us === 0 && jsNewProfile.range.end_us === 15_949_000,
+    "时长变化后范围随整集更新");
+  check(jsNewProfile.consent_scope_id !== jsOldProfile.consent_scope_id,
+    "时长变化后 consent scope 身份变化");
+  const nBefore = fake.vCalls.filter((call) => call.strMethod === "POST").length;
+  await hook.authorizeRun(jsOldProfile);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  check(fake.vCalls.filter((call) => call.strMethod === "POST").length === nBefore,
+    "确认期间时长变化后旧 scope 不再授权运行");
+}
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { useAiAnnotationRun } = load("ai/useAiAnnotationRun.ts");
+  const jsOptions = { capability: { ...kCapability, max_window_us: 60_000_000 } };
+  const fake = makeApi(jsOptions);
+  const h = makeProps({ api: fake.api });
+  h.props.readinessTimeoutMs = 15_000;
+  let hook = await bootHook(useAiAnnotationRun, runtime, h.props);
+  if (hook.readiness.kind !== "ready") throw new Error("not ready");
+  const jsOldProfile = hook.readiness.profile;
+  check(jsOldProfile.range.end_us === 10_000_000, "初始范围仍为整集 0..10s");
+
+  // readinessTimeoutMs 是 capability effect 的依赖之一；改它可触发能力重读，
+  // 从而在不改变 sourceVersion 的情况下只改变 max_window_us。
+  jsOptions.capability.max_window_us = 20_000_000;
+  h.props.readinessTimeoutMs = 16_000;
+  drawHook(useAiAnnotationRun, runtime, h.props);
+  await settle(300);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  await settle(100);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  check(hook.readiness.kind === "ready", "窗口变化后仍覆盖整集时 ready");
+  if (hook.readiness.kind !== "ready") throw new Error("not ready after window change");
+  check(hook.readiness.profile.range.start_us === 0 &&
+        hook.readiness.profile.range.end_us === 10_000_000,
+    "窗口变大不改变整集范围");
+  check(hook.readiness.profile.consent_scope_id !== jsOldProfile.consent_scope_id,
+    "max_window_us 变化后 consent scope 身份变化");
+  const nBefore = fake.vCalls.filter((call) => call.strMethod === "POST").length;
+  await hook.authorizeRun(jsOldProfile);
+  hook = drawHook(useAiAnnotationRun, runtime, h.props);
+  check(fake.vCalls.filter((call) => call.strMethod === "POST").length === nBefore,
+    "确认期间能力窗口变化后旧 scope 不再授权运行");
+}
+
+// ============================================================================
 // 2. 授权 -> 创建 -> 结果 -> 可编辑 overlay
 // ============================================================================
 console.log("hook：授权创建/读取结果/投影 overlay");
@@ -595,6 +741,45 @@ console.log("投影：无时间/窗口边缘候选计为 ignored");
 }
 
 // ============================================================================
+// 6b. 结果投影：无 label_id 的候选靠 note 渲染；非 active 标签仍拒绝
+// ============================================================================
+console.log("投影：无 label_id 候选可渲染，非 active 标签仍被拒");
+{
+  const { React } = createHooks();
+  const { load } = makeLoader(React);
+  const taskApi = load("ai/taskApi.ts");
+  const baseItem = mkResult().items[0];
+  const ctx = {
+    projectId: "proj-1", packageId: "c".repeat(32), episode: 0, durationUs: 10_000_000,
+    labels: baseContext().labels, existingEvents: [], dismissed: [],
+  };
+  const jsNoLabel = mkResult({
+    items: [{ ...baseItem, label_id: undefined, label_name: undefined,
+              note: "把杯子放到盒子里" }],
+  });
+  const jsProjected = await taskApi.projectAnnotationResult(jsNoLabel, ctx,
+    async () => kEventId);
+  const jsEvent = jsProjected.addedEvents[0];
+  check(jsProjected.addedEvents.length === 1 && jsEvent.label_id === undefined &&
+        jsEvent.note === "把杯子放到盒子里",
+    "无 label_id 的候选渲染为事件，片段标签保留在 note");
+  check(!Object.prototype.hasOwnProperty.call(jsEvent, "label_id"),
+    "无标签候选的事件对象不带 label_id 字段");
+
+  const jsInactive = mkResult({
+    items: [{ ...baseItem, label_id: "e".repeat(32), note: "停用标签候选" }],
+  });
+  let jsErr = null;
+  try {
+    await taskApi.projectAnnotationResult(jsInactive, ctx, async () => kEventId);
+  } catch (err) {
+    jsErr = err;
+  }
+  check(jsErr !== null && jsErr.code === "malformed_event",
+    "候选引用非 active 标签仍被拒绝");
+}
+
+// ============================================================================
 // 7. 真实 event_id 派生与同任务 dismissed 重放
 // ============================================================================
 console.log("投影：真实 JCS event_id 派生与 dismissed 重放");
@@ -638,7 +823,11 @@ console.log("接线：workspace/page 使用 AI hook 且 overlay 不持久化/不
   const strPage = readFileSync(join(kRoot, "src", "pages", "Annotation.tsx"), "utf8");
   check(/AiAnnotationPanel/.test(strPage) && /ai\.authorizeRun/.test(strPage) &&
         /ai\.hasOverlay/.test(strPage),
-    "Annotation 页面渲染 AI 面板/授权入口并提示 overlay 限制");
+    "Annotation 页面渲染 AI 控制/授权入口并提示 overlay 限制");
+  const nTools = strPage.indexOf('className="wb-tools"');
+  const nPanel = strPage.indexOf("{elAiPanel}");
+  check(nTools >= 0 && nPanel > nTools,
+    "AI 控制位于底部工具栏 wb-tools 内，不再占用时间轴上方整块面板");
 }
 
 // ============================================================================

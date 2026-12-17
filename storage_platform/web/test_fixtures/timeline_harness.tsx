@@ -11,6 +11,7 @@ interface HarnessCounters {
   renders: number;
   eventChanges: number;
   gestures: number;
+  currentUs: number;
 }
 
 declare global {
@@ -34,7 +35,7 @@ const kEvents: AnnotationEvent[] = [
   { event_id: "e3", kind: "point", label_id: "l1", start_us: 800_000, end_us: 800_000 },
 ];
 
-window.__spTimeline = { renders: 0, eventChanges: 0, gestures: 0 };
+window.__spTimeline = { renders: 0, eventChanges: 0, gestures: 0, currentUs: 0 };
 
 function Harness() {
   const [events, setEvents] = useState<AnnotationEvent[]>(kEvents);
@@ -58,7 +59,14 @@ function Harness() {
           setEvents(next);
         }}
         onSelect={(id) => setSelectedId(id)}
-        onSeek={(us) => setCurrentUs(us)}
+        onSeek={(us) => {
+          window.__spTimeline.currentUs = us;
+          setCurrentUs(us);
+        }}
+        onRevealEvent={(us) => {
+          window.__spTimeline.currentUs = us;
+          setCurrentUs(us);
+        }}
         onGestureStart={() => {
           window.__spTimeline.gestures += 1;
         }}

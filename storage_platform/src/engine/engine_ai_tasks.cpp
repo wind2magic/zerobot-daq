@@ -754,11 +754,7 @@ bool buildAnnotationResultContext(MetaState &meta, const ai::AiTaskSnapshot &tas
             ai::AiResultLabel{label.m_strLabelId, "interval"});
         context.m_vLabels.push_back(ai::AiResultLabel{label.m_strLabelId, "point"});
     }
-    if (context.m_vLabels.empty()) {
-        strCode = "ai_incomplete";
-        strMessage = "冻结标签集没有可用标签";
-        return false;
-    }
+    // 空标签白名单合法：模型可为尚未提升的 clip 标签输出 note-only 候选。
     context.m_eTaskKind = ai::AiResultTaskKind::kAnnotationV1;
     context.m_strTaskId = task.m_strTaskId;
     context.m_strEpisodeId = task.m_strEpisodeId;
@@ -874,6 +870,10 @@ Json buildAnnotationResultProjection(const ai::AiResultValidation &validation,
                                     ? Json(*item.m_optConfidence)
                                     : Json(nullptr)},
                  {"evidence_refs", std::move(jsEvidenceRefs)}});
+        // 缺省不写 note：旧结果投影字节保持不变；导入侧把缺省视作空 note。
+        if (item.m_strNote.has_value()) {
+            jsItems.back()["note"] = *item.m_strNote;
+        }
     }
     return jsItems;
 }
@@ -2231,7 +2231,8 @@ bool productionLabelsMatch(const std::vector<std::string> &vActual,
 // 冻结描述符必须逐字落在批准记录的相机/标签/窗口/预算与精确 R4 Chat 契约内。
 bool productionDescriptorMatchesActivation(
     const ai::AiFrozenExecutionDescriptor &descriptor,
-    const ai::AiProjectActivationRecord &record) {
+    const ai::AiProjectActivationRecord &record,
+    std::uint64_t u64EpisodeDurationUs) {
     if (descriptor.m_camera.m_strCameraKey != record.m_strCamera) return false;
     std::vector<std::string> vInterval;
     std::vector<std::string> vPoint;
@@ -2249,10 +2250,10 @@ bool productionDescriptorMatchesActivation(
         return false;
     }
     if (descriptor.m_vArms != std::vector<std::string>{"both", "left", "right"}) return false;
-    if (descriptor.m_u64EndUs <= descriptor.m_u64StartUs ||
-        descriptor.m_u64EndUs - descriptor.m_u64StartUs > record.m_window.m_u64WindowUs ||
-        record.m_window.m_u64WindowUs > ai::kAiProjectActivationMaxWindowUs ||
-        record.m_window.m_strInputMode != ai::kAiProjectActivationInputModeImage) {
+    if (record.m_window.m_strInputMode != ai::kAiProjectActivationInputModeImage ||
+        !ai::aiProjectActivationAnnotationWindowValid(
+            record, descriptor.m_u64StartUs, descriptor.m_u64EndUs,
+            u64EpisodeDurationUs)) {
         return false;
     }
     const ai::AiFrozenModelProfile &model = descriptor.m_model;
@@ -2816,8 +2817,9 @@ std::string DistributedEngine::applyAiTaskCreateV1(const Json &jsCmd) {
             !ai::parseAiFrozenDescriptorJson(*iterDescriptor, descriptor) ||
             iterDigest->get<std::string>() != ai::aiFrozenDescriptorDigest(descriptor) ||
             !describeDescriptorMatchesTask(command, descriptor) ||
-            !productionDescriptorMatchesActivation(descriptor,
-                                                   productionEvaluation.m_record)) {
+            !productionDescriptorMatchesActivation(
+                descriptor, productionEvaluation.m_record,
+                command.m_u64EpisodeDurationUs)) {
             return applyResult(false, "invalid_request", "生产冻结描述符非法或越出批准范围",
                                Json::object());
         }

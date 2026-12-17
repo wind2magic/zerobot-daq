@@ -28,8 +28,11 @@
 
 #include "common/crypto.h"
 #include "common/log.h"
+#include "engine/command.h"
+#include "engine/engine_lineage_projection.h"
 #include "engine/keycodec.h"
 #include "engine/lineage.h"
+#include "engine/lineage_cv13.h"
 #include "engine/metastate.h"
 #include "engine/metastate_internal.h"
 
@@ -50,11 +53,59 @@ std::optional<Json> readJson(MetaState &meta, const std::string &strKey) {
     }
 }
 
+/**
+ * @brief 全局功能记录的规范编码（旧 cv11 字节形状 + 可选原子标记）。
+ *
+ * 标记为 false 时不写 `atomic_outbox`，与历史 `writeFeature` 逐字节一致；标记为 true
+ * 时额外写布尔字段。`dumpJson` 的键序由 Json（有序 map）固定，调用方不需要做字段排序。
+ */
+std::string encodeFeatureRecord(bool bEnabled, uint64_t u64Revision, bool bAtomicOutbox) {
+    Json jsRecord = {{"schema_version", 1},
+                     {"enabled", bEnabled},
+                     {"revision", u64Revision}};
+    if (bAtomicOutbox) {
+        jsRecord["atomic_outbox"] = true;
+    }
+    return dumpJson(jsRecord);
+}
+
 bool decodeU64(const std::string &strValue, uint64_t &u64Out) {
     const char *pBegin = strValue.data();
     const char *pEnd = pBegin + strValue.size();
     const auto result = std::from_chars(pBegin, pEnd, u64Out);
     return result.ec == std::errc() && result.ptr == pEnd;
+}
+
+/** @brief 单次前缀扫描的页大小：只影响内存峰值，不改变最终顺序或预算。 */
+constexpr size_t kSnapshotScanPage = 4096;
+
+/**
+ * @brief 在只读快照上枚举完整前缀，顺序与 `MetaState::scanGeneric` 一致。
+ *
+ * 任一分页读取失败都清空输出并返回 false：快照读路径不得把「读不到」伪装成「没有记录」。
+ */
+bool scanSnapshotPrefix(const MetaStateReadSnapshot &snapshot, const std::string &strPrefix,
+                        std::vector<MetaStateReadSnapshot::Entry> &vOut) {
+    vOut.clear();
+    std::string strAfterKey;
+    for (;;) {
+        const MetaStateReadSnapshot::Page page = snapshot.scan(
+            metastate_detail::kCfMeta, strPrefix, strAfterKey, kSnapshotScanPage);
+        if (!page.m_bOk) {
+            vOut.clear();
+            return false;
+        }
+        vOut.insert(vOut.end(), page.m_vEntries.begin(), page.m_vEntries.end());
+        if (!page.m_bTruncated) {
+            return true;
+        }
+        if (page.m_vEntries.empty()) {
+            // 上限为正却没有任何进展：无法继续分页，按读取失败处理而不是返回残缺集合。
+            vOut.clear();
+            return false;
+        }
+        strAfterKey = page.m_vEntries.back().m_strKey;
+    }
 }
 
 /** @brief 在项目内按 record_id 跨 producer 查找身份（跨 producer 伪造判定）。 */
@@ -555,7 +606,9 @@ void appendAcceptedRecord(const Prepared &prepared, uint64_t u64Seq,
 }
 
 /** @brief 基础写集合 + plan extras + applyBatch 的共享提交逻辑。 */
-bool commitBatchWithPlan(MetaState &meta, const std::map<std::string, std::string> &mapPuts,
+bool commitBatchWithPlan(MetaState &meta, const MetaStateReadSnapshot &snapshot,
+                         const std::string &strProjectId,
+                         const std::map<std::string, std::string> &mapPuts,
                          const LineageWritePlan &plan, IngestOutcome &outcome,
                          std::string &strError) {
     const std::string &strBaseCf = MetaState::cfMeta();
@@ -602,6 +655,16 @@ bool commitBatchWithPlan(MetaState &meta, const std::map<std::string, std::strin
     if (vWrites.empty()) {
         return true;
     }
+    // CV46：canonical 实体/边变更必须与同批的 active/building 投影镜像一起提交。
+    // 使用本次写入的同一读快照读取 selector，不按分页 EOF 决定是否镜像。
+    {
+        std::string strMirrorError;
+        if (!lineage_projection::appendLineageProjectionMirrorWrites(
+                snapshot, strProjectId, vWrites, strMirrorError)) {
+            strError = strMirrorError.empty() ? "血缘投影镜像失败" : strMirrorError;
+            return false;
+        }
+    }
     if (!meta.applyBatch(vWrites)) {
         strError = "血缘批次落盘失败";
         return false;
@@ -627,7 +690,12 @@ bool ingestRecordsConsistent(
     const std::vector<std::pair<std::string, std::string>> &vExtraPuts,
     const LineageWritePlan &plan, IngestOutcome &outcome, std::string &strError) {
     outcome = IngestOutcome{};
-    if (!store.readRegistrationSeq(strProjectId, outcome.m_u64RegistrationSeq)) {
+    MetaStateReadSnapshot snapshot = meta.beginReadSnapshot();
+    if (!snapshot.valid()) {
+        strError = "登记序号读取失败";
+        return false;
+    }
+    if (!store.readRegistrationSeq(snapshot, strProjectId, outcome.m_u64RegistrationSeq)) {
         strError = "登记序号读取失败";
         return false;
     }
@@ -1052,7 +1120,8 @@ bool ingestRecordsConsistent(
     for (const std::string &strStatus : vStatus) {
         outcome.m_vStatuses.push_back(strStatus);
     }
-    return commitBatchWithPlan(meta, mapPuts, plan, outcome, strError);
+    return commitBatchWithPlan(meta, snapshot, strProjectId, mapPuts, plan, outcome,
+                               strError);
 }
 
 }  // namespace
@@ -1126,6 +1195,8 @@ std::string LineageStore::conflictKey(const std::string &strProjectId,
 
 bool LineageStore::readFeature(FeatureState &state) {
     state = FeatureState{};
+    // 兼容口径（旧路径）：缺键与整体 JSON 畸形都按历史 disabled 缺省处理。CV45 正确性
+    // 关键路径必须改用 readFeatureStrict，后者把两者严格分开并 fail-closed。
     const std::optional<Json> optRecord = readJson(m_meta, featureKey());
     if (!optRecord.has_value()) {
         return true;
@@ -1142,7 +1213,226 @@ bool LineageStore::readFeature(FeatureState &state) {
         const int64_t i64Revision = iterRevision->get<int64_t>();
         state.m_u64Revision = i64Revision < 0 ? 0 : static_cast<uint64_t>(i64Revision);
     }
+    // 标记一旦出现就必须是布尔：畸形标记不得被普通读取当成「未启用」而静默清除。
+    // 历史 cv11 记录没有该字段，因此旧编码/回放语义不受影响。
+    const auto iterAtomic = jsRecord.find("atomic_outbox");
+    if (iterAtomic != jsRecord.end()) {
+        if (!iterAtomic->is_boolean()) {
+            return false;
+        }
+        state.m_bAtomicOutbox = iterAtomic->get<bool>();
+    }
     return true;
+}
+
+bool LineageStore::readFeature(const MetaStateReadSnapshot &snapshot, FeatureState &state) {
+    state = FeatureState{};
+    std::string strValue;
+    const MetaStateReadSnapshot::LookupStatus status =
+        snapshot.get(metastate_detail::kCfMeta, featureKey(), strValue);
+    if (status == MetaStateReadSnapshot::LookupStatus::kError) {
+        return false;
+    }
+    if (status == MetaStateReadSnapshot::LookupStatus::kAbsent) {
+        return true;
+    }
+    Json jsRecord;
+    try {
+        jsRecord = parseJsonStrict(strValue, "lineage feature");
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (!jsRecord.is_object()) {
+        return false;
+    }
+    state.m_bEnabled = jsRecord.value("enabled", false);
+    const auto iterRevision = jsRecord.find("revision");
+    if (iterRevision != jsRecord.end() && iterRevision->is_number_unsigned()) {
+        state.m_u64Revision = iterRevision->get<uint64_t>();
+    } else if (iterRevision != jsRecord.end() && iterRevision->is_number_integer()) {
+        const int64_t i64Revision = iterRevision->get<int64_t>();
+        state.m_u64Revision = i64Revision < 0 ? 0 : static_cast<uint64_t>(i64Revision);
+    }
+    // 与 readFeature 保持同一兼容口径：标记一旦出现就必须是布尔。
+    const auto iterAtomic = jsRecord.find("atomic_outbox");
+    if (iterAtomic != jsRecord.end()) {
+        if (!iterAtomic->is_boolean()) {
+            return false;
+        }
+        state.m_bAtomicOutbox = iterAtomic->get<bool>();
+    }
+    return true;
+}
+
+FeatureReadStatus LineageStore::readFeatureStrict(FeatureState &state, std::string &strError) {
+    state = FeatureState{};
+    strError.clear();
+    const auto fnCorrupt = [&](const std::string &strReason) {
+        strError = strReason;
+        logWarn("engine.lineage_feature_corrupt", {{"error", strReason}});
+        return FeatureReadStatus::kCorrupt;
+    };
+    std::optional<std::string> optValue;
+    try {
+        optValue = m_meta.getGeneric(metastate_detail::kCfMeta, featureKey());
+    } catch (const std::exception &ex) {
+        return fnCorrupt(std::string("全局功能记录读取失败: ") + ex.what());
+    }
+    if (!optValue.has_value()) {
+        return FeatureReadStatus::kAbsent;
+    }
+    Json jsRecord;
+    try {
+        jsRecord = parseJsonStrict(*optValue, "lineage feature");
+    } catch (const std::exception &ex) {
+        return fnCorrupt(std::string("全局功能记录不可解析: ") + ex.what());
+    }
+    if (!jsRecord.is_object()) {
+        return fnCorrupt("全局功能记录不是 JSON 对象");
+    }
+    const auto fnReadUnsignedField = [&](const char *szField, uint64_t &u64Out) {
+        const auto iterField = jsRecord.find(szField);
+        return iterField != jsRecord.end() &&
+               lineage_cv13::detail::readUnsigned(*iterField, &u64Out);
+    };
+    // 所有合法旧写入器（writeFeature/encodeFeatureRecord）都持久化 schema_version=1；
+    // 严格路径只接受这一已知版本，缺失/其他版本按损坏失败关闭。
+    uint64_t u64SchemaVersion = 0;
+    if (!fnReadUnsignedField("schema_version", u64SchemaVersion) || u64SchemaVersion != 1) {
+        return fnCorrupt("全局功能记录 schema_version 必须为 1");
+    }
+    uint64_t u64Revision = 0;
+    if (!fnReadUnsignedField("revision", u64Revision)) {
+        return fnCorrupt("全局功能记录缺少合法 revision");
+    }
+    const auto iterEnabled = jsRecord.find("enabled");
+    if (iterEnabled == jsRecord.end() || !iterEnabled->is_boolean()) {
+        return fnCorrupt("全局功能记录缺少合法 enabled");
+    }
+    state.m_u64Revision = u64Revision;
+    state.m_bEnabled = iterEnabled->get<bool>();
+    const auto iterAtomic = jsRecord.find("atomic_outbox");
+    if (iterAtomic != jsRecord.end()) {
+        if (!iterAtomic->is_boolean()) {
+            return fnCorrupt("全局功能记录 atomic_outbox 类型非法");
+        }
+        state.m_bAtomicOutbox = iterAtomic->get<bool>();
+    }
+    return FeatureReadStatus::kOk;
+}
+
+bool readAtomicOutboxGate(MetaState &meta, AtomicOutboxGateState &state,
+                          std::string &strError) {
+    state = AtomicOutboxGateState{};
+    strError.clear();
+    LineageStore store(meta);
+    FeatureState feature;
+    const FeatureReadStatus eStatus = store.readFeatureStrict(feature, strError);
+    if (eStatus == FeatureReadStatus::kCorrupt) {
+        return false;
+    }
+    if (eStatus == FeatureReadStatus::kOk) {
+        state.m_bMarker = feature.m_bAtomicOutbox;
+        state.m_bEnabled = feature.m_bEnabled;
+    }
+    if (state.m_bMarker && meta.maxCommandVersion() < cmd::kAtomicOutboxCommandVersion) {
+        strError = "原子 outbox 标记存在但已应用命令版本水位低于 45";
+        return false;
+    }
+    return true;
+}
+
+AtomicOutboxReceiptStatus readAtomicOutboxReceipt(
+    MetaState &meta, const std::string &strTenant, const std::string &strKey,
+    const std::string &strExpectedFingerprint, uint64_t u64ExpectedRevision,
+    bool bExpectedEnabled, AtomicOutboxReceipt &receipt, std::string &strError) {
+    receipt = AtomicOutboxReceipt{};
+    strError.clear();
+    const auto fnCorrupt = [&](const std::string &strReason) {
+        strError = strReason;
+        return AtomicOutboxReceiptStatus::kCorrupt;
+    };
+    std::optional<std::string> optRaw;
+    try {
+        optRaw = meta.getGeneric(MetaState::cfIdempotency(),
+                                 keyIdempotency(strTenant, strKey));
+    } catch (const std::exception &errRead) {
+        return fnCorrupt(std::string("激活回执读取失败: ") + errRead.what());
+    }
+    if (!optRaw.has_value()) {
+        return AtomicOutboxReceiptStatus::kAbsent;
+    }
+    Json jsReceipt;
+    try {
+        jsReceipt = parseJsonStrict(*optRaw, "activation idempotency");
+    } catch (const std::exception &errParse) {
+        return fnCorrupt(std::string("激活回执不可解析: ") + errParse.what());
+    }
+    if (!jsReceipt.is_object()) {
+        return fnCorrupt("激活回执不是 JSON 对象");
+    }
+    const auto iterStatus = jsReceipt.find("status");
+    const bool bStatusOk =
+        iterStatus != jsReceipt.end() &&
+        ((iterStatus->is_number_unsigned() && iterStatus->get<uint64_t>() == 200) ||
+         (iterStatus->is_number_integer() && iterStatus->get<int64_t>() == 200));
+    if (!bStatusOk) {
+        return fnCorrupt("激活回执 status 不是 200");
+    }
+    const auto iterFp = jsReceipt.find("fingerprint");
+    if (iterFp == jsReceipt.end() || !iterFp->is_string()) {
+        return fnCorrupt("激活回执缺少 fingerprint");
+    }
+    if (iterFp->get<std::string>() != strExpectedFingerprint) {
+        return AtomicOutboxReceiptStatus::kIdentityMismatch;
+    }
+    const auto iterTenant = jsReceipt.find("tenant");
+    const auto iterKey = jsReceipt.find("key");
+    if ((iterTenant != jsReceipt.end() &&
+         (!iterTenant->is_string() || iterTenant->get<std::string>() != strTenant)) ||
+        (iterKey != jsReceipt.end() &&
+         (!iterKey->is_string() || iterKey->get<std::string>() != strKey))) {
+        return fnCorrupt("激活回执 tenant/key 与存储身份不一致");
+    }
+    const auto iterResponse = jsReceipt.find("response");
+    if (iterResponse == jsReceipt.end() || !iterResponse->is_object()) {
+        return fnCorrupt("激活回执缺少 response 对象");
+    }
+    const Json &jsResponse = *iterResponse;
+    const auto iterAtomic = jsResponse.find("atomic_outbox");
+    const auto iterEnabled = jsResponse.find("enabled");
+    const auto iterRevision = jsResponse.find("revision");
+    if (iterAtomic == jsResponse.end() || !iterAtomic->is_boolean() ||
+        !iterAtomic->get<bool>()) {
+        return fnCorrupt("激活回执 response.atomic_outbox 非 true");
+    }
+    if (iterEnabled == jsResponse.end() || !iterEnabled->is_boolean()) {
+        return fnCorrupt("激活回执 response.enabled 类型非法");
+    }
+    uint64_t u64Revision = 0;
+    if (iterRevision != jsResponse.end() && iterRevision->is_number_unsigned()) {
+        u64Revision = iterRevision->get<uint64_t>();
+    } else if (iterRevision != jsResponse.end() && iterRevision->is_number_integer() &&
+               iterRevision->get<int64_t>() > 0) {
+        u64Revision = static_cast<uint64_t>(iterRevision->get<int64_t>());
+    } else {
+        return fnCorrupt("激活回执 response.revision 非正数");
+    }
+    if (u64Revision == 0) {
+        return fnCorrupt("激活回执 response.revision 非正数");
+    }
+    if (u64ExpectedRevision == std::numeric_limits<uint64_t>::max() ||
+        u64Revision != u64ExpectedRevision + 1) {
+        return fnCorrupt("激活回执 revision 与请求 expected_revision+1 不一致");
+    }
+    const bool bEnabled = iterEnabled->get<bool>();
+    if (bEnabled != bExpectedEnabled) {
+        return fnCorrupt("激活回执 enabled 与请求不一致");
+    }
+    receipt.m_jsResponse = jsResponse;
+    receipt.m_u64Revision = u64Revision;
+    receipt.m_bEnabled = bEnabled;
+    return AtomicOutboxReceiptStatus::kOk;
 }
 
 bool LineageStore::writeFeature(bool bEnabled, uint64_t u64ExpectedRevision,
@@ -1155,11 +1445,51 @@ bool LineageStore::writeFeature(bool bEnabled, uint64_t u64ExpectedRevision,
         return false;
     }
     u64NewRevision = u64ExpectedRevision + 1;
-    const Json jsRecord = {{"schema_version", 1},
-                           {"enabled", bEnabled},
-                           {"revision", u64NewRevision}};
-    return m_meta.putGenericBatch(metastate_detail::kCfMeta,
-                                  {{featureKey(), dumpJson(jsRecord)}});
+    // 普通 cv11 开关写也必须保留已有原子标记；缺席/未激活时编码与历史逐字节一致。
+    return m_meta.putGenericBatch(
+        metastate_detail::kCfMeta,
+        {{featureKey(), encodeFeatureRecord(bEnabled, u64NewRevision, state.m_bAtomicOutbox)}});
+}
+
+bool LineageStore::buildFeatureWrite(bool bEnabled, bool bAtomicOutboxRequest,
+                                     uint64_t u64ExpectedRevision,
+                                     std::vector<MetaState::RawWrite> &vWrites,
+                                     FeatureState &stateOut, std::string &strError) {
+    stateOut = FeatureState{};
+    strError.clear();
+    const auto fnFail = [&](const std::string &strReason) {
+        strError = strReason;
+        return false;
+    };
+    FeatureState state;
+    const FeatureReadStatus eStatus = readFeatureStrict(state, strError);
+    if (eStatus == FeatureReadStatus::kCorrupt) {
+        return false;
+    }
+    if (eStatus == FeatureReadStatus::kAbsent) {
+        state = FeatureState{};  // 缺键 = 旧语义默认 disabled/revision=0/atomic=false
+    }
+    // 精确 CAS：缺键只接受 expected=0；已有记录必须与当前 revision 完全一致。
+    if (state.m_u64Revision != u64ExpectedRevision || u64ExpectedRevision == UINT64_MAX) {
+        return fnFail("全局功能记录 revision CAS 不匹配");
+    }
+    const uint64_t u64NewRevision = u64ExpectedRevision + 1;
+    const bool bAtomicOutbox = state.m_bAtomicOutbox || bAtomicOutboxRequest;
+    // 功能记录必须在本批中唯一：重复 key 会让后写覆盖前写，绕过本次 CAS 裁决。
+    for (const MetaState::RawWrite &write : vWrites) {
+        if (write.m_strCf == MetaState::cfMeta() && write.m_strKey == featureKey()) {
+            return fnFail("功能记录写入已存在于本批");
+        }
+    }
+    state.m_bEnabled = bEnabled;
+    state.m_u64Revision = u64NewRevision;
+    state.m_bAtomicOutbox = bAtomicOutbox;
+    // 只在全部校验通过后追加唯一一条功能记录写入；调用方负责同一批加入幂等回执等。
+    vWrites.push_back(MetaState::rawPut(MetaState::cfMeta(), featureKey(),
+                                       encodeFeatureRecord(bEnabled, u64NewRevision,
+                                                           bAtomicOutbox)));
+    stateOut = state;
+    return true;
 }
 
 bool LineageStore::readRegistrationSeq(const std::string &strProjectId, uint64_t &u64Seq) {
@@ -1170,6 +1500,21 @@ bool LineageStore::readRegistrationSeq(const std::string &strProjectId, uint64_t
         return true;
     }
     return decodeU64(*optValue, u64Seq);
+}
+
+bool LineageStore::readRegistrationSeq(const MetaStateReadSnapshot &snapshot,
+                                       const std::string &strProjectId, uint64_t &u64Seq) {
+    u64Seq = 0;
+    std::string strValue;
+    const MetaStateReadSnapshot::LookupStatus status =
+        snapshot.get(metastate_detail::kCfMeta, seqKey(strProjectId), strValue);
+    if (status == MetaStateReadSnapshot::LookupStatus::kError) {
+        return false;
+    }
+    if (status == MetaStateReadSnapshot::LookupStatus::kAbsent) {
+        return true;
+    }
+    return decodeU64(strValue, u64Seq);
 }
 
 bool LineageStore::ingestFacts(const std::string &strProjectId, const std::vector<Json> &vFacts,
@@ -1221,7 +1566,12 @@ bool LineageStore::ingestRecordsWithPlan(
                                        vExtraPuts, plan, outcome, strError);
     }
     outcome = IngestOutcome{};
-    if (!readRegistrationSeq(strProjectId, outcome.m_u64RegistrationSeq)) {
+    MetaStateReadSnapshot snapshot = m_meta.beginReadSnapshot();
+    if (!snapshot.valid()) {
+        strError = "登记序号读取失败";
+        return false;
+    }
+    if (!readRegistrationSeq(snapshot, strProjectId, outcome.m_u64RegistrationSeq)) {
         strError = "登记序号读取失败";
         return false;
     }
@@ -1401,7 +1751,8 @@ bool LineageStore::ingestRecordsWithPlan(
     for (const auto &pairConflict : mapConflicts) {
         mapPuts[conflictKey(strProjectId, pairConflict.first)] = dumpJson(pairConflict.second);
     }
-    return commitBatchWithPlan(m_meta, mapPuts, plan, outcome, strError);
+    return commitBatchWithPlan(m_meta, snapshot, strProjectId, mapPuts, plan, outcome,
+                               strError);
 }
 bool LineageStore::hasPendingReview(const std::string &strProjectId) {
     return !m_meta.scanGeneric(metastate_detail::kCfMeta,
@@ -1995,6 +2346,26 @@ bool LineageStore::listFacts(const std::string &strProjectId, std::vector<Json> 
     return true;
 }
 
+bool LineageStore::listFacts(const MetaStateReadSnapshot &snapshot,
+                             const std::string &strProjectId, std::vector<Json> &vFacts) {
+    vFacts.clear();
+    std::vector<MetaStateReadSnapshot::Entry> vEntries;
+    if (!scanSnapshotPrefix(snapshot, "lineage/fact/" + encodeSegment(strProjectId) + "/",
+                            vEntries)) {
+        return false;
+    }
+    vFacts.reserve(vEntries.size());
+    for (const MetaStateReadSnapshot::Entry &entry : vEntries) {
+        try {
+            vFacts.push_back(parseJsonStrict(entry.m_strValue, "血缘事实"));
+        } catch (const std::exception &) {
+            vFacts.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool LineageStore::listConflicts(const std::string &strProjectId,
                                  std::vector<Json> &vConflicts) {
     vConflicts.clear();
@@ -2034,6 +2405,45 @@ bool LineageStore::scanGraph(const std::string &strProjectId, std::vector<Json> 
         try {
             vEdges.push_back(parseJsonStrict(strValue, "血缘边"));
         } catch (const std::exception &) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LineageStore::scanGraph(const MetaStateReadSnapshot &snapshot,
+                             const std::string &strProjectId, std::vector<Json> &vEntities,
+                             std::vector<Json> &vEdges) {
+    vEntities.clear();
+    vEdges.clear();
+    std::vector<MetaStateReadSnapshot::Entry> vEntries;
+    if (!scanSnapshotPrefix(snapshot, "lineage/entity/" + encodeSegment(strProjectId) + "/",
+                            vEntries)) {
+        return false;
+    }
+    vEntities.reserve(vEntries.size());
+    for (const MetaStateReadSnapshot::Entry &entry : vEntries) {
+        try {
+            vEntities.push_back(parseJsonStrict(entry.m_strValue, "血缘实体"));
+        } catch (const std::exception &) {
+            vEntities.clear();
+            vEdges.clear();
+            return false;
+        }
+    }
+    if (!scanSnapshotPrefix(snapshot, "lineage/edge/" + encodeSegment(strProjectId) + "/",
+                            vEntries)) {
+        vEntities.clear();
+        vEdges.clear();
+        return false;
+    }
+    vEdges.reserve(vEntries.size());
+    for (const MetaStateReadSnapshot::Entry &entry : vEntries) {
+        try {
+            vEdges.push_back(parseJsonStrict(entry.m_strValue, "血缘边"));
+        } catch (const std::exception &) {
+            vEntities.clear();
+            vEdges.clear();
             return false;
         }
     }

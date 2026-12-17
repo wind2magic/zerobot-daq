@@ -48,6 +48,52 @@
 // 因此升级后重放全部历史日志**不会 halt**。其余用例覆盖两个静默终点（解析失败 /
 // 未知 op）改为 fail-stop、noop 显式豁免、高 cv halt、提交侧门控与崩溃重放确定性。
 
+void testReportRetirementAndReadinessDispatch(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    struct DispatchCase {
+        const char *m_szOp;
+        uint64_t m_u64Version;
+        const char *m_szCode;
+    };
+    const DispatchCase vCases[] = {
+        {cmd::kLineageReportBlobRetire, 47, "authorization_context_missing"},
+        {cmd::kLineageReportBlobRetireComplete, 47, "authorization_context_missing"},
+        {cmd::kLineageReportBlobAdoptScan, 47, "authorization_context_missing"},
+        {cmd::kLineageReportBlobRetireScan, 47, "authorization_context_missing"},
+        {cmd::kQcWorkerReadinessSetV1, 48, "invalid_request"},
+        {cmd::kQcWorkerHeartbeatV1, 48, "invalid_request"},
+    };
+    {
+        DistributedEngine engine(makeEngineConfig(pathRoot / "cv47-cv48-dispatch"),
+                                 manualMetricsComponentsForTest());
+        check(engine.start(), "cv47/48 dispatch: engine started");
+        for (const DispatchCase &test : vCases) {
+            const std::string strResult = applyCommandForTest(
+                engine, sp::dumpJson({{"op", test.m_szOp}, {"cv", test.m_u64Version}}));
+            check(!engine.applyHalted() &&
+                      sp::parseJsonStrict(strResult, "command result").value("code", "") ==
+                          test.m_szCode,
+                  std::string("cv47/48: reaches exact apply handler: ") + test.m_szOp);
+        }
+        engine.stop();
+    }
+    const DispatchCase vWrongVersions[] = {
+        {cmd::kLineageReportBlobRetireScan, 46, "apply_halted"},
+        {cmd::kQcWorkerHeartbeatV1, 47, "apply_halted"},
+        {"purge_object", 48, "apply_halted"},
+    };
+    for (const DispatchCase &test : vWrongVersions) {
+        DistributedEngine engine(makeEngineConfig(pathRoot / test.m_szOp),
+                                 manualMetricsComponentsForTest());
+        check(engine.start(), "cv47/48 wrong version: engine started");
+        const std::string strResult = applyCommandForTest(
+            engine, sp::dumpJson({{"op", test.m_szOp}, {"cv", test.m_u64Version}}));
+        check(engine.applyHalted() && strResult.find(test.m_szCode) != std::string::npos,
+              std::string("cv47/48: wrong op/version pairing halts: ") + test.m_szOp);
+        engine.stop();
+    }
+}
+
 // 用例 1：存量日志不 halt。重放**无 cv 字段**的现有 op 全部成功、apply 前进。
 void testCommandVersionLegacyReplayDoesNotHalt(const fs::path &pathRoot) {
     using namespace sp::engine;
@@ -327,9 +373,22 @@ void testFailStopSurvivesRestart(const fs::path &pathRoot) {
         check(engine.start(), "halt 重启：第一次启动");
         check(engine.applyHalted(), "halt 重启：第一次启动即 halt（重放未知命令）");
         check(engine.applyHaltedOp() == "future_op", "halt 重启：记录 op 为 future_op");
+        check(engine.applyHaltedIndex() == 1, "halt 重启：第一次 halt 记录 index 为 1");
         std::string strDetail;
         check(!engine.ready(strDetail), "halt 重启：第一次启动 ready() 为 false");
         engine.stop();
+    }
+
+    // 停机后只读取证：持久化游标不得越过致停条目，否则第二次启动会「跳过」该条日志。
+    // 判别性：把带任期 apply 回退成普通 apply（不抛异常）后，lastApplied 会推进到 1，本检查失败。
+    {
+        RaftLog log(config, "node-1");
+        log.openReadOnly();
+        check(log.lastApplied() == 0,
+              "halt 重启：第一次停机后持久化 lastApplied 仍为 0（未越过致停条目）");
+        check(log.commitIndex() >= 1,
+              "halt 重启：第一次停机后持久化提交索引仍覆盖致停条目（>= 1）");
+        log.close();
     }
 
     // 第二次启动：同一条日志仍 halt（确定性），绝不"跳过那条日志"继续服务。
@@ -338,6 +397,7 @@ void testFailStopSurvivesRestart(const fs::path &pathRoot) {
         check(engine.start(), "halt 重启：第二次启动");
         check(engine.applyHalted(), "halt 重启：第二次启动仍 halt（确定性，无自动跳过）");
         check(engine.applyHaltedOp() == "future_op", "halt 重启：第二次仍记录同一 op");
+        check(engine.applyHaltedIndex() == 1, "halt 重启：第二次仍记录同一 index");
         std::string strDetail;
         check(!engine.ready(strDetail), "halt 重启：第二次启动 ready() 仍为 false");
         engine.stop();
@@ -413,6 +473,50 @@ void testSelectProjectV2AndTrainingFreezeCommitGate(const fs::path &pathRoot) {
     const auto optFreezePassed = commitForTest(engine, strFreeze);
     check(!optFreezePassed.has_value() || fnCode(optFreezePassed) != "cluster_version_too_old",
           "cv 门控：peer=40 时 cv40 训练冻结命令通过版本门控");
+
+    const std::string strProposal = sp::dumpJson(
+        {{"op", cmd::kActiveLearningProposalV1}, {"operation", "plan-confirm"},
+         {"cv", cmd::kActiveLearningProposalCommandVersion}, {"input", sp::Json::object()}});
+    check(fnCode(commitForTest(engine, strProposal)) == "cluster_version_too_old",
+          "cv 门控：peer=40 时 cv41 复采提案被拒");
+    setPeerCommandVersionForTest(engine, "node-2", cmd::kActiveLearningProposalCommandVersion);
+    const auto optProposalPassed = commitForTest(engine, strProposal);
+    check(!optProposalPassed.has_value() || fnCode(optProposalPassed) != "cluster_version_too_old",
+          "cv 门控：peer=41 时 cv41 复采提案通过版本门控");
+
+    const std::string strAnnotationProposal = sp::dumpJson(
+        {{"op", cmd::kActiveLearningAnnotationProposalV1},
+         {"operation", "plan-confirm"},
+         {"cv", cmd::kActiveLearningAnnotationProposalCommandVersion},
+         {"input", sp::Json::object()}});
+    check(fnCode(commitForTest(engine, strAnnotationProposal)) == "cluster_version_too_old",
+          "cv 门控：peer=41 时 cv43 待标注提案被拒");
+    setPeerCommandVersionForTest(engine, "node-2", 42);
+    check(fnCode(commitForTest(engine, strAnnotationProposal)) == "cluster_version_too_old",
+          "cv 门控：peer=42 时 cv43 待标注提案被拒");
+    setPeerCommandVersionForTest(
+        engine, "node-2", cmd::kActiveLearningAnnotationProposalCommandVersion);
+    const auto optAnnotationProposalPassed = commitForTest(engine, strAnnotationProposal);
+    check(!optAnnotationProposalPassed.has_value() ||
+              fnCode(optAnnotationProposalPassed) != "cluster_version_too_old",
+          "cv 门控：peer=43 时 cv43 待标注提案通过版本门控");
+
+    for (const auto &[szOp, szOperation] : {
+             std::pair{cmd::kActiveLearningRecollectionCancelV1, "plan-cancel"},
+             std::pair{cmd::kCollectionTaskRecollectionSettlementV1, "close"}}) {
+        const uint64_t u64Settlement = cmd::kRecollectionSettlementCommandVersion;
+        check(u64Settlement == 42 && cmd::minimumCommandVersionForOp(szOp) == 42,
+              "cv 边界：复采结算固定 cv42");
+        const std::string strSettlement = sp::dumpJson({{"op", szOp},
+            {"operation", szOperation}, {"cv", u64Settlement}, {"input", sp::Json::object()}});
+        setPeerCommandVersionForTest(engine, "node-2", cmd::kActiveLearningProposalCommandVersion);
+        check(fnCode(commitForTest(engine, strSettlement)) == "cluster_version_too_old",
+              "cv 门控：peer=41 时 cv42 复采结算被拒");
+        setPeerCommandVersionForTest(engine, "node-2", u64Settlement);
+        const auto optSettlementPassed = commitForTest(engine, strSettlement);
+        check(!optSettlementPassed || fnCode(optSettlementPassed) != "cluster_version_too_old",
+              "cv 门控：peer=42 时复采结算通过版本门控");
+    }
 }
 
 void testCommitGateQuorumAllowsWithAbsentVoter(const fs::path &pathRoot) {
@@ -533,6 +637,13 @@ void testCommandVersionPerOpMinimumNotGlobal(const fs::path &pathRoot) {
               cmd::minimumCommandVersionForOp(
                   cmd::kActiveLearningRecollectionRecheckV1) == 16,
           "按操作标版本：active_learning_recollection_recheck_v1 固定为 cv=16");
+    check(cmd::kActiveLearningProposalCommandVersion == 41 &&
+              cmd::minimumCommandVersionForOp(cmd::kActiveLearningProposalV1) == 41,
+          "按操作标版本：active_learning_proposal_v1 固定为 cv=41");
+    check(cmd::kActiveLearningAnnotationProposalCommandVersion == 43 &&
+              cmd::minimumCommandVersionForOp(
+                  cmd::kActiveLearningAnnotationProposalV1) == 43,
+          "按操作标版本：active_learning_annotation_proposal_v1 固定为 cv=43");
     check(cmd::kCollectionTaskCommandVersion == 17 &&
               cmd::minimumCommandVersionForOp(cmd::kCollectionTaskV1) == 17,
           "按操作标版本：collection_task_v1 固定为 cv=17");
@@ -11505,6 +11616,252 @@ void testFeedbackReservationAdoptApplyIsolation(const fs::path &pathRoot) {
     }
 }
 
+void testRecollectionStrictCloseCv49ReplayAndGate(const fs::path &pathRoot) {
+    using namespace sp;
+    using namespace sp::engine;
+    const fs::path pathCase = pathRoot / "recollection-strict-close-cv49";
+    const int64_t i64NowMs = 1770000000000LL;
+    const std::string strProject = "proj-cv49";
+    const std::string strTaskId = std::string(32, '3');
+    const std::string strOrderDone = std::string(32, '4');
+    const std::string strOrderCancel = std::string(32, '5');
+    const std::string strPlanId = std::string(32, '6');
+    const std::string strSha(64, 'a');
+    const std::string strProposalSha(64, 'b');
+
+    const auto fnSeedFixture = [&](DistributedEngine &engine, const std::string &strUser) {
+        MetaState *pMeta = metaStateForTest(engine);
+        check(pMeta->putGeneric(MetaState::cfMeta(), keyProject(strProject), "{}"),
+              "cv49 测试：写项目");
+        const Json jsPlanRef = {{"plan_id", strPlanId}, {"revision", 1}, {"sha256", strSha}};
+        const Json jsState = {
+            {"schema_version", 1},
+            {"project_id", strProject},
+            {"collection_task_id", strTaskId},
+            {"task_id", "pick_cup"},
+            {"scene_id", "table_01"},
+            {"instruction", "Pick the cup"},
+            {"owner_id", strUser},
+            {"reason", "recollect"},
+            {"target_count", 0},
+            {"qualified_count", 0},
+            {"target_met", 1},
+            {"status", "in_progress"},
+            {"active_revision", 1},
+            {"created_at", "2026-12-11T00:00:00Z"},
+            {"updated_at", "2026-12-11T00:00:01Z"},
+            {"confirmed_at", "2026-12-11T00:00:00Z"},
+            {"state_version", 3},
+            {"recollection_allocation",
+             {{"plan_ref", jsPlanRef}, {"proposal_digest", strProposalSha}, {"target_count", 1}}},
+            {"ref", {{"collection_task_id", strTaskId}, {"revision", 1}}}};
+        const Json jsOrder1 = {
+            {"project_id", strProject},
+            {"collection_task_id", strTaskId},
+            {"execution_order_id", strOrderDone},
+            {"created_at", "2026-12-11T00:00:00Z"},
+            {"status", "closed"},
+            {"disposition", "reported_done"},
+            {"ref", {{"execution_order_id", strOrderDone}, {"revision", 1}, {"sha256", std::string(64, 'c')}}}};
+        const Json jsOrder2 = {
+            {"project_id", strProject},
+            {"collection_task_id", strTaskId},
+            {"execution_order_id", strOrderCancel},
+            {"created_at", "2026-12-11T00:00:01Z"},
+            {"status", "cancelled"},
+            {"disposition", "cancel_unconfirmed"},
+            {"ref", {{"execution_order_id", strOrderCancel}, {"revision", 1}, {"sha256", std::string(64, 'd')}}}};
+        check(pMeta->putGeneric(MetaState::cfMeta(),
+                                "collection-task/state/" + encodeSegment(strProject) + "/" +
+                                    encodeSegment(strTaskId),
+                                dumpJson(jsState)),
+              "cv49 测试：写任务状态");
+        check(pMeta->putGeneric(MetaState::cfMeta(),
+                                "collection-task/order/" + encodeSegment(strProject) + "/" +
+                                    encodeSegment(strTaskId) + "/" + encodeSegment(strOrderDone),
+                                dumpJson(jsOrder1)),
+              "cv49 测试：写已完成执行单");
+        check(pMeta->putGeneric(MetaState::cfMeta(),
+                                "collection-task/order/" + encodeSegment(strProject) + "/" +
+                                    encodeSegment(strTaskId) + "/" + encodeSegment(strOrderCancel),
+                                dumpJson(jsOrder2)),
+              "cv49 测试：写 cancel_unconfirmed 执行单");
+    };
+
+    // 1) 同库/同状态：cv=17 close 重放维持历史语义（completed + 1 closure）；
+    //    cv=49 close 拒绝 cancel_unconfirmed 并保持 in_progress；
+    //    完成后旧 cv=18 cancel-request 被拒，而 cv=49 cancel-request 成功。
+    for (const bool bStrict : {false, true}) {
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv49 重放对照：引擎启动");
+        waitEngineLeader(engine, "cv49 重放对照");
+        const auto [strUser, strSession] = seedAdminAndSession(
+            engine, std::string(32, 'e'), "cv49-admin", i64NowMs - 1000, i64NowMs + 600000);
+        fnSeedFixture(engine, strUser);
+
+        const uint64_t u64Cv =
+            bStrict ? cmd::kRecollectionStrictCloseCommandVersion : cmd::kCollectionTaskCommandVersion;
+        const std::string strKey = bStrict ? "k-strict" : "k-legacy";
+        const std::string strCloseCmd = dumpJson(Json{
+            {"op", cmd::kCollectionTaskV1},
+            {"cv", u64Cv},
+            {"operation", "close"},
+            {"project_id", strProject},
+            {"actor_id", strUser},
+            {"session_digest", strSession},
+            {"permission", "data.manage"},
+            {"now_ms", i64NowMs},
+            {"created_at", "2026-12-11T00:00:02Z"},
+            {"idempotency_tenant", strProject},
+            {"idempotency_key", strKey},
+            {"idempotency_fingerprint", std::string(64, bStrict ? '1' : '2')},
+            {"idempotency_status", 200},
+            {"idempotency_created_at_ms", i64NowMs},
+            {"input",
+             {{"collection_task_id", strTaskId},
+              {"expected_state_version", 3},
+              {"episode_ids", Json::array()},
+              {"observations", Json::array()},
+              {"unavailable", Json::array()},
+              {"reason", "legacy vs cv49 close"}}}});
+        const std::string strCloseRes = applyCommandForTest(engine, strCloseCmd);
+        const auto optAfter = metaStateForTest(engine)->getGeneric(
+            MetaState::cfMeta(),
+            "collection-task/state/" + encodeSegment(strProject) + "/" + encodeSegment(strTaskId));
+        check(optAfter.has_value(), "cv49 重放对照：读取结果状态");
+        const Json jsAfter = parseJsonStrict(*optAfter, "cv49 close state");
+        if (!bStrict) {
+            check(strCloseRes.find("\"ok\":true") != std::string::npos &&
+                      jsAfter.value("status", "") == "completed" &&
+                      !engine.applyHalted(),
+                  "cv17 历史重放保持完成态 completed（与旧版兼容）: " + strCloseRes);
+
+            // 历史 cv=18 cancel-request 对 completed 任务仍拒绝；新 cv=49 允许补齐停单回执。
+            const auto fnCancelReqCmd = [&](uint64_t u64CancelCv, const std::string &strReqKey) {
+                return dumpJson(Json{
+                    {"op", cmd::kCollectionTaskV2},
+                    {"cv", u64CancelCv},
+                    {"operation", "cancel-request"},
+                    {"project_id", strProject},
+                    {"actor_id", strUser},
+                    {"session_digest", strSession},
+                    {"permission", "data.manage"},
+                    {"now_ms", i64NowMs},
+                    {"created_at", "2026-12-14T00:00:03Z"},
+                    {"idempotency_tenant", strProject},
+                    {"idempotency_key", strReqKey},
+                    {"idempotency_fingerprint", std::string(64, u64CancelCv >= 49 ? '3' : '4')},
+                    {"idempotency_status", 200},
+                    {"idempotency_created_at_ms", i64NowMs},
+                    {"input",
+                     {{"collection_task_id", strTaskId},
+                      {"execution_order_id", strOrderCancel},
+                      {"execution_order_ref",
+                       {{"execution_order_id", strOrderCancel},
+                        {"revision", 1},
+                        {"sha256", std::string(64, 'd')}}},
+                      {"expected_state_version", 4},
+                      {"request_id", "req-legacy-check"},
+                      {"reason", "补发停单确认"}}}});
+            };
+            const std::string strLegacyCancel =
+                applyCommandForTest(engine, fnCancelReqCmd(cmd::kCollectionTaskV2CommandVersion, "k-creq-18"));
+            check(strLegacyCancel.find("\"ok\":false") != std::string::npos &&
+                      strLegacyCancel.find("invalid_state") != std::string::npos &&
+                      !engine.applyHalted(),
+                  "cv18 cancel-request 对 completed 任务保持历史拒绝语义: " + strLegacyCancel);
+            const std::string strStrictCancel =
+                applyCommandForTest(engine, fnCancelReqCmd(cmd::kRecollectionStrictCloseCommandVersion, "k-creq-49"));
+            check(strStrictCancel.find("\"ok\":true") != std::string::npos &&
+                      !engine.applyHalted(),
+                  "cv49 cancel-request 对 completed 任务允许恢复停单回执: " + strStrictCancel);
+        } else {
+            check(strCloseRes.find("\"ok\":false") != std::string::npos &&
+                      strCloseRes.find("invalid_state") != std::string::npos &&
+                      jsAfter.value("status", "") == "in_progress" &&
+                      !engine.applyHalted(),
+                  "cv49 close 对带 cancel_unconfirmed 复采任务拒绝结项并保持 in_progress: " +
+                      strCloseRes);
+        }
+        engine.stop();
+    }
+
+    // 2) 混跑版本门控：上报版本或 peer 版本为 48 时，网关/提交均拒绝带 recollection_allocation 的普通结项（503）。
+    const std::string strCv49Raw = dumpJson(Json{
+        {"op", cmd::kCollectionTaskV1},
+        {"cv", cmd::kRecollectionStrictCloseCommandVersion},
+        {"operation", "close"},
+        {"input", Json::object()}});
+    {
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        check(engine.start(), "cv49 混跑门控：引擎启动");
+        waitEngineLeader(engine, "cv49 混跑门控");
+        const int64_t i64GateNowMs = epochMsNow();
+        const auto [strUser, strSession] = seedAdminAndSession(
+            engine, std::string(32, 'e'), "cv49-gate", i64GateNowMs - 1000,
+            i64GateNowMs + 600000);
+        fnSeedFixture(engine, strUser);
+
+        setCommandVersionReportForTest(engine, cmd::kQcWorkerReadinessCommandVersion);
+        const EngineResult resOld = engine.collectionTaskRequest(
+            strProject, strUser, strSession, "close", "key-cv49-mixed-close",
+            {{"collection_task_id", strTaskId},
+             {"expected_state_version", 3},
+             {"episode_ids", Json::array()},
+             {"observations", Json::array()},
+             {"unavailable", Json::array()},
+             {"reason", "mixed version close"}});
+        check(resOld.m_nStatus == 503 &&
+                  resOld.m_jsBody.value("error", Json::object()).value("code", "") ==
+                      "cluster_version_too_old",
+              "cv49 混跑门控：peer/report=48 时复采普通结项被网关拒绝（503 "
+              "cluster_version_too_old）, actual=" +
+                  std::to_string(resOld.m_nStatus) + " " + dumpJson(resOld.m_jsBody));
+
+        const auto optGateReject = commitForTest(engine, strCv49Raw);
+        check(optGateReject.has_value() &&
+                  sp::parseJsonStrict(*optGateReject, "cv49 gate").value("code", "") ==
+                      "cluster_version_too_old",
+              "cv49 提交门控：report=48 时 commitForTest 拒绝 cv49 命令");
+
+        setCommandVersionReportForTest(engine, 0);
+        const auto optGatePass = commitForTest(engine, strCv49Raw);
+        check(!optGatePass.has_value() ||
+                  sp::parseJsonStrict(*optGatePass, "cv49 pass").value("code", "") !=
+                      "cluster_version_too_old",
+              "cv49 提交门控：report=49 时通过版本门控");
+        engine.stop();
+    }
+    {
+        fs::remove_all(pathCase);
+        sp::Config config = makeEngineConfig(pathCase);
+        config.m_strNodeId = "node-1";
+        config.m_vClusterNodes = {"node-1", "node-2"};
+        DistributedEngine engine(config, manualMetricsComponentsForTest());
+        setPeerCommandVersionForTest(engine, "node-2", cmd::kQcWorkerReadinessCommandVersion);
+        const auto optPeerReject = commitForTest(engine, strCv49Raw);
+        check(optPeerReject.has_value() &&
+                  sp::parseJsonStrict(*optPeerReject, "cv49 peer gate").value("code", "") ==
+                      "cluster_version_too_old",
+              "cv49 peer 门控：node-2=48 时 commitForTest 拒绝 cv49 命令");
+        setPeerCommandVersionForTest(engine, "node-2", cmd::kRecollectionStrictCloseCommandVersion);
+        const auto optPeerPass = commitForTest(engine, strCv49Raw);
+        check(!optPeerPass.has_value() ||
+                  sp::parseJsonStrict(*optPeerPass, "cv49 peer pass").value("code", "") !=
+                      "cluster_version_too_old",
+              "cv49 peer 门控：node-2=49 时通过版本门控");
+    }
+    fs::remove_all(pathCase);
+}
+
 int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testAuthorizationPreservesAtomicPartCommandVersion(pathRoot);
     testAtomicUploadPartVersionGate(pathRoot);
@@ -11517,6 +11874,7 @@ int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testFeedbackAdoptParserContracts();
     testFeedbackReservationAdoptApplyIsolation(pathRoot);
     testCommandVersionLegacyReplayDoesNotHalt(pathRoot);
+    testReportRetirementAndReadinessDispatch(pathRoot);
     testUnknownOpFailStop(pathRoot);
     testHighCommandVersionFailStop(pathRoot);
     testNoopExemptFromFailStop(pathRoot);
@@ -11556,6 +11914,8 @@ int runEngineCommandVersionUnitTests(const fs::path &pathRoot) {
     testRetainedOnlyStartupOptIn(pathRoot);
     // P4 阶段 2B1a：本地激活快照见证的绑定、拒绝与清除（仅 RaftLog 测试面）。
     testActivationSnapshotWitnessLocalBinding(pathRoot);
+    // cv49 复采严格结项/取消恢复：历史 cv17 重放语义保留、cv49 拦截与混跑门控。
+    testRecollectionStrictCloseCv49ReplayAndGate(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

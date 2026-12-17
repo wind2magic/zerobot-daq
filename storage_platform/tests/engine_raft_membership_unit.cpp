@@ -1844,6 +1844,75 @@ void testRaftMembershipReplacementGuardRejects(const fs::path &pathRoot) {
     }
 }
 
+void testRaftProposeMembershipExpectedConfIndexAndHandoffDurability(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const fs::path path = p5::freshRoot(pathRoot, "expected-conf-guard");
+    sp::Config config =
+        p5::seedConfig(path, "node-1", {"node-1"}, sp::RaftSeedMode::kBootstrap);
+    ControlledTransport transport;
+    RaftNode node(config, "node-1", &transport,
+                  [](uint64_t, const std::string &) { return std::string("{}"); },
+                  []() { return std::string(); },
+                  [](const std::string &) { return true; });
+    node.start();
+    for (int nWaited = 0; nWaited < 6000 && !node.isLeader(); nWaited += 20) {
+        node.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(node.isLeader(), "P1-2 锁内守卫：单节点选出 Leader");
+    const auto waitConf = [&](const auto &fnPred) {
+        for (int nWaited = 0; nWaited < 6000; nWaited += 20) {
+            if (fnPred()) return true;
+            node.tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return fnPred();
+    };
+    const uint64_t u64InitialExpected = node.committedConf().m_u64CommittedIndex;
+    const RaftNode::MembershipHandoffMeta meta1{"op-raft-1", std::string(64, 'a')};
+    std::string strErr;
+    const auto optIdx1 = node.proposeMembership({"node-1"}, {"node-2"}, strErr, nullptr,
+                                                &u64InitialExpected, &meta1);
+    check(optIdx1.has_value(), "P1-2 锁内守卫：匹配 expected_conf_index 提议成功: " + strErr);
+    check(waitConf([&] {
+              return optIdx1.has_value() &&
+                     node.committedConf().m_u64CommittedIndex == *optIdx1;
+          }),
+          "P1-2 锁内守卫：首个配置变更已提交");
+
+    const uint64_t u64StaleIndex = u64InitialExpected;
+    const RaftNode::MembershipHandoffMeta metaStale{"op-raft-stale", std::string(64, 'b')};
+    const auto optStale = node.proposeMembership({"node-1"}, {}, strErr, nullptr,
+                                                 &u64StaleIndex, &metaStale);
+    check(!optStale.has_value() && strErr == "membership_handoff_stale",
+          "P1-2 锁内守卫：陈旧 expected_conf_index 在 Raft 锁内被拒: " + strErr);
+    check(node.lineageAppendContext().m_u64ConfPendingIndex == 0,
+          "P1-2 锁内守卫：拒绝后无在途成员配置");
+    const auto optRecorded = node.lookupMembershipHandoff("op-raft-1");
+    check(optRecorded.has_value() &&
+              optRecorded->m_strPayloadDigest == meta1.m_strPayloadDigest &&
+              optRecorded->m_u64AssignedConfIndex == *optIdx1,
+          "P2-01 RaftLog：成功提议的 admin_op_id 已原子写入持久化记录");
+    check(!node.lookupMembershipHandoff("op-raft-stale").has_value(),
+          "P2-01 RaftLog：被拒绝的陈旧提议不污染去重表");
+    const uint64_t u64Committed = node.committedConf().m_u64CommittedIndex;
+    node.stop();
+
+    {
+        RaftLog log(config, "node-1");
+        log.openReadOnly();
+        check(log.lastIndex() == u64Committed,
+              "P1-2 锁内守卫：被拒后日志未追加任何新条目");
+        const auto optReopen = log.lookupMembershipHandoff("op-raft-1");
+        check(optReopen.has_value() &&
+                  optReopen->m_strPayloadDigest == meta1.m_strPayloadDigest &&
+                  optReopen->m_u64AssignedConfIndex == *optIdx1,
+              "P2-01 RaftLog：只读重开后仍保留 admin_op_id 持久化去重记录");
+        log.close();
+    }
+    fs::remove_all(path);
+}
+
 // ---- P4 B2.3：lineageProbeTokenMatchesForTest 的 scratch 判据（仅测试缝，无真实探测/append/apply）----
 //
 // 令牌由真实 `lineageAppendContext()` 取样构造（term/epoch/conf_index/角色集），断言在一次性
@@ -2630,6 +2699,7 @@ int runEngineRaftMembershipUnitTests(const fs::path &pathRoot) {
     testRaftSeededRestartKeepsDurableRoles(pathRoot);
     testRaftLocalEligibilityFencedUntilConfCommitted(pathRoot);
     testRaftMembershipReplacementGuardRejects(pathRoot);
+    testRaftProposeMembershipExpectedConfIndexAndHandoffDurability(pathRoot);
     // P4 B2.3：lineageProbeTokenMatchesForTest 的 scratch 判据（仅测试缝）。
     testLineageProbeTokenMatchesScratch(pathRoot);
 #ifdef SP_HAVE_NODE_RPC

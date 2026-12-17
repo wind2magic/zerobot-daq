@@ -513,13 +513,19 @@ bool validateAnnotationEvents(const Json &jsEvents, uint64_t u64DurationUs, int 
             strError = "kind 只能是 interval 或 point";
             return false;
         }
-        const std::string strLabelId =
-            jsEvent.contains("label_id") && jsEvent["label_id"].is_string()
-                ? jsEvent["label_id"].get<std::string>()
-                : std::string();
-        if (!isHexId(strLabelId, 32)) {
-            strError = "label_id 必须是 32 位十六进制";
-            return false;
+        // label_id 可选：缺省/空串表示该事件的 clip 标签尚未提升为项目标签，
+        // 由 note 承载标签文本。显式给出时必须仍是 32 位小写十六进制。
+        std::string strLabelId;
+        if (jsEvent.contains("label_id") && !jsEvent["label_id"].is_null()) {
+            if (!jsEvent["label_id"].is_string()) {
+                strError = "label_id 必须是 32 位十六进制";
+                return false;
+            }
+            strLabelId = jsEvent["label_id"].get<std::string>();
+            if (!strLabelId.empty() && !isHexId(strLabelId, 32)) {
+                strError = "label_id 必须是 32 位十六进制";
+                return false;
+            }
         }
         uint64_t u64Start = 0;
         uint64_t u64End = 0;

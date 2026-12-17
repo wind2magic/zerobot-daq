@@ -37,11 +37,14 @@
 #include "engine/ai_task_input.h"
 #include "engine/chunkstore.h"
 #include "engine/engine_components.h"
+#include "engine/lineage_report_blob.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
+#include "engine/placement_auto.h"
 #include "engine/raftnode.h"
 #include "common/ratelimit.h"
 #include "engine/rpc.h"
+#include "engine/qc_worker_heartbeat_fence.h"
 #include "engine/storage_engine.h"
 #include "engine/types.h"
 
@@ -329,7 +332,8 @@ public:
     EngineResult webLogin(const std::string &strUsername, const std::string &strPassword,
                           const std::string &strClient, const std::string &strClientIp) override;
     EngineResult webSession(const std::string &strSessionDigest,
-                                    const std::string &strProjectId = "") override;
+                                    const std::string &strProjectId = "",
+                                    bool bTouch = true) override;
     EngineResult webSelectProject(const std::string &strSessionDigest,
                                   const std::string &strProjectId) override;
     EngineResult webRenewCsrf(const std::string &strSessionDigest,
@@ -449,6 +453,24 @@ public:
     EngineResult lineageSetFeature(const std::string &strUserId, const std::string &strSessionDigest,
                                    const Json &jsRequest,
                                    const std::string &strIdempotencyKey) override;
+    EngineResult lineageEnableReportBlobGate(const std::string &strUserId,
+                                             const std::string &strSessionDigest,
+                                             const Json &jsRequest,
+                                             const std::string &strIdempotencyKey) override;
+    EngineResult lineageEnableReportBlobRetireGate(const std::string &strUserId,
+                                                   const std::string &strSessionDigest,
+                                                   const Json &jsRequest,
+                                                   const std::string &strIdempotencyKey) override;
+    /**
+     * @brief CV47 Phase A 精确副本写入：本地 ChunkStore + 冻结目标 RPC。
+     *
+     * 只有 `kDurableFresh`/`kDurableExisting` 计为 durable；conflict 或容量不足直接拒绝，
+     * 不做部分发布。`vDurable` 返回排序去重的目标子集，供 chunk-commit/publish 使用。
+     */
+    bool lineageWriteReportBlobStageReplicas(
+        const ReportBlobStageWriteRequest &request, std::vector<std::string> &vDurable,
+        std::vector<lineage_report_blob::ReplicaProof> &vProofs, std::string &strReason,
+        ReportBlobStageWriteStatus &eStatus);
     EngineResult lineageCreateRebuild(const std::string &strProjectId, const Json &jsRequest,
                                       const std::string &strUserId,
                                       const std::string &strSessionDigest,
@@ -488,6 +510,16 @@ public:
     /** @brief 读取单项目 AI 激活（管理员）；bQc 选择独立 QC 激活族。 */
     EngineResult aiProjectActivationGet(const std::string &strProjectId,
                                         bool bQc = false) override;
+    EngineResult qcWorkerReadinessGet(const std::string &strAdminUserId,
+                                      const std::string &strAdminSessionDigest,
+                                      const std::string &strProjectId) override;
+    EngineResult qcWorkerReadinessPut(const std::string &strAdminUserId,
+                                      const std::string &strAdminSessionDigest,
+                                      const std::string &strProjectId,
+                                      const Json &jsRequest,
+                                      const std::string &strIdempotencyKey) override;
+    EngineResult qcWorkerReadinessHeartbeat(const std::string &strSessionDigest,
+                                            const Json &jsRequest) override;
     /** @brief cv33/cv35 写入/更新单项目 AI 激活（管理员 + revision CAS）。 */
     EngineResult aiProjectActivationPut(const std::string &strUserId,
                                         const std::string &strSessionDigest,
@@ -939,6 +971,9 @@ public:
     ReplicaWriteStatus onStoreReplicaChunk(const std::string &strChunkId, uint64_t u64Generation,
                                            const char *pData, uint64_t u64Length,
                                            std::string &strError) override;
+    /** @brief typed 报告 Blob stage 副本写；只读校验 stage/hold/placement，不写元数据。 */
+    ReportBlobStageWriteResult onStoreReportBlobStageChunk(
+        const ReportBlobStageWriteRequest &request) override;
     bool onReadReplicaChunk(const std::string &strChunkId, uint64_t u64Offset,
                             uint64_t u64Length, std::string &strOut,
                             std::string &strError) override;
@@ -975,6 +1010,13 @@ public:
      * （Raft 未启动或未播种）时 `m_bAvailable` 为 false。
      */
     MembershipConfView onMembershipConf() const override;
+    /**
+     * @brief 本节点容量采样，随 Membership 响应上报（自动 Placement P3）。
+     *
+     * 只报告本节点数据根的文件系统容量；不做集群聚合。生产没有可由 HTTP/RPC 参数改写
+     * 该采样的入口。
+     */
+    MembershipCapacitySample onMembershipCapacity() const override;
     /** @brief 本节点支持的最高命令版本，随 Membership 上报（§5.8.4）。 */
     uint64_t onCommandVersion() const override;
     std::vector<std::string> onQueryPlacement(uint32_t u32PgId) override;
@@ -994,11 +1036,16 @@ public:
      *        - 这里的比对不是可依赖的最终判据：真实的并发/停滞由 Raft 守卫在 append 前裁决，
      *          因此不会因规划期观测导致陈旧条目被追加后又判失效。
      */
-    std::optional<uint64_t> changeMembership(const std::vector<std::string> &vVoters,
-                                             const std::vector<std::string> &vLearners,
-                                             std::string &strError,
-                                             const RaftNode::MembershipReplacementGuard *pReplacement =
-                                                 nullptr);
+    std::optional<uint64_t> changeMembership(
+        const std::vector<std::string> &vVoters,
+        const std::vector<std::string> &vLearners, std::string &strError,
+        const RaftNode::MembershipReplacementGuard *pReplacement = nullptr,
+        const uint64_t *pExpectedConfIndex = nullptr,
+        const RaftNode::MembershipHandoffMeta *pHandoff = nullptr);
+    static std::string membershipHandoffPayloadDigest(
+        const MembershipHandoffRequest &request);
+    MembershipHandoffResponse onHandoffMembership(
+        const MembershipHandoffRequest &request) override;
     /** @brief 修复面：摘要交换只读；领取与回报经 Raft apply 推进任务状态。 */
     bool onExchangeDigest(uint32_t u32PgId, const std::vector<ChunkDigestInfo> &vDigests,
                           std::vector<ChunkDigestInfo> &vMissing) override;
@@ -1106,6 +1153,12 @@ private:
         std::map<std::pair<std::string, std::string>, QualityWorkerPresenceEntry> m_map;
         uint64_t m_u64LeaderTerm = 0;
         int64_t m_i64PartialUntilMs = 0;
+        /**
+         * @brief 测试缝：替换当前单调毫秒时钟来源；生产为空。
+         *
+         * 只用于确定性验证 300s 窗口的精确边界（恰好 300000ms 保留、300001ms 移除）。
+         */
+        std::function<int64_t()> m_fnNowMsForTest;
     };
     /**
      * @brief 记录一次本节点作为 Leader 受理的 conversion claim 轮询。
@@ -1132,6 +1185,22 @@ private:
     /** @brief 在持有 m_mtx 时清理 300s 窗口外的条目。 */
     void purgeExpiredWorkerPresenceLocked(int64_t i64NowMs);
     QualityWorkerPresenceRegistry m_qualityWorkerPresence;
+    // ---- 测试钩子（QC Worker presence；生产不调用） ----
+    /** @brief 替换 presence 观察窗口的时钟来源；空函数恢复真实单调时钟。 */
+    friend void setWorkerPresenceClockForTest(DistributedEngine &engine,
+                                              std::function<int64_t()> fnNowMs);
+    /** @brief 直接喂入一次 claim 轮询观察（不经过 HTTP/Raft）。 */
+    friend void observeQualityWorkerClaimForTest(DistributedEngine &engine,
+                                                 const std::string &strProjectId,
+                                                 const std::string &strWorkerId,
+                                                 const Json &jsCapabilities,
+                                                 uint64_t u64LeaderTerm);
+    /** @brief 直接读取 presence 建议字段（不经过 HTTP）。 */
+    friend Json qualityWorkerPresenceAdvisoryForTest(DistributedEngine &engine,
+                                                     const std::string &strProjectId,
+                                                     bool bLocalLeader,
+                                                     uint64_t u64LeaderTerm,
+                                                     const Json &jsRequiredCapabilities);
 
     /** @brief 提交一条命令到 Raft；返回是否有结果（无结果按未提交处理）。 */
     std::optional<std::string> commit(const std::string &strCommand);
@@ -1151,14 +1220,29 @@ private:
      * cv 为 2 至 4 要求 voter 多数派；cv 不小于 5 首次要求全部 voter 与 learner。
      * cv=8 与 cv39 在各自持久化水位证明"已在完整旧成员集上激活"后，允许未知能力成员
      * 计票（换主/旧 Leader 不可达不再否决）；本节点与显式低版本仍拒绝，其它 cv 不放宽。
+     * `bAllowAutoAbortAttestation` 只对 CV44 abort 生效：持久化 plan/水位已证明完整成员集
+     * 曾支持 CV44 时，允许未知能力成员按已证明支持计票，使多数派可清除既有 PLANNING；
+     * 显式低报告与无持久化计划的调用仍拒绝，其它命令/版本不放宽。
      */
-    bool commandVersionAcceptedByPeers(uint64_t u64CommandVersion) const;
+    bool commandVersionAcceptedByPeers(uint64_t u64CommandVersion,
+                                       bool bAllowAutoAbortAttestation = false) const;
     friend bool commandVersionAcceptedByPeersForTest(const DistributedEngine &engine,
                                                      uint64_t u64Version);
     friend void setPublishAfterReadHookForTest(DistributedEngine &engine,
                                                std::function<void(const std::string &)> fnHook);
+    /** @brief 设置自动 Placement 容量样本测试缝；生产为空。 */
+    friend void setPlacementCapacitySampleForTest(
+        DistributedEngine &engine,
+        std::function<std::optional<MembershipCapacitySample>(const std::string &)> fnSample);
+    friend bool captureAutoPlacementOriginForTest(
+        DistributedEngine &engine, uint64_t &u64Term, uint64_t &u64LeaderEpoch,
+        uint64_t &u64ConfIndex, std::vector<std::string> &vVoters, std::string &strReason);
+    friend bool placementAutoTransitionAllowedForTest(DistributedEngine &engine,
+                                                       const Json &jsCommand,
+                                                       std::string &strReason);
     /** @brief 提交入口：缓存不足时同步刷新一次真实能力，避免新 Leader 把未刷新误报为旧版本。 */
-    bool commandVersionAcceptedForSubmission(uint64_t u64CommandVersion);
+    bool commandVersionAcceptedForSubmission(uint64_t u64CommandVersion,
+                                             bool bAllowAutoAbortAttestation = false);
     /**
      * @brief 共享提交预检（P2）：先看休眠选择器的在途成员配置，再走既有版本门控。
      *
@@ -1179,7 +1263,8 @@ private:
      * @param szLegacyVersionMessage 版本门控拒绝时要保留的**入口专属**文案（静态存储期）。
      */
     SubmissionPreflight submissionPreflight(uint64_t u64CommandVersion,
-                                           const char *szLegacyVersionMessage);
+                                           const char *szLegacyVersionMessage,
+                                           bool bAllowAutoAbortAttestation = false);
     /** @brief 确定性测试：暂停后台维护，保留 Raft、RPC 与状态机以独立驱动提交入口。 */
     friend void stopEngineBackgroundForTest(DistributedEngine &engine);
     /** @brief ticker 周期调用；提交侧在缓存拒绝时补查，不可达或未上报的成员从表中移除。 */
@@ -1677,12 +1762,15 @@ private:
      * finalize，使水位随命令同批推进。
      */
     std::string applyCommand(uint64_t u64Index, const std::string &strCommand);
+    std::string applyCommand(uint64_t u64Index, const std::string &strCommand,
+                             uint64_t u64EntryTerm);
     /**
      * @brief 命令分派主体（§5.8.5 从 applyCommand 拆出）：只做 op 分派与状态机施加，不管水位。
      *
      * `strOp` 与 `js` 由 applyCommand 解析后传入，复用同一份解析结果，不重复解析。
      */
-    std::string applyCommandBody(uint64_t u64Index, const std::string &strOp, const Json &js,
+    std::string applyCommandBody(uint64_t u64Index, uint64_t u64EntryTerm,
+                                 const std::string &strOp, const Json &js,
                                  bool *pbFeedbackLegacyNarrow = nullptr);
     /**
      * @brief apply 包装：把状态机落盘失败转成异常抛出。
@@ -1693,6 +1781,15 @@ private:
      * 导致重启后状态丢失。
      */
     std::string applyCommandChecked(uint64_t u64Index, const std::string &strCommand);
+    /**
+     * @brief 带日志条目任期的同一 checked 包装。
+     *
+     * 与无任期重载共用同一份结构化失败判定，仅把 Raft 条目任期透传给 `applyCommand`：
+     * CV48 心跳 apply 必须用日志项任期校验冻结的 `leader_term`，不能换成当前节点任期，
+     * 也不能因为要走 checked 判定而丢失任期（否则心跳永远核不上而停用）。
+     */
+    std::string applyCommandChecked(uint64_t u64Index, const std::string &strCommand,
+                                    uint64_t u64EntryTerm);
     /**
      * @brief P4 测试专用：对**已提交**的 cv13 激活条目执行严格 apply（无生产调用点）。
      *
@@ -2073,8 +2170,14 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     size_t drainLineageOutbox(const std::string &strProjectId);
     /** @brief 后台兜底扫描：对有等待项的开启项目提交内部复核命令。 */
     bool lineageReviewSweep();
-    /** @brief 后台领取创建者已放弃的 QUEUED 导入任务并推进到终态。 */
+    /** @brief 后台领取 QUEUED（最小年龄 1s）或租约过期的 RUNNING 导入任务并推进终态。 */
     bool lineageImportSweep();
+    /** @brief 测试钩子：直接驱动一轮导入后台扫描，不经 worker/2s 等待。 */
+    friend bool lineageImportSweepForTest(DistributedEngine &engine);
+    // 测试钩子：直接驱动一次有界的 CV46 投影维护续跑（与 leader ticker 同一入口）。
+    friend bool lineageMaintenanceSweepForTest(DistributedEngine &engine);
+    /** @brief 测试钩子：停止并 join 导入 worker，供确定性直驱扫描。 */
+    friend void stopLineageImportWorkerForTest(DistributedEngine &engine);
     /**
      * @brief Leader 侧 cv24 维护扫描：为已 switch 的项目调度退役 staging 代回收。
      *
@@ -2082,6 +2185,20 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
      * 项目、每项目一个连续代；版本门控拒绝时静默跳过（混跑窗口不产生孤儿写）。
      */
     bool lineageMaintenanceSweep();
+    /**
+     * @brief 驱动一个 CV46 投影重建任务的有限分页/收尾（公开同步路径与维护续跑共用）。
+     *
+     * 调用方必须已释放读快照；函数内部按页提交独立 Raft 条目，并与并发维护/同键请求
+     * 通过 page_seq/CAS 收敛。返回 false 表示可重试的提交失败或不可继续状态。
+     */
+    bool driveLineageProjectionRebuild(const std::string &strProjectId,
+                                       const std::string &strTaskId,
+                                       std::uint64_t u64CanonicalVisibleGeneration,
+                                       int nMaxPages, Json &jsTask, bool &bProgressed);
+    /** @brief 有界退役清理驱动；与重建共用同一内部任务/命令形状。 */
+    bool driveLineageProjectionRetire(const std::string &strProjectId,
+                                      const std::string &strTaskId, int nMaxPages,
+                                      Json &jsTask, bool &bProgressed);
     /** @brief 后台排空 outbox：解析待处理项目，最多 3 个/轮。 */
     bool lineageOutboxSweep();
     /**
@@ -2280,6 +2397,10 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
      * 配置 revision/digest，调用 typed store 创建。
      */
     std::string applyAiTaskCreateV1(const Json &jsCmd);
+    Json qcWorkerReadinessAdvisory(const std::string &strProjectId);
+    std::string applyQcWorkerReadinessEnrollment(const Json &jsCmd, uint64_t u64Index);
+    std::string applyQcWorkerReadinessHeartbeat(const Json &jsCmd, uint64_t u64Index,
+                                                uint64_t u64EntryTerm);
     /** @brief cv27 `ai_task_claim_v1`：专用 worker 领取，store 原子写 attempt/lease。 */
     std::string applyAiTaskClaimV1(const Json &jsCmd);
     /**
@@ -2918,8 +3039,67 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
                                const std::string &strLeader);
     Json placementState() const;
     void advancePlacementRetirement(int nLimit);
+    /**
+     * @brief 自动 Placement（P3）：仅在 Leader 维护线程调用。
+     *
+     * - budget=0 时直接返回（默认关闭，手动迁移不受影响）。
+     * - IDLE/COMPLETE 时采集全体已提交 voter 的容量样本，选目标并经 CV44 begin 进入
+     *   PLANNING；PLANNING 时在权威写暂停下完整扫描 committed 块、重新采样并校验投影，
+     *   再经 CV44 start/abort 结束规划。所有失败 fail-closed 到 abort，不把未验证的
+     *   计划投入 RUNNING。
+     */
+    void advanceAutoPlacement();
+    /**
+     * @brief 在同一把 Raft 锁内捕获自动尝试的起始身份。
+     *
+     * 返回当前 Leader 任期、领导代际、已提交配置索引与 voter 集。要求本节点是 Leader、
+     * 无在途配置、无快照安装。conf_index=0 对已播种配置是合法值。
+     */
+    bool captureAutoPlacementOrigin(uint64_t &u64Term, uint64_t &u64LeaderEpoch,
+                                    uint64_t &u64ConfIndex,
+                                    std::vector<std::string> &vVoters,
+                                    std::string &strReason) const;
+    /**
+     * @brief 自动 Placement 状态转移的权威 append 前守卫。
+     *
+     * 必须在 `m_mtxTopologyControl` 内、与成员变更相同的顺序下调用。它把命令里的
+     * leader_term/leader_epoch/conf_index 与 Raft 锁内一次采样的实际值核对，并按 op
+     * 复核持久化 PLANNING/IDLE 身份（attempt/epoch/plan_seq/目标）。apply 侧不读 Raft。
+     */
+    bool placementAutoTransitionAllowed(const Json &jsCommand, std::string &strReason) const;
+    /**
+     * @brief 自动 Placement 的一次容量采集（<=5s 窗口）与目标选择。
+     *
+     * 生产路径通过 Membership 扩展字段逐个查询已提交 voter，并用单调时钟给每个响应盖
+     * 接收时刻；测试缝可替换单节点样本。返回的样本交给纯判定函数；缺样本/身份不符/
+     * 过期/无效一律由判定函数 fail-closed。
+     */
+    bool collectAutoPlacementCapacity(const std::vector<std::string> &vVoters,
+                                      std::vector<CapacitySample> &vSamples,
+                                      int64_t &i64PhaseStartMs, int64_t &i64PhaseEndMs,
+                                      std::string &strReason);
+    /**
+     * @brief 在 PLANNING 下完整、有界地扫描 committed 块并计算各目标峰值新增字节。
+     *
+     * worker 会重写目标 PG 的每个副本，因此对每个目标各计一次块长（缺失=新增，已存在
+     * =临时覆盖峰值），不把已记录副本当成免费。扫描错误、无法解析、PG 非法、replica
+     * 重复、投影溢出或超过安全块数上限都返回 false。删除在扫描期间只会减少投影。
+     */
+    bool scanAutoPlacementPeak(const std::vector<std::string> &vTargets,
+                               std::map<std::string, uint64_t> &mapPeak,
+                               uint64_t &u64ScannedChunks, std::string &strReason);
+    /** @brief 依据持久化自动状态懒创建/复用独立限速器；手动迁移不经过这里。 */
+    RateLimiter *autoPlacementLimiter(const Json &jsState);
+    /** @brief 自动尝试结束（COMPLETE/abort/禁用）时释放独立限速器。 */
+    void resetAutoPlacementLimiter();
     ReplicaDeleteStatus onRetirePlacementReplica(const std::string &strChunkId, uint64_t u64Generation,
                                                  uint64_t u64PlacementEpoch) override;
+    std::optional<uint64_t> changeMembershipLocked(
+        const std::vector<std::string> &vVoters,
+        const std::vector<std::string> &vLearners, std::string &strError,
+        const RaftNode::MembershipReplacementGuard *pReplacement,
+        const uint64_t *pExpectedConfIndex = nullptr,
+        const RaftNode::MembershipHandoffMeta *pHandoff = nullptr);
     std::mutex m_mtxTopologyControl;
     std::string m_strPlacementRetireCursor;
     EngineResult sampleStorageMetrics();
@@ -2950,6 +3130,7 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     std::unique_ptr<NodeRpcTransport> m_upRpcTransport;
     std::unique_ptr<NodeRpcServer> m_upRpcServer;
     std::unique_ptr<RaftNode> m_raft;
+    QcWorkerHeartbeatFence m_qcWorkerHeartbeatFence;
     /**
      * @brief CLUSTER_NODES 与持久化 conf 不一致时只告警一次，避免 Membership 轮询把同一现场
      *        反复写入日志。
@@ -2980,6 +3161,15 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     mutable std::mutex m_mtxAssemblyScan;
     // 修复/迁移后台带宽限速（§6/§9）：字节/秒，0=不限速。
     std::unique_ptr<RateLimiter> m_upRepairLimiter;
+    // 自动 Placement 的独立限速器：由 CV44 start 持久化的生效带宽懒创建。手动迁移仍然
+    // 只使用 m_upRepairLimiter；两者互不覆盖。COMPLETE/abort 后释放；换 Leader/重启时
+    // 由持久化状态重建，不重置生效带宽语义。
+    std::unique_ptr<RateLimiter> m_upAutoPlacementLimiter;
+    uint64_t m_u64AutoPlacementLimiterCapBytesPerSec = 0;
+    bool m_bAutoPlacementLimiterInitialized = false;
+    std::mutex m_mtxAutoPlacementLimiter;
+    // Leader 维护循环的自动尝试节流（只影响重试频率，不构成规划状态）。
+    int64_t m_i64NextAutoPlacementAttemptMs = 0;
     // ---- 命令版本与滚动升级 ----
     // apply 已因未知命令/版本不匹配停止（fail-stop）。置位后 applyCommitted 短路、
     // ready() 失败、sp_apply_halted=1；绝不自动跳过或清除（无自动恢复路径）。
@@ -3025,6 +3215,8 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     // 仅 lineageImportLoop 线程读写：generation 维护扫描的轮转游标。
     std::string m_strLineageMaintenanceAfterKey;
     std::string m_strQuotaReconcileAfterKey;
+    // 仅 lineageImportLoop 线程读写：CV46 投影维护任务（REBUILD/RETIRE）扫描游标。
+    std::string m_strLineageProjectionSweepAfterKey;
     // 仅 lineage review sweep 线程读写：复核队列扫描的轮转游标，避免前三个未决项目
     // 永久占满名额、饿死后续项目。
     std::string m_strLineageReviewSweepAfterKey;
@@ -3112,6 +3304,21 @@ std::string applyDeleteLoginAttempt(const Json &jsCmd);
     std::function<std::optional<std::string>(const std::string &, const std::string &, uint64_t,
                                              uint64_t)>
         m_fnTestRemoteRead;
+    /**
+     * @brief 测试缝：替换某节点的容量样本（生产为空 → 走真实 Membership 采样）。
+     *
+     * 只用于单元测试确定性构造 eligible/stale/missing/identity 场景；生产没有任何可由
+     * 调用方写入的容量指标端点或 RPC 参数。
+     */
+    std::function<std::optional<MembershipCapacitySample>(const std::string &)>
+        m_fnTestCapacitySample;
+    /**
+     * @brief 测试缝：扫描开始后把某节点的可用量压低，验证 post-scan 重采样生效。
+     *
+     * 仅注入构建读取 `SP_TEST_PLACEMENT_INFLATE_DURING_SCAN_NODE` 时置位；生产恒 false。
+     */
+    bool m_bTestInflateCapacityAfterScan = false;
+    std::string m_strTestInflateCapacityNode;
     // 这里不保留提交索引镜像：它只被 commit 的两处写赋值、无任何读取，多线程无同步写入是
     // 冗余脏状态。权威提交索引在 RaftNode 与 MetaState，各自同步维护。
     mutable std::mutex m_mtx;

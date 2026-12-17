@@ -21,7 +21,9 @@
  */
 
 #include <cstdint>
+#include <set>
 #include <string>
+#include <utility>
 
 #include "common/jsonutil.h"
 
@@ -53,6 +55,7 @@ struct CollectionPlanSource {
     /// confirmed / superseded / cancelled
     std::string m_strRevisionStatus;
     bool m_bCurrentConfirmed = false;
+    bool m_bProposalBound = false;
     std::string m_strConfirmedAt;
 
     std::string m_strTaskId;
@@ -76,5 +79,15 @@ CollectionPlanSource resolveCollectionPlanSource(MetaState &meta,
                                                  const Json &jsPlanRef,
                                                  const std::string &strTaskId,
                                                  const std::string &strSceneId);
+
+/** @brief Read scopes with confirmed collection work or an outstanding execution order. */
+bool readOpenCollectionScopes(MetaState &meta, const std::string &strProject,
+                              std::set<std::pair<std::string, std::string>> &setScopes,
+                              const Json *pPlanRef = nullptr,
+                              bool bStrictOrderScope = true);
+
+/** @brief 只读汇总精确计划来源的复采任务与结算事实。 */
+bool readRecollectionTaskSummary(MetaState &meta, const std::string &strProject,
+                                const Json &jsPlanRef, Json &jsSummary);
 
 }  // namespace sp::engine

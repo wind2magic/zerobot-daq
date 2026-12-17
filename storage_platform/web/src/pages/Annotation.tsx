@@ -19,16 +19,17 @@ import { AiAnnotationPanel } from "../ai/AiAnnotationPanel";
 import { useAnnotationWorkspace } from "./annotation/useAnnotationWorkspace";
 import { PlaybackCameras, PlaybackTimeline } from "../annotation/PlaybackViews";
 import { QcPanel } from "../annotation/QcPanel";
-import { EpisodeResultForm, LabelEditor } from "../annotation/AnnotationForms";
+import { EpisodeResultForm } from "../annotation/AnnotationForms";
 import {
+  createIntervalEvent,
+  createPointEvent,
   formatUs,
   kMaxEvents,
   kMaxNoteBytes,
   kOutcomeText,
-  makeIntervalEvent,
-  makePointEvent,
   nearestFrameIndex,
   noteBytes,
+  resolveCreationLabel,
 } from "../annotation/model";
 import { usePopoverA11y } from "../components/usePopoverA11y";
 import { useModalA11y } from "../components/useModalA11y";
@@ -67,7 +68,6 @@ export function AnnotationPage({
     busy,
     episodes,
     labels,
-    labelRevision,
     events,
     episodeRecord,
     selectedId,
@@ -108,9 +108,9 @@ export function AnnotationPage({
     seekTo,
     doClaim,
     doReview,
+    promoteClipLabel,
     doSubmit,
     doPrepare,
-    saveLabels,
     selected,
     updateSelected,
     feeds,
@@ -144,8 +144,8 @@ export function AnnotationPage({
       optReview={optReview}
     />
   ) : <p role="status">{quality.strError ?? "正在读取质检状态…"}</p>;
-  // AI 标注面板只在服务端 capability 报告可用（或已有本地 overlay）时出现；
-  // capability 默认关闭时保持隐藏，不伪造 ready。
+  // AI 标注只是底部工具栏里的一个按钮 + 一行紧凑状态：capability 默认关闭时保持隐藏，
+  // 不伪造 ready；状态行随按钮一起进 `.wb-tools`，不再占用时间轴上方的整块面板。
   const elAiPanel = (ai.bFeatureAvailable || ai.hasOverlay) ? (
     <AiAnnotationPanel
       lifecycle={ai.lifecycle}
@@ -170,16 +170,36 @@ export function AnnotationPage({
     setCurrentUs(us);
   }, [setCurrentUs]);
 
-  // 当前草稿里被事件引用的标签：删除这些标签会被拒绝（先要求改标签）。
-  const usedLabelIds = useMemo(
-    () => new Set(events.map((ev) => ev.label_id).filter((v): v is string => Boolean(v))),
-    [events],
+  // 多个启用标签时由操作员选定"新建事件用哪个标签"；单标签项目不需要选。
+  const [armedLabelId, setArmedLabelId] = useState<string | null>(null);
+
+  // 标签数据仍驱动事件条颜色、名称与 AI 校验；工作台不再提供标签预设的增删改
+  // （预设由管理员维护），这里只读"当前启用了哪些"。
+  const vActiveLabels = useMemo(
+    () => labels.filter((label) => label.active && label.label_id),
+    [labels],
   );
 
-  // 没有可用标签时先保留拖出来的选区，用户选好标签再落成事件：
-  // 若在 pointerup 直接返回，拖完看起来像时间轴不可用。
-  // 装填标签：选中后下一次拖拽 / 单击直接用它创建；null 时走待定选区。
-  const [armedLabelId, setArmedLabelId] = useState<string | null>(null);
+  // 新建事件用的标签：唯一解析入口是 model 的 resolveCreationLabel。
+  // - 只有一个启用标签：直接用它，操作员不必先选（常见项目就是单标签）。
+  // - 多个启用标签：用工具栏选择器里选中的那个；没选时不猜，拖出来的选区走待定路径。
+  // - 没有启用标签：解析失败，界面给一条可执行的说明而不是一个点不动的控件。
+  const jsCreateLabel = useMemo(
+    () => resolveCreationLabel(labels, armedLabelId),
+    [labels, armedLabelId],
+  );
+  const strCreateLabelId = jsCreateLabel.kind === "ok" ? jsCreateLabel.labelId : null;
+
+  // 事件条弹出菜单（多个启用标签时才出现）：就地改标签，走同一撤销栈/自动保存链路。
+  const changeEventLabel = useCallback(
+    (strEventId: string, strLabelId: string) => {
+      if (strLabelId === "") return;
+      applyEvents(
+        events.map((ev) => (ev.event_id === strEventId ? { ...ev, label_id: strLabelId } : ev)),
+      );
+    },
+    [events, applyEvents],
+  );
   // 发布审核单：提交前展示将被冻结的 episode/事件/结果，避免一键误发。
   const [bReviewOpen, setBReviewOpen] = useState(false);
   const refPrecheck = useRef<HTMLDetailsElement>(null);
@@ -194,10 +214,14 @@ export function AnnotationPage({
   const vLabelCounts = useMemo(() => {
     const map = new Map<string, { strName: string; nCount: number }>();
     for (const ev of events) {
-      const label = labels.find((item) => item.label_id === ev.label_id);
-      const strName = label?.name ?? "未命名";
-      const cur = map.get(ev.label_id);
-      if (cur === undefined) map.set(ev.label_id, { strName, nCount: 1 });
+      // 未提升的片段没有项目标签：单独归成一类，名称写明它仍是片段标签。
+      const strKey = ev.label_id ?? "";
+      const label = strKey === ""
+        ? undefined
+        : labels.find((item) => item.label_id === strKey);
+      const strName = label?.name ?? (strKey === "" ? "未提升（片段标签）" : "未命名");
+      const cur = map.get(strKey);
+      if (cur === undefined) map.set(strKey, { strName, nCount: 1 });
       else cur.nCount += 1;
     }
     return [...map.values()];
@@ -233,37 +257,101 @@ export function AnnotationPage({
 
   const createFromPending = useCallback(
     (strLabelId: string) => {
-      if (pendingSelection === null || strLabelId === "") return;
-      const ev =
-        pendingSelection.kind === "point"
-          ? makePointEvent(frames, pendingSelection.endUs, strLabelId)
-          : makeIntervalEvent(frames, pendingSelection.startUs, pendingSelection.endUs, strLabelId);
-      applyEvents([...events, ev]);
-      setSelectedId(ev.event_id);
-      setArmedLabelId(strLabelId);
+      if (pendingSelection === null) return;
+      // 空字符串表示不绑定项目标签：片段的标签就是它自己的 note，提交前再提升。
+      const optLabelId = strLabelId === "" ? undefined : strLabelId;
+      const jsCreated = pendingSelection.kind === "point"
+        ? createPointEvent(frames, pendingSelection.endUs, labels, optLabelId)
+        : createIntervalEvent(
+            frames, pendingSelection.startUs, pendingSelection.endUs, labels, optLabelId);
+      if (!jsCreated.ok) {
+        setStrArmedNotice(jsCreated.error);
+        return;
+      }
+      applyEvents([...events, jsCreated.event]);
+      setSelectedId(jsCreated.event.event_id);
+      setArmedLabelId(optLabelId ?? null);
       setPendingSelection(null);
     },
-    [pendingSelection, frames, events, applyEvents, setSelectedId],
+    [pendingSelection, frames, events, labels, applyEvents, setSelectedId],
   );
 
-  // 装填标签失效（被停用或删除）时自动清空并给出可见提示：静默置 null 会让下一次
+  // 所选标签失效（被停用或删除）时自动清空并给出可见提示：静默置 null 会让下一次
   // 拖拽落空，用户不知道原因。
   const [strArmedNotice, setStrArmedNotice] = useState<string | null>(null);
   useEffect(() => {
     if (armedLabelId === null) return;
     if (!labels.some((label) => label.label_id === armedLabelId && label.active)) {
       setArmedLabelId(null);
-      setStrArmedNotice("装填的标签已停用，已取消装填。");
+      setStrArmedNotice("所选标签已停用，已取消选择。");
     }
   }, [labels, armedLabelId]);
-  // 装填提示短暂停留后自动消失（不永久占位）。
+  // 提示短暂停留后自动消失（不永久占位）。
   useEffect(() => {
     if (strArmedNotice === null) return;
     const nT = window.setTimeout(() => setStrArmedNotice(null), 4000);
     return () => window.clearTimeout(nT);
   }, [strArmedNotice]);
 
-  // 快捷键帮助面板：? 呼出。装填标签的 1–9 在下方已有独立监听。
+  // 时间轴交回待定选区：没有启用标签时无处可选，直接创建不绑定项目标签的片段，
+  // 避免出现点不动的死控件（片段标签就是它自己的 note，提交前再提升）。
+  const fnPendingSelection = useCallback(
+    (jsSel: { kind: "interval" | "point"; startUs: number; endUs: number } | null) => {
+      if (jsSel === null) {
+        setPendingSelection(null);
+        return;
+      }
+      if (vActiveLabels.length > 0) {
+        setPendingSelection(jsSel);
+        return;
+      }
+      const jsCreated = jsSel.kind === "point"
+        ? createPointEvent(frames, jsSel.endUs, labels, undefined)
+        : createIntervalEvent(frames, jsSel.startUs, jsSel.endUs, labels, undefined);
+      if (!jsCreated.ok) {
+        setStrArmedNotice(jsCreated.error);
+        return;
+      }
+      applyEvents([...events, jsCreated.event]);
+      setSelectedId(jsCreated.event.event_id);
+    },
+    [vActiveLabels.length, frames, labels, events, applyEvents, setSelectedId],
+  );
+
+  // —— 片段标签提升为项目标签（客户端编排，标签已建但改绑失败时必须如实显示）——
+  const [promoteState, setPromoteState] = useState<
+    | { kind: "idle" }
+    | { kind: "busy" }
+    | { kind: "partial"; strLabelName: string; vEventIds: string[] }
+  >({ kind: "idle" });
+  const jsSelectedEvent = useMemo(
+    () => events.find((ev) => ev.event_id === selectedId) ?? null,
+    [events, selectedId],
+  );
+  const bSelectedUnpromoted = jsSelectedEvent !== null
+    && (jsSelectedEvent.label_id === undefined || jsSelectedEvent.label_id === "")
+    && (jsSelectedEvent.note ?? "").trim() !== "";
+  const fnPromoteEvents = useCallback(async (vEventIds: readonly string[]) => {
+    setPromoteState({ kind: "busy" });
+    for (const strEventId of vEventIds) {
+      const ev = events.find((item) => item.event_id === strEventId);
+      const strName = (ev?.note ?? "").trim();
+      if (ev === undefined || strName === "") continue;
+      const jsResult = await promoteClipLabel({ eventIds: [strEventId], name: strName });
+      if (!jsResult.ok && jsResult.stage === "rebind") {
+        // 标签已就绪但草稿没保存成功：保留可重试状态，绝不显示成成功。
+        setPromoteState({
+          kind: "partial",
+          strLabelName: jsResult.label.name,
+          vEventIds: [...vEventIds],
+        });
+        return;
+      }
+    }
+    setPromoteState({ kind: "idle" });
+  }, [events, promoteClipLabel]);
+
+  // 快捷键帮助面板：? 呼出。
   const [bHelpOpen, setBHelpOpen] = useState(false);
   const helpRef = useRef<HTMLDivElement | null>(null);
   const helpBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -300,39 +388,6 @@ export function AnnotationPage({
     window.addEventListener("keydown", fnKey);
     return () => window.removeEventListener("keydown", fnKey);
   }, [fnDismissCoach]);
-
-  // 1–9 装填活动标签（输入框/下拉内不触发；不抢 Ctrl/⌘/Alt 组合）。
-  useEffect(() => {
-    const fnKey = (e: KeyboardEvent) => {
-      if (!bUiEditable || e.ctrlKey || e.metaKey || e.altKey) return;
-      const elTarget = e.target as HTMLElement | null;
-      if (elTarget !== null) {
-        const strTag = elTarget.tagName;
-        if (strTag === "INPUT" || strTag === "TEXTAREA" || strTag === "SELECT"
-            || elTarget.isContentEditable) return;
-      }
-      const nKey = Number(e.key);
-      if (!Number.isInteger(nKey) || nKey < 1 || nKey > 9) return;
-      const vActive = labels.filter((label) => label.active && label.label_id);
-      const label = vActive[nKey - 1];
-      if (label === undefined) return;
-      e.preventDefault();
-      setArmedLabelId((strCur) => (strCur === label.label_id ? null : label.label_id ?? null));
-    };
-    window.addEventListener("keydown", fnKey);
-    return () => window.removeEventListener("keydown", fnKey);
-  }, [labels, bUiEditable]);
-
-  // 点击事件条弹出的标签下拉：就地改标签，走同一撤销栈/自动保存链路。
-  const changeEventLabel = useCallback(
-    (strEventId: string, strLabelId: string) => {
-      if (strLabelId === "") return;
-      applyEvents(
-        events.map((ev) => (ev.event_id === strEventId ? { ...ev, label_id: strLabelId } : ev)),
-      );
-    },
-    [events, applyEvents],
-  );
 
   // 进入工作台即领取编辑租约（写权限在账号创建时已分配）：租约只解决并发编辑，
   // 不该让用户先点一次"领取编辑权"。每个 episode 只自动尝试一次；被他人持有时
@@ -376,8 +431,24 @@ export function AnnotationPage({
       {/* 横幅分级：确认条永远显示（它在等一个决定）；告警类同屏只显示优先级最高一条，
           其余收进“另有 N 条告警”；状态类合并为一条。同屏最多 3 条。 */}
       {(() => {
+        const jsUnpromotedSubmit =
+          submitState.kind === "label_not_promoted" ? submitState : null;
         const vAlerts = [
           error ? { key: "error", node: <p key="error" className="error wb-banner" role="alert">{error}</p> } : null,
+          jsUnpromotedSubmit !== null
+            ? { key: "unpromoted", node: (
+                <p key="unpromoted" className="error wb-banner" role="alert">
+                  {jsUnpromotedSubmit.message}
+                  <button
+                    type="button"
+                    disabled={!bUiEditable || promoteState.kind === "busy"}
+                    onClick={() => { void fnPromoteEvents(jsUnpromotedSubmit.eventIds); }}
+                  >
+                    提升这 {jsUnpromotedSubmit.eventIds.length} 个片段
+                  </button>
+                </p>
+              ) }
+            : null,
           submitState.kind === "conflict"
             ? { key: "conflict", node: (
                 <p key="conflict" className="banner wb-banner" role="alert">
@@ -474,7 +545,6 @@ export function AnnotationPage({
       {status?.enabled && bReady && (
         <>
         <h2 className="sr-only">标注工作区</h2>
-        {elAiPanel}
         {ai.hasOverlay && (
           <p className="banner" role="status">
             AI 盒子当前是本地覆盖层：可编辑、撤销，但正式提交会被阻止。
@@ -599,14 +669,15 @@ export function AnnotationPage({
             onSelect={setSelectedId}
             onSeek={seekTo}
             onGestureStart={fnGestureStart}
-            onPendingSelection={setPendingSelection}
+            onPendingSelection={fnPendingSelection}
             onLabelChange={changeEventLabel}
             onRevealEvent={fnRevealEvent}
-            armedLabelId={armedLabelId}
+            armedLabelId={strCreateLabelId ?? null}
           />
 
-          {/* 拖出选区但还没有标签时的落点：选标签即创建，不丢用户刚选的时间范围。 */}
-          {pendingSelection !== null && (
+          {/* 拖出选区但还没选标签时的落点：选标签即创建，不丢用户刚选的时间范围。
+              只在有启用标签时出现；一个都没有时工具栏已给出唯一一条说明。 */}
+          {pendingSelection !== null && vActiveLabels.length > 0 && (
             <div className="wb-pending" role="status" aria-live="polite">
               <span>
                 已选{pendingSelection.kind === "point" ? "时刻" : "区间"}{" "}
@@ -622,14 +693,14 @@ export function AnnotationPage({
               <select
                 defaultValue=""
                 aria-label="选择标签创建事件"
-                onChange={(e) => createFromPending(e.target.value)}
+                onChange={(e) => createFromPending(
+                  e.target.value === "__none__" ? "" : e.target.value)}
               >
                 <option value="" disabled>选择标签…</option>
-                {labels
-                  .filter((l) => l.active && l.label_id)
-                  .map((l) => (
-                    <option key={l.label_id} value={l.label_id ?? ""}>{l.name}</option>
-                  ))}
+                {vActiveLabels.map((l) => (
+                  <option key={l.label_id} value={l.label_id ?? ""}>{l.name}</option>
+                ))}
+                <option value="__none__">不绑定项目标签（片段标签）</option>
               </select>
               <button type="button" onClick={() => setPendingSelection(null)}>取消选区</button>
             </div>
@@ -669,26 +740,35 @@ export function AnnotationPage({
             <span className="muted">
               {events.length} / {kMaxEvents} 事件
             </span>
-            {bUiEditable && (() => {
-              const armed = labels.find((l) => l.label_id === armedLabelId);
-              const vActive = labels.filter((l) => l.active && l.label_id);
-              const nKey = armed ? vActive.findIndex((l) => l.label_id === armedLabelId) + 1 : 0;
-              return (
-                <button
-                  type="button"
-                  className={armedLabelId !== null ? "active" : ""}
-                  title={armedLabelId !== null
-                    ? "已装填：下一次拖拽/单击用该标签创建；点击取消装填"
-                    : "未装填标签：按 1–9 装填（顺序同右侧标签预设）"}
-                  aria-pressed={armedLabelId !== null}
-                  onClick={() => setArmedLabelId(null)}
+            {/* 只有一个启用标签时不出现任何控件：新建事件直接用它。多个时才需要选。 */}
+            {bUiEditable && vActiveLabels.length > 1 && (
+              <label className="wb-field wb-create-label">
+                新建用标签
+                <select
+                  value={armedLabelId ?? ""}
+                  aria-label="新建事件使用的标签"
+                  title="选定后，下一次拖拽/单击用该标签创建事件"
+                  onChange={(e) => setArmedLabelId(e.target.value === "" ? null : e.target.value)}
                 >
-                  {armedLabelId !== null
-                    ? `装填：${armed?.name ?? "?"}${nKey >= 1 && nKey <= 9 ? `（${nKey}）` : ""} ✕`
-                    : "装填：无"}
-                </button>
-              );
-            })()}
+                  <option value="">选择标签…</option>
+                  {vActiveLabels.map((l) => (
+                    <option key={l.label_id} value={l.label_id ?? ""}>{l.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              aria-label="把所选片段的标签提升为项目标签"
+              title="所选片段还没有项目标签；提交前必须先提升"
+              disabled={!bUiEditable || !bSelectedUnpromoted || promoteState.kind === "busy"}
+              onClick={() => {
+                if (selectedId === null) return;
+                void fnPromoteEvents([selectedId]);
+              }}
+            >
+              提升为项目标签
+            </button>
             <button
               type="button"
               ref={helpBtnRef}
@@ -699,14 +779,35 @@ export function AnnotationPage({
             >
               快捷键 <kbd>?</kbd>
             </button>
+            {/* AI 标注紧跟帮助按钮，落在工具栏最右端：它是一次外发动作，不属于
+                新建/编辑那组手势，键盘顺序上也是最后一个。 */}
+            {elAiPanel}
           </div>
+          {promoteState.kind === "partial" && (
+            <p className="banner wb-banner" role="status">
+              标签「{promoteState.strLabelName}」已就绪，但还有{" "}
+              {promoteState.vEventIds.length} 个片段没有改绑成功；草稿未保存，提交仍会被拒绝。
+              <button
+                type="button"
+                disabled={promoteState.kind !== "partial"}
+                onClick={() => { void fnPromoteEvents(promoteState.vEventIds); }}
+              >
+                重试改绑
+              </button>
+            </p>
+          )}
+          {/* 没有启用标签：给一条可执行的说明，而不是一个点不动的选择器。 */}
+          {bUiEditable && vActiveLabels.length === 0 && (
+            <p className="wb-tools-notice" role="status">
+              当前项目没有启用的标签，无法新建事件。请联系管理员在项目标签设置中启用至少一个标签。
+            </p>
+          )}
           {strArmedNotice !== null && (
             <p className="muted small" role="status">{strArmedNotice}</p>
           )}
           {bCoach && bUiEditable && (
             <p className="coach-hint" role="status">
-              提示：按 <kbd>?</kbd> 或点右上「快捷键」查看全部快捷键（1–9 装填标签、
-              <kbd>[</kbd>/<kbd>]</kbd> 键盘创建区间）。
+              提示：按 <kbd>?</kbd> 或点「快捷键」查看全部快捷键；再次单击已选中的事件条可直接改文字。
               <button type="button" onClick={fnDismissCoach}>知道了</button>
             </p>
           )}
@@ -726,10 +827,13 @@ export function AnnotationPage({
               <label>
                 标签
                 <select
-                  value={selected.label_id}
+                  value={selected.label_id ?? ""}
                   disabled={!bUiEditable}
-                  onChange={(e) => updateSelected({ label_id: e.target.value })}
+                  onChange={(e) => updateSelected({
+                    label_id: e.target.value === "" ? undefined : e.target.value,
+                  })}
                 >
+                  <option value="">（不绑定项目标签：片段标签）</option>
                   {labels
                     .filter((l) => l.active || l.label_id === selected.label_id)
                     .map((l) => (
@@ -782,17 +886,6 @@ export function AnnotationPage({
 
           {/* QC 结果放在右栏：时间轴必须紧接在相机下方，不被 QC 面板隔开。 */}
           {elQcPanel}
-
-          <details className="wb-labels wb-labels-details">
-            <summary>标签预设（{labels.length}）</summary>
-            <LabelEditor
-              labels={labels}
-              revision={labelRevision}
-              disabled={!canEdit}
-              onChange={saveLabels}
-              usedLabelIds={usedLabelIds}
-            />
-          </details>
         </aside>
         </div>
         </>
@@ -829,25 +922,25 @@ export function AnnotationPage({
               </div>
               <div className="kbd-help-group">
                 <dt>创建</dt>
-                <dd>拖出区间 创建区间事件（先按 1–9 装填标签；未装填时保留选区再选标签）</dd>
+                <dd>拖出区间 创建区间事件（只有一个启用标签时直接创建；多个时先在工具栏选标签）</dd>
                 <dd><kbd>[</kbd> 记区间起点 · <kbd>]</kbd> 记终点并创建（吸附源帧）</dd>
                 <dd>“瞬时”模式 <kbd>P</kbd> 打点，<kbd>Esc</kbd> 取消起点</dd>
               </div>
               <div className="kbd-help-group">
                 <dt>编辑</dt>
+                <dd>再次单击已选中的事件条（或按 <kbd>Enter</kbd> / <kbd>F2</kbd>）就地改文字：<kbd>Enter</kbd> 提交，<kbd>Esc</kbd> 取消</dd>
                 <dd><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Z</kbd> 撤销 · <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 重做</dd>
                 <dd><kbd>Delete</kbd> / <kbd>⌫</kbd> 删除选中事件（焦点在事件列表时）</dd>
               </div>
               <div className="kbd-help-group">
                 <dt>标签</dt>
-                <dd><kbd>1</kbd>–<kbd>9</kbd> 装填第 N 个活动标签（顺序同右侧标签预设，再按取消装填）</dd>
-                <dd><kbd>Shift</kbd>+<kbd>Enter</kbd> 打开焦点事件的标签菜单</dd>
+                <dd><kbd>Shift</kbd>+<kbd>Enter</kbd> 或右键 打开焦点事件的标签菜单（多个启用标签时）</dd>
               </div>
               <div className="kbd-help-group">
                 <dt>导航</dt>
                 <dd><kbd>↑</kbd> / <kbd>↓</kbd> 事件列表中上下移动选中</dd>
                 <dd><kbd>Home</kbd> / <kbd>End</kbd> 跳到首个 / 末个事件</dd>
-                <dd><kbd>Enter</kbd> / <kbd>空格</kbd> 选中焦点事件并定位画面</dd>
+                <dd><kbd>Enter</kbd> / <kbd>空格</kbd> 选中焦点事件并定位画面（已选中时 <kbd>Enter</kbd> 改文字）</dd>
                 <dd><kbd>←</kbd> / <kbd>→</kbd>（手柄上）微调一帧，<kbd>Shift</kbd> 十帧</dd>
                 <dd><kbd>?</kbd> 呼出 / 关闭本面板，<kbd>Esc</kbd> 关闭</dd>
               </div>

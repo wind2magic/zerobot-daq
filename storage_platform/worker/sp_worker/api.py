@@ -196,6 +196,33 @@ class TaskClient:
             raise TaskApiError(f"领取任务失败 HTTP {n_status}", n_status)
         return js
 
+    def worker_heartbeat(self, js_capabilities: Dict[str, Any]) -> None:
+        """上报一次 QC Worker 就绪心跳。
+
+        Args:
+            js_capabilities: 本次心跳声明的能力集合，必须来自本进程可信的
+                `capabilities.build_capabilities`，不能携带项目/用户覆盖。
+
+        Raises:
+            TaskApiError: 非 200/204；404/405 表示旧服务端没有该端点，调用方应停用
+                本进程的就绪心跳。401 已由 `_request` 复用一次共享会话续期并重放。
+            ValueError: 能力声明不是对象。
+
+        Note:
+            请求正文只含 `capabilities`；身份由现有 Bearer 程序会话提供。网络错误不重试，
+            避免心跳放大。
+        """
+        if not isinstance(js_capabilities, dict):
+            raise ValueError("能力声明必须是对象")
+        n_status, js = self._request(
+            "POST", "/v1/quality/worker-heartbeat",
+            {"capabilities": js_capabilities})
+        if n_status in (200, 204):
+            return
+        raise TaskApiError(
+            f"就绪心跳失败 HTTP {n_status}", n_status,
+            str((js or {}).get("error", {}).get("code", "")))
+
     def heartbeat(self, str_task_id: str, str_worker_id: str, n_progress: int) -> Dict[str, Any]:
         """上报一次心跳与进度。
 

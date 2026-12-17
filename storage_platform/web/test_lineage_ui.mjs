@@ -586,6 +586,42 @@ section("客户端：方法/路径/头/幂等键/401 回调");
   check(callCap.init.headers["X-CSRF-Token"] === undefined, "GET 不带 CSRF 头");
   check(callCap.init.credentials === "include", "Cookie 会话请求携带 credentials");
 
+  // 可选全局标记：旧响应可省略，新响应原样解析；写请求缺省不发送该字段。
+  jsNext = { status: 200, body: mkCapability({ atomic_outbox: true }) };
+  const capWithMarker = await client.capability();
+  check(capWithMarker.atomic_outbox === true, "capability 可选 atomic_outbox 原样解析");
+
+  jsNext = {
+    status: 200,
+    body: { revision: 2, enabled: true, atomic_outbox: true },
+  };
+  const featureWithMarker = await client.setFeature(true, 1, "feature-atomic", true);
+  check(featureWithMarker.atomic_outbox === true, "feature_record 可选 atomic_outbox 原样返回");
+  const callFeature = vCalls.at(-1);
+  check(
+    callFeature.url === "https://api.test/v1/admin/features/lineage",
+    "POST features/lineage 路径正确",
+  );
+  check(callFeature.init.method === "POST", "feature 写请求使用 POST");
+  const jsFeatureBody = JSON.parse(callFeature.init.body);
+  check(jsFeatureBody.atomic_outbox === true, "显式 atomic_outbox 进入请求体");
+  check(
+    jsFeatureBody.expected_revision === 1 && jsFeatureBody.enabled === true,
+    "feature 写请求保留 CAS revision 与开关值",
+  );
+  check(
+    callFeature.init.headers["Idempotency-Key"] === "feature-atomic",
+    "feature 写请求使用调用方提供的幂等键",
+  );
+
+  jsNext = { status: 200, body: { revision: 3, enabled: false } };
+  await client.setFeature(false, 2, "feature-default");
+  const jsFeatureDefaultBody = JSON.parse(vCalls.at(-1).init.body);
+  check(
+    !("atomic_outbox" in jsFeatureDefaultBody),
+    "未提供原子标记时不发送 atomic_outbox（兼容旧服务端）",
+  );
+
   jsNext = { status: 202, body: mkImportTask() };
   const jsImportBody = {
     source_ref: { package_id: ID("2"), version: 1, manifest_digest: SHA("3") },

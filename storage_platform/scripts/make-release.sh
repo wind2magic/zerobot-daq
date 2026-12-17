@@ -289,7 +289,17 @@ fi
 # 同时 sp-admin 按 --server-bin > SP_SERVER_BIN > 仓库 build/ 解析二进制，而**导出基线里没有
 # build/**，必须显式给出，否则所有 sp-admin 用例都报「未找到 storage-server 二进制」。
 # 注意：这些变量要在 if 之外 export——把赋值写在命令续行里再跟注释，会让该赋值失效。
-export SP_ADMIN_LD_LIBRARY_PATH="${SP_LD_LIBRARY_PATH:-}"
+build_admin_ld_library_path() {
+  local str_admin_ld="${SP_ADMIN_LD_LIBRARY_PATH:-}"
+  if [[ -n "${SP_GRPC_PREFIX:-}" ]]; then
+    str_admin_ld="$SP_GRPC_PREFIX/lib:$SP_GRPC_PREFIX/lib64${str_admin_ld:+:$str_admin_ld}"
+  fi
+  if [[ -n "${SP_LD_LIBRARY_PATH:-}" ]]; then
+    str_admin_ld="$SP_LD_LIBRARY_PATH${str_admin_ld:+:$str_admin_ld}"
+  fi
+  printf '%s\n' "$str_admin_ld"
+}
+export SP_ADMIN_LD_LIBRARY_PATH="$(build_admin_ld_library_path)"
 export SP_SERVER_BIN="$str_server_bin"
 # 用例可以并行跑：轻量文件按 8 组并行、负载敏感的集群/成员变更用例仍串行，最后把分片
 # junit 合并交跳过预算检查器（scripts/fast_pytest.sh 负责这套编排）。实测 656 用例 222 秒，

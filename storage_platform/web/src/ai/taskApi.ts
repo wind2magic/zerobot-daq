@@ -120,8 +120,10 @@ export interface AiTaskResultItem {
   suggestion_id: string;
   status: string;
   kind: "interval" | "point";
-  label_id: string;
+  // 标签可缺省：此时片段标签由 `note` 承载（服务端要求 note 非空）。
+  label_id?: string;
   label_name?: string | null;
+  note?: string | null;
   source?: { task_id?: string; window_id?: string; suggestion_id?: string; result_ref?: string };
   start_us: number | null;
   end_us: number | null;
@@ -321,13 +323,20 @@ export async function projectAnnotationResult(
     if (typeof item.attrs?.object_id === "string" && item.attrs.object_id !== "") {
       jsAttrs.object_id = item.attrs.object_id;
     }
+    const strLabelId = typeof item.label_id === "string" ? item.label_id : "";
+    const strNote = typeof item.note === "string" ? item.note : "";
+    if (strLabelId === "" && strNote.trim() === "") {
+      // 无项目标签时 note 就是片段标签；空 note 无法在提交前提升为标签。
+      throw new TypeError(`候选 ${item.ordinal} 缺少 label_id 且没有非空 note`);
+    }
     candidates.push({
       event_id: strEventId,
       kind: item.kind,
-      label_id: item.label_id,
+      ...(strLabelId !== "" ? { label_id: strLabelId } : {}),
       ...(typeof item.label_name === "string" ? { label_name: item.label_name } : {}),
       start_us: item.start_us,
       end_us: item.end_us,
+      ...(strNote !== "" ? { note: strNote } : {}),
       ...(Object.keys(jsAttrs).length > 0 ? { attrs: jsAttrs } : {}),
     });
     provenance.push({

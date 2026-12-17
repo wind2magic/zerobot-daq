@@ -274,6 +274,10 @@ episode 记录：
 
 事件 `attrs`（可选）：`arm ∈ {left, right, both}`；`object_id` 为 ≤64 字符的 `[A-Za-z0-9_.:-]` 串。**未知键或非法值返回 422 `invalid_annotation`**，新增键须升 `schema_version`，避免自由字段退化成垃圾桶。
 
+事件 `label_id` / `label_name`（v2，2026-12-09）：草稿里 `label_id` 可省略，缺省表示该事件的片段标签尚未提升为
+项目标签，标签文本由 `note` 承载；正式提交要求每个事件都已提升（未提升返回 409 `label_not_promoted`），
+因此**已发布 JSONL 的 `label_id` 与 `label_name` 始终非空**。不新增键，`schema_version` 保持 2。
+
 单个 episode 的上限沿用现状：≤500 事件、正文 ≤1 MiB、备注 ≤512 字节；episode 记录不计入事件数。
 
 **实现约束（原「与现有实现的衔接」；三项均已落地，仍是契约）**：

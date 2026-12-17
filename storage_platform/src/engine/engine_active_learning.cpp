@@ -45,6 +45,9 @@
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
 #include "engine/metastate.h"
+#include "engine/recollection_commitment.h"
+#include "engine/recollection_evidence.h"
+#include "engine/recollection_rules.h"
 
 namespace sp::engine {
 namespace {
@@ -76,7 +79,7 @@ const std::set<std::string> &knownOperations() {
         "feedback-register", "feedback-list", "inventory-freeze", "inventory-list",
         "plan-create",       "plan-list",       "plan-get",         "plan-revise",
         "plan-confirm",      "plan-cancel",     "plan-record",      "plan-export",
-        "recollection-recheck"};
+        "recollection-recheck", "recollection-preview"};
     return s_setOperations;
 }
 
@@ -334,6 +337,7 @@ int httpStatusForAlCode(const std::string &strCode) {
         {"work_conflict", 409},
         {"evidence_changed", 409},
         {"evidence_unavailable", 409},
+        {"recollection_conflict", 409},
         {"reference_mismatch", 409},
         {"idempotency_conflict", 409},
         {"cluster_version_too_old", 503},
@@ -702,6 +706,7 @@ struct AlContext {
     const std::string &m_strCreatedAt;
     int64_t m_i64Now = 0;
     AlGuardFn m_fnGuard;
+    bool m_bStrictOrderScope = false;
 };
 
 bool guardsCurrent(AlContext &ctx, const Json &jsRecord) {
@@ -874,7 +879,11 @@ bool parseSelectionInput(const Json &jsSelection, ActiveLearningSelectionInput &
         tuple.m_strEpisodeId = stringField(jsEpisode, "episode_id");
         tuple.m_strCollectionBatchId = stringField(jsEpisode, "collection_batch_id");
         tuple.m_strSourceGroupId = stringField(jsEpisode, "source_group_id");
-        if (!validOpaqueId(tuple.m_strEpisodeId) || tuple.m_strCollectionBatchId.empty() ||
+        // 外部队列签核成员使用权威快照 episode ID（形如 `<package>/<episode>`），
+        // 不能套用库存 episode 的不透明 ID 约束；只要求非空、受限且可匹配。
+        if (tuple.m_strEpisodeId.empty() || tuple.m_strEpisodeId.size() > 256 ||
+            !sp::isValidUtf8(tuple.m_strEpisodeId) ||
+            tuple.m_strCollectionBatchId.empty() ||
             tuple.m_strSourceGroupId.empty()) {
             strError = "selection_protected_invalid";
             return false;
@@ -905,16 +914,45 @@ bool parseSelectionInput(const Json &jsSelection, ActiveLearningSelectionInput &
     return true;
 }
 
-ReservationIndex loadReservations(MetaState &meta, const std::string &strProject) {
-    ReservationIndex reservations;
-    for (const JsonRecord &record :
-         scanRecords(meta, reservationPrefix(strProject), "active learning reservation")) {
-        const std::string strEpisode = stringField(record.m_jsRecord, "episode_id");
-        const std::string strSource = stringField(record.m_jsRecord, "source_group_id");
-        if (!strEpisode.empty()) reservations.m_setEpisodeIds.insert(strEpisode);
-        if (!strSource.empty()) reservations.m_setSourceGroupIds.insert(strSource);
+bool loadReservations(MetaState &meta, const std::string &strProject,
+                      const std::vector<EpisodeRecord> &vecCandidates,
+                      ReservationIndex &reservations) {
+    std::set<std::string> setCheckedKeys;
+    for (const EpisodeRecord &candidate : vecCandidates) {
+        std::vector<std::pair<std::string, bool>> vecKeys;
+        vecKeys.emplace_back(reservationEpisodeKey(strProject, candidate.m_strEpisodeId), false);
+        if (!candidate.m_strSourceGroupId.empty()) {
+            vecKeys.emplace_back(
+                reservationSourceKey(strProject, candidate.m_strSourceGroupId), true);
+        }
+        for (const auto &[strKey, bSourceKey] : vecKeys) {
+            if (!setCheckedKeys.insert(strKey).second) continue;
+            std::optional<std::string> optRaw;
+            try {
+                optRaw = meta.getGeneric(MetaState::cfMeta(), strKey);
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!optRaw.has_value()) continue;
+            Json jsRecord;
+            try {
+                jsRecord = parseJsonStrict(*optRaw, "active learning reservation");
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!jsRecord.is_object()) return false;
+            const std::string strEpisode = stringField(jsRecord, "episode_id");
+            const std::string strSource = stringField(jsRecord, "source_group_id");
+            if (strEpisode.empty() || strSource.empty() ||
+                (bSourceKey && strSource != candidate.m_strSourceGroupId) ||
+                (!bSourceKey && strEpisode != candidate.m_strEpisodeId)) {
+                return false;
+            }
+            reservations.m_setEpisodeIds.insert(strEpisode);
+            reservations.m_setSourceGroupIds.insert(strSource);
+        }
     }
-    return reservations;
+    return true;
 }
 
 // ---- 计划分组归一化 ----
@@ -1388,9 +1426,275 @@ std::vector<GroupRequest> groupRequestsFromPlan(const Json &jsPlan) {
                           request.m_u64RecollectionTarget)) {
             return {};
         }
+        if (jsGroup.contains("condition_ref")) return {};
         vGroups.push_back(std::move(request));
     }
     return vGroups;
+}
+
+// ---- 固定复采提案（cv41） ----
+
+// 固定提案引用的请求正文必须与只读预览入口完全一致：只允许四个字段，避免把计划
+// 正文里的其它决定夹带进预览重算。
+bool validProposalPreviewRequest(const Json &jsPreview) {
+    if (!jsPreview.is_object() || jsPreview.size() != 4) return false;
+    if (!jsPreview.contains("feedback_ref") || !jsPreview.contains("input_artifact") ||
+        !jsPreview.contains("policy_ref") || !jsPreview.contains("inventory_id")) {
+        return false;
+    }
+    const Json &jsFeedbackRef = jsPreview["feedback_ref"];
+    if (!jsFeedbackRef.is_object() || jsFeedbackRef.size() != 2) return false;
+    uint64_t u64Revision = 0;
+    if (!validOpaqueId(stringField(jsFeedbackRef, "feedback_id")) ||
+        !jsonUnsigned(jsFeedbackRef.value("revision", Json()), u64Revision) ||
+        u64Revision == 0) {
+        return false;
+    }
+    if (!validArtifactShape(jsPreview["input_artifact"]) ||
+        !validArtifactShape(jsPreview["policy_ref"]) ||
+        !validOpaqueId(stringField(jsPreview, "inventory_id"))) {
+        return false;
+    }
+    return true;
+}
+
+bool parseProposalRef(const Json &jsRef, Json &jsPreviewOut, std::string &strDigestOut) {
+    jsPreviewOut = Json();
+    strDigestOut.clear();
+    if (!jsRef.is_object() || jsRef.size() != 2 || !jsRef.contains("preview") ||
+        !jsRef.contains("proposal_digest")) {
+        return false;
+    }
+    const Json &jsPreview = jsRef["preview"];
+    const Json &jsDigest = jsRef["proposal_digest"];
+    if (!validProposalPreviewRequest(jsPreview) || !jsDigest.is_string()) return false;
+    strDigestOut = jsDigest.get<std::string>();
+    if (!isHex64(strDigestOut)) return false;
+    jsPreviewOut = jsPreview;
+    return true;
+}
+
+const Json *proposalPreviewGroup(const Json &jsPreview, const std::string &strTask,
+                                 const std::string &strScene) {
+    const auto iterGroups = jsPreview.find("groups");
+    if (iterGroups == jsPreview.end() || !iterGroups->is_array()) return nullptr;
+    for (const Json &jsGroup : *iterGroups) {
+        if (jsGroup.is_object() && stringField(jsGroup, "task_id") == strTask &&
+            stringField(jsGroup, "scene_id") == strScene) {
+            return &jsGroup;
+        }
+    }
+    return nullptr;
+}
+
+// 核对预览输出中的分组确实是可承接的薄弱新采建议，并固定分组摘要。
+std::optional<AlOutcome> validatePreviewProposalGroup(const Json &jsGroup,
+                                                      const std::string &strDigest) {
+    const std::string strGroupDigest = stringField(jsGroup, "proposal_digest");
+    if (!isHex64(strGroupDigest) || strGroupDigest != strDigest) {
+        return AlOutcome::failure("invalid_evidence", "提案摘要与复采预览分组不一致");
+    }
+    const std::string strDecision = stringField(jsGroup, "decision");
+    if (strDecision != "recollect_demo" && strDecision != "annotate_existing") {
+        return AlOutcome::failure("evidence_changed", "固定提案已不是可承接的建议");
+    }
+    if (!jsonBoolField(jsGroup, "weak")) {
+        return AlOutcome::failure("invalid_evidence", "固定提案分组不是薄弱分组");
+    }
+    const Json jsCounts = objectField(jsGroup, "counts");
+    if (strDecision == "annotate_existing") {
+        // 待标注库存建议不消耗新采额度，但必须至少存在一个可用的待标注候选。
+        uint64_t u64Pending = 0;
+        if (!jsonUnsigned(jsCounts.value("pending_annotation_sources", Json()), u64Pending) ||
+            u64Pending == 0) {
+            return AlOutcome::failure("invalid_evidence", "固定提案缺少待标注来源");
+        }
+        const Json jsInventory = objectField(jsGroup, "inventory");
+        const auto iterCandidates = jsInventory.find("pending_annotation_candidates");
+        if (iterCandidates == jsInventory.end() || !iterCandidates->is_array() ||
+            iterCandidates->empty()) {
+            return AlOutcome::failure("invalid_evidence", "固定提案缺少待标注候选证据");
+        }
+        return std::nullopt;
+    }
+    if (!jsonBoolField(jsGroup, "can_generate_request")) {
+        return AlOutcome::failure("evidence_changed", "固定提案已不是可承接的新采建议");
+    }
+    uint64_t u64Suggested = 0;
+    if (!jsonUnsigned(jsCounts.value("suggested_new_qualified_count", Json()),
+                      u64Suggested) ||
+        u64Suggested == 0) {
+        return AlOutcome::failure("invalid_evidence", "固定提案缺少正的建议新增数量");
+    }
+    const Json jsAcquisition = objectField(jsGroup, "acquisition_spec");
+    const std::string strInstruction = stringField(jsAcquisition, "instruction");
+    if (strInstruction.empty() || strInstruction.size() > kAlMaxReasonBytes) {
+        return AlOutcome::failure("invalid_evidence", "固定提案缺少可执行采集指令");
+    }
+    return std::nullopt;
+}
+
+Json proposalBindingFromGroup(const Json &jsPreview, const Json &jsGroup,
+                              uint64_t u64Target, uint64_t u64AnnotationQuota) {
+    const Json jsCounts = objectField(jsGroup, "counts");
+    const Json jsAcquisition = objectField(jsGroup, "acquisition_spec");
+    if (stringField(jsGroup, "decision") != "annotate_existing") {
+        // cv41 复采绑定保持历史 8 字段形状；不得加入 cv43 的待标注字段，
+        // 否则历史草稿确认与 plan_ref 协议会被静默改变。
+        return Json{{"task_id", stringField(jsGroup, "task_id")},
+                    {"scene_id", stringField(jsGroup, "scene_id")},
+                    {"proposal_digest", stringField(jsGroup, "proposal_digest")},
+                    {"input_digest", stringField(jsGroup, "input_digest")},
+                    {"observed_state_digest",
+                     stringField(jsPreview, "observed_state_digest")},
+                    {"suggested_new_qualified_count",
+                     jsonUnsignedField(jsCounts, "suggested_new_qualified_count")},
+                    {"instruction", stringField(jsAcquisition, "instruction")},
+                    {"recollection_target", u64Target}};
+    }
+    // cv43 待标注绑定是独立扩展形状；旧 cv41 永远不产生、也不接受这些字段。
+    return Json{{"task_id", stringField(jsGroup, "task_id")},
+                {"scene_id", stringField(jsGroup, "scene_id")},
+                {"recommendation_kind", "annotation"},
+                {"proposal_digest", stringField(jsGroup, "proposal_digest")},
+                {"input_digest", stringField(jsGroup, "input_digest")},
+                {"observed_state_digest",
+                 stringField(jsPreview, "observed_state_digest")},
+                {"suggested_new_qualified_count",
+                 jsonUnsignedField(jsCounts, "suggested_new_qualified_count")},
+                {"suggested_annotation_count",
+                 jsonUnsignedField(jsCounts, "pending_annotation_sources")},
+                {"annotation_quota", u64AnnotationQuota},
+                {"instruction", std::string()},
+                {"recollection_target", u64Target}};
+}
+
+// 固定提案只能承接一个正目标的薄弱任务×场景分组；目标必须由负责人在建议数量内
+// 明确给出，待标注额度必须为 0，且反馈/库存必须与预览请求完全一致。
+std::optional<AlOutcome> validateProposalForPlan(
+    const Json &jsProposalRef, const Json &jsBinding, const std::string &strInventoryId,
+    const std::vector<FeedbackRef> &vRefs, const std::vector<GroupRequest> &vGroups,
+    bool bAnnotationProposalOp) {
+    Json jsPreview;
+    std::string strDigest;
+    if (!parseProposalRef(jsProposalRef, jsPreview, strDigest)) {
+        return AlOutcome::failure("invalid_evidence", "固定提案引用不完整或格式无效");
+    }
+    if (!jsBinding.is_object() || jsBinding.empty()) {
+        return AlOutcome::failure("invalid_evidence", "缺少服务端生成的提案绑定");
+    }
+    static const std::set<std::string> s_setBindingFields = {
+        "task_id",          "scene_id",
+        "recommendation_kind", "proposal_digest",  "input_digest",
+        "observed_state_digest", "suggested_new_qualified_count",
+        "suggested_annotation_count", "annotation_quota",
+        "instruction",      "recollection_target"};
+    for (auto iterField = jsBinding.begin(); iterField != jsBinding.end(); ++iterField) {
+        if (!s_setBindingFields.contains(iterField.key())) {
+            return AlOutcome::failure("invalid_evidence", "提案绑定包含未知字段",
+                                      {{"field", iterField.key()}});
+        }
+    }
+    const std::string strTask = stringField(jsBinding, "task_id");
+    const std::string strScene = stringField(jsBinding, "scene_id");
+    const std::string strProposalDigest = stringField(jsBinding, "proposal_digest");
+    const std::string strInputDigest = stringField(jsBinding, "input_digest");
+    const std::string strObservedDigest = stringField(jsBinding, "observed_state_digest");
+    const std::string strInstruction = stringField(jsBinding, "instruction");
+    uint64_t u64Suggested = 0;
+    uint64_t u64SuggestedAnnotation = 0;
+    uint64_t u64BindingQuota = 0;
+    uint64_t u64BindingTarget = 0;
+    if (!validOpaqueId(strTask) || !validOpaqueId(strScene) ||
+        !isHex64(strProposalDigest) || strProposalDigest != strDigest ||
+        !isHex64(strInputDigest) ||
+        (!strObservedDigest.empty() && !isHex64(strObservedDigest)) ||
+        !jsonUnsigned(jsBinding.value("suggested_new_qualified_count", Json()),
+                      u64Suggested) ||
+        !jsonUnsigned(jsBinding.value("recollection_target", Json()), u64BindingTarget) ||
+        strInstruction.size() > kAlMaxReasonBytes) {
+        return AlOutcome::failure("invalid_evidence", "提案绑定字段不完整或无效");
+    }
+    // cv41 复采绑定必须保持历史 8 字段形状：不得携带 pending annotation 的
+    // recommendation_kind/suggested_annotation_count/annotation_quota。cv43 才使用
+    // 扩展形状，并只接受 annotation。
+    static const std::set<std::string> s_setAnnotationBindingFields = {
+        "recommendation_kind", "suggested_annotation_count", "annotation_quota"};
+    if (bAnnotationProposalOp) {
+        if (stringField(jsBinding, "recommendation_kind") != "annotation" ||
+            !jsonUnsigned(jsBinding.value("suggested_annotation_count", Json()),
+                          u64SuggestedAnnotation) ||
+            !jsonUnsigned(jsBinding.value("annotation_quota", Json()), u64BindingQuota)) {
+            return AlOutcome::failure("invalid_evidence",
+                                      "待标注提案绑定形状不完整");
+        }
+    } else {
+        for (const std::string &strField : s_setAnnotationBindingFields) {
+            if (jsBinding.contains(strField)) {
+                return AlOutcome::failure(
+                    "invalid_evidence", "复采提案绑定必须保持历史 8 字段形状",
+                    {{"field", strField}});
+            }
+        }
+    }
+    const std::string strRecommendationKind =
+        bAnnotationProposalOp ? std::string("annotation")
+                              : std::string("recollection");
+    if (vGroups.size() != 1) {
+        return AlOutcome::failure("invalid_evidence", "一个固定提案只能承接一个任务×场景分组");
+    }
+    const GroupRequest &group = vGroups.front();
+    if (group.m_strTaskId != strTask || group.m_strSceneId != strScene) {
+        return AlOutcome::failure("invalid_evidence", "提案绑定与计划分组不一致",
+                                  {{"task_id", group.m_strTaskId},
+                                   {"scene_id", group.m_strSceneId}});
+    }
+    if (group.m_strKind != "weak" || group.m_strReason.empty() ||
+        group.m_strReason.size() > kAlMaxReasonBytes) {
+        return AlOutcome::failure("invalid_evidence", "固定提案只承接带理由的薄弱分组");
+    }
+    // proposal_ref 保存的是四字段请求；预览分组由 Leader 重算，apply 用已核验边界与绑定裁决。
+    if (strRecommendationKind == "annotation") {
+        // 待标注建议固定 0 复采目标，额度在建议候选数以内且由负责人显式决定。
+        if (group.m_u64RecollectionTarget != 0 || u64BindingTarget != 0 ||
+            u64Suggested != 0 || u64SuggestedAnnotation == 0 ||
+            group.m_u64AnnotationQuota == 0 ||
+            group.m_u64AnnotationQuota != u64BindingQuota ||
+            u64BindingQuota > u64SuggestedAnnotation ||
+            !strInstruction.empty()) {
+            return AlOutcome::failure("invalid_evidence",
+                                      "待标注提案目标或额度与固定预览不一致");
+        }
+    } else {
+        // 复采建议保持原有契约：正目标且不超过建议新增数量，待标注额度必须为 0。
+        if (u64Suggested == 0 ||
+            group.m_u64RecollectionTarget == 0 ||
+            group.m_u64RecollectionTarget > u64Suggested ||
+            group.m_u64RecollectionTarget != u64BindingTarget ||
+            group.m_u64AnnotationQuota != 0 || u64BindingQuota != 0 ||
+            strInstruction.empty()) {
+            return AlOutcome::failure("invalid_evidence",
+                                      "复采提案目标或额度与固定预览不一致");
+        }
+    }
+    if (vRefs.size() != 1) {
+        return AlOutcome::failure("invalid_evidence", "固定提案必须精确绑定一份反馈报告");
+    }
+    const Json jsFeedbackRef = objectField(jsPreview, "feedback_ref");
+    if (stringField(jsFeedbackRef, "feedback_id") != vRefs.front().m_strFeedbackId ||
+        jsonUnsignedField(jsFeedbackRef, "revision") != vRefs.front().m_u64Revision) {
+        return AlOutcome::failure("invalid_evidence", "固定提案反馈与计划不一致");
+    }
+    if (stringField(jsPreview, "inventory_id") != strInventoryId) {
+        return AlOutcome::failure("invalid_evidence", "固定提案库存与计划不一致");
+    }
+    return std::nullopt;
+}
+
+std::string proposalClaimKey(const std::string &strProject,
+                             const std::string &strProposalDigest) {
+    return "active-learning/recollection-proposal-claim/" + encodeSegment(strProject) +
+           encodeSegment(strProposalDigest);
 }
 
 // ---- 反馈登记 ----
@@ -1645,7 +1949,12 @@ AlOutcome composePlan(AlContext &ctx, const std::string &strPlanId, uint64_t u64
         return AlOutcome::failure("invalid_evidence", "库存选择输入不合法",
                                   {{"reason", strSelectionError}});
     }
-    selectionInput.m_reservations = loadReservations(ctx.m_meta, ctx.m_strProject);
+    if (!loadReservations(ctx.m_meta, ctx.m_strProject,
+                          selectionInput.m_vecInventory,
+                          selectionInput.m_reservations)) {
+        return AlOutcome::failure("evidence_unavailable",
+                                  "库存候选的工作预留记录不可读取");
+    }
     for (const GroupRequest &group : vGroups) {
         selectionInput.m_vecGroups.push_back(
             {group.m_strTaskId, group.m_strSceneId, group.m_u64AnnotationQuota});
@@ -1706,12 +2015,13 @@ std::string newPlanId(const AlContext &ctx, const std::string &strInventoryId,
     }
     Json jsGroups = Json::array();
     for (const GroupRequest &group : vGroups) {
-        jsGroups.push_back({{"task_id", group.m_strTaskId},
-                            {"scene_id", group.m_strSceneId},
-                            {"assessment", group.m_jsAssessment},
-                            {"priority_order", group.m_u64PriorityOrder},
-                            {"annotation_quota", group.m_u64AnnotationQuota},
-                            {"recollection_target", group.m_u64RecollectionTarget}});
+        Json jsGroup = {{"task_id", group.m_strTaskId},
+                        {"scene_id", group.m_strSceneId},
+                        {"assessment", group.m_jsAssessment},
+                        {"priority_order", group.m_u64PriorityOrder},
+                        {"annotation_quota", group.m_u64AnnotationQuota},
+                        {"recollection_target", group.m_u64RecollectionTarget}};
+        jsGroups.push_back(std::move(jsGroup));
     }
     return sha256Hex(canonicalJson(Json{{"project_id", ctx.m_strProject},
                                          {"idempotency_key", ctx.m_strIdempotencyKey},
@@ -1723,7 +2033,8 @@ std::string newPlanId(const AlContext &ctx, const std::string &strInventoryId,
 }
 
 AlOutcome handlePlanCreate(AlContext &ctx, const Json &jsInput,
-                           std::vector<MetaState::RawWrite> &vWrites) {
+                           std::vector<MetaState::RawWrite> &vWrites,
+                           bool bAnnotationProposalOp) {
     uint64_t u64Expected = 0;
     if (!jsonUnsigned(jsInput.value("expected_revision", Json()), u64Expected) ||
         u64Expected != 0) {
@@ -1753,6 +2064,21 @@ AlOutcome handlePlanCreate(AlContext &ctx, const Json &jsInput,
         !optResult.m_bOk) {
         return optResult;
     }
+    const bool bHasProposal = jsInput.contains("proposal_ref");
+    if (!bHasProposal && jsInput.contains("proposal_binding")) {
+        return AlOutcome::failure("invalid_request", "不得直接提交服务端提案绑定");
+    }
+    if (bHasProposal) {
+        const Json jsProposalRef = jsInput["proposal_ref"];
+        const Json jsProposalBinding = jsInput.value("proposal_binding", Json());
+        if (const auto optError = validateProposalForPlan(
+                jsProposalRef, jsProposalBinding, strInventoryId, vRefs, vGroups,
+                bAnnotationProposalOp)) {
+            return *optError;
+        }
+        jsPlan["proposal_ref"] = jsProposalRef;
+        jsPlan["proposal_binding"] = jsProposalBinding;
+    }
     Json jsState = {{"schema_version", 1},
                     {"plan_id", strPlanId},
                     {"project_id", ctx.m_strProject},
@@ -1774,7 +2100,8 @@ AlOutcome handlePlanCreate(AlContext &ctx, const Json &jsInput,
 }
 
 AlOutcome handlePlanRevise(AlContext &ctx, const Json &jsInput,
-                           std::vector<MetaState::RawWrite> &vWrites) {
+                           std::vector<MetaState::RawWrite> &vWrites,
+                           bool bAnnotationProposalOp) {
     const std::string strPlanId = stringField(jsInput, "plan_id");
     const auto optState = readPlanState(ctx.m_meta, ctx.m_strProject, strPlanId);
     if (!optState.has_value()) {
@@ -1821,6 +2148,31 @@ AlOutcome handlePlanRevise(AlContext &ctx, const Json &jsInput,
         return AlOutcome::failure("not_found", "当前计划版本不可读",
                                   {{"revision", u64BaseRevision}});
     }
+    // 固定提案只能在未确认草稿内承接/替换；已确认提案是当前范围承诺，必须等它结清后
+    // 另建新计划，不能借修订把同一计划改成另一个承诺。
+    const Json jsPriorProposalRef = objectField(*optPrior, "proposal_ref");
+    const Json jsPriorProposalBinding = objectField(*optPrior, "proposal_binding");
+    const bool bPriorProposal =
+        !jsPriorProposalRef.empty() || !jsPriorProposalBinding.empty();
+    const bool bHasProposal = jsInput.contains("proposal_ref");
+    if (bPriorProposal) {
+        if (jsPriorProposalRef.empty() || jsPriorProposalBinding.empty()) {
+            return AlOutcome::failure("invalid_state", "当前版本的提案绑定不完整",
+                                      {{"revision", u64BaseRevision}});
+        }
+        if (strStatus == "confirmed") {
+            return AlOutcome::failure(
+                "invalid_state", "已确认的固定提案计划不能直接修订，请在其范围承诺结清后新建计划",
+                {{"revision", u64BaseRevision}});
+        }
+        if (!bHasProposal) {
+            return AlOutcome::failure("invalid_state", "固定提案草稿不能改成纯人工草稿",
+                                      {{"revision", u64BaseRevision}});
+        }
+    }
+    if (!bHasProposal && jsInput.contains("proposal_binding")) {
+        return AlOutcome::failure("invalid_request", "不得直接提交服务端提案绑定");
+    }
     const std::string strChangeReason = stringField(jsInput, "change_reason");
     if (strChangeReason.empty() || strChangeReason.size() > kAlMaxReasonBytes) {
         return AlOutcome::failure("invalid_request", "change_reason 必填");
@@ -1857,6 +2209,17 @@ AlOutcome handlePlanRevise(AlContext &ctx, const Json &jsInput,
     if (readPlanRevision(ctx.m_meta, ctx.m_strProject, strPlanId, u64Revision).has_value()) {
         return AlOutcome::failure("plan_conflict", "目标版本已存在",
                                   {{"revision", u64Revision}});
+    }
+    if (bHasProposal) {
+        const Json jsProposalRef = jsInput["proposal_ref"];
+        const Json jsProposalBinding = jsInput.value("proposal_binding", Json());
+        if (const auto optError = validateProposalForPlan(
+                jsProposalRef, jsProposalBinding, strInventoryId, vRefs, vGroups,
+                bAnnotationProposalOp)) {
+            return *optError;
+        }
+        jsPlan["proposal_ref"] = jsProposalRef;
+        jsPlan["proposal_binding"] = jsProposalBinding;
     }
     jsState["current_revision"] = u64Revision;
     // 已确认版本保持为当前生效确认，直到新版本被确认；新版本此时只是草稿。
@@ -1906,7 +2269,8 @@ std::vector<ReservationCandidate> planSelectedWork(const Json &jsPlan) {
 }
 
 AlOutcome handlePlanConfirm(AlContext &ctx, const Json &jsInput,
-                            std::vector<MetaState::RawWrite> &vWrites) {
+                            std::vector<MetaState::RawWrite> &vWrites,
+                            bool bAnnotationProposalOp) {
     const std::string strPlanId = stringField(jsInput, "plan_id");
     const auto optState = readPlanState(ctx.m_meta, ctx.m_strProject, strPlanId);
     if (!optState.has_value()) {
@@ -1937,6 +2301,42 @@ AlOutcome handlePlanConfirm(AlContext &ctx, const Json &jsInput,
         return AlOutcome::failure("not_found", "计划版本不可读");
     }
     const Json jsPlan = *optPlan;
+    // 固定提案计划在提交时只接受 Leader 重新计算并携带的同一绑定；apply 不重新读取
+    // Blob，但会对照不可变计划正文复核分组、目标、摘要与预览请求。
+    const Json jsPlanProposalRef = objectField(jsPlan, "proposal_ref");
+    const Json jsPlanProposalBinding = objectField(jsPlan, "proposal_binding");
+    const bool bProposalPlan =
+        !jsPlanProposalRef.empty() || !jsPlanProposalBinding.empty();
+    if (bProposalPlan) {
+        if (jsPlanProposalRef.empty() || jsPlanProposalBinding.empty()) {
+            return AlOutcome::failure("invalid_state", "固定提案计划绑定不完整");
+        }
+        const std::string strInventoryId = stringField(jsPlan, "inventory_id");
+        const std::vector<FeedbackRef> vPlanRefs = feedbackRefsFromPlan(jsPlan);
+        const std::vector<GroupRequest> vPlanGroups = groupRequestsFromPlan(jsPlan);
+        if (const auto optError =
+                validateProposalForPlan(jsPlanProposalRef, jsPlanProposalBinding,
+                                        strInventoryId, vPlanRefs, vPlanGroups,
+                                        bAnnotationProposalOp)) {
+            return *optError;
+        }
+        const Json jsPreparedBinding = objectField(jsInput, "proposal_binding");
+        if (jsPreparedBinding.empty()) {
+            return AlOutcome::failure("invalid_evidence", "确认缺少重新核对的提案绑定");
+        }
+        if (const auto optError =
+                validateProposalForPlan(jsPlanProposalRef, jsPreparedBinding, strInventoryId,
+                                        vPlanRefs, vPlanGroups, bAnnotationProposalOp)) {
+            return *optError;
+        }
+        if (canonicalJson(jsPreparedBinding) != canonicalJson(jsPlanProposalBinding)) {
+            return AlOutcome::failure("evidence_changed", "固定提案在草稿生成后已变化",
+                                      {{"plan_id", strPlanId},
+                                       {"revision", u64Expected}});
+        }
+    } else if (jsInput.contains("proposal_binding")) {
+        return AlOutcome::failure("invalid_request", "不得直接提交服务端提案绑定");
+    }
     // 正额度分组必须在草稿生成时已有确定性结果：冻结范围不完整或短缺是 unknown 时
     // 不允许确认，也不把未知范围算成数字短缺。实际使用缺失等 incomplete 一律 409。
     for (const Json &jsGroup : jsPlan.value("groups", Json::array())) {
@@ -2076,6 +2476,69 @@ AlOutcome handlePlanConfirm(AlContext &ctx, const Json &jsInput,
                                   {{"conflicts", jsConflicts}});
     }
 
+    // 2.5) 任务×场景复采承诺：普通人工计划与新提案计划都要核对同一范围锁；损坏或
+    // 仍在生效的记录一律 409，绝不从不可读状态推断“没有占用”。
+    for (const Json &jsGroup : jsPlan.value("groups", Json::array())) {
+        const uint64_t u64Target = jsonUnsignedField(jsGroup, "recollection_target");
+        if (u64Target == 0) continue;
+        const std::string strTask = stringField(jsGroup, "task_id");
+        const std::string strScene = stringField(jsGroup, "scene_id");
+        Json jsExistingCommitment;
+        if (!readRecollectionCommitment(ctx.m_meta, ctx.m_strProject, strTask, strScene,
+                                        jsExistingCommitment)) {
+            return AlOutcome::failure("recollection_conflict",
+                                      "复采承诺记录损坏，不能确认该范围",
+                                      {{"task_id", strTask}, {"scene_id", strScene}});
+        }
+        if (!jsExistingCommitment.is_null()) {
+            bool bOpen = false;
+            if (!readRecollectionCommitmentOpen(ctx.m_meta, jsExistingCommitment,
+                                                ctx.m_fnGuard, bOpen,
+                                                ctx.m_bStrictOrderScope)) {
+                return AlOutcome::failure("recollection_conflict",
+                                          "复采承诺记录不完整，不能确认该范围",
+                                          {{"task_id", strTask}, {"scene_id", strScene}});
+            }
+            if (bOpen) {
+                return AlOutcome::failure(
+                    "recollection_conflict", "该任务×场景已有生效中的复采承诺",
+                    {{"task_id", strTask},
+                     {"scene_id", strScene},
+                     {"plan_id", stringField(
+                                    objectField(jsExistingCommitment, "plan_ref"),
+                                    "plan_id")}});
+            }
+        }
+    }
+    // 同一固定提案摘要只能在项目内被承接一次。即使旧范围已达标或被新提案取代，
+    // 原反馈也不能换计划重新打开完全相同的请求；幂等重放已在更早处返回首结果。
+    std::string strProposalClaimKey;
+    if (bProposalPlan) {
+        const std::string strProposalDigest =
+            stringField(jsPlanProposalBinding, "proposal_digest");
+        strProposalClaimKey = proposalClaimKey(ctx.m_strProject, strProposalDigest);
+        if (const auto optClaim =
+                ctx.m_meta.getGeneric(MetaState::cfMeta(), strProposalClaimKey);
+            optClaim.has_value()) {
+            bool bValidClaim = false;
+            try {
+                const Json jsClaim = parseJsonStrict(*optClaim, "复采提案承接声明");
+                bValidClaim = jsClaim.is_object() &&
+                              validOpaqueId(stringField(jsClaim, "plan_id")) &&
+                              jsonUnsignedField(jsClaim, "revision") > 0;
+            } catch (const std::exception &) {
+                bValidClaim = false;
+            }
+            if (!bValidClaim) {
+                return AlOutcome::failure("recollection_conflict",
+                                          "复采提案承接记录损坏");
+            }
+            return AlOutcome::failure("recollection_conflict",
+                                      "同一固定提案已经被其他计划承接",
+                                      {{"proposal_digest", strProposalDigest}});
+        }
+    }
+
     // 3) 写入占用、确认事件与计划状态（与幂等/审计同批）。
     Json jsEpisodeIds = Json::array();
     Json jsSourceIds = Json::array();
@@ -2103,6 +2566,45 @@ AlOutcome handlePlanConfirm(AlContext &ctx, const Json &jsInput,
                 reservationSourceKey(ctx.m_strProject, candidate.m_strSourceGroupId),
                 dumpJson(jsReservation)));
             jsSourceIds.push_back(candidate.m_strSourceGroupId);
+        }
+    }
+    if (bProposalPlan) {
+        const std::string strProposalDigest =
+            stringField(jsPlanProposalBinding, "proposal_digest");
+        const std::string strTask = stringField(jsPlanProposalBinding, "task_id");
+        const std::string strScene = stringField(jsPlanProposalBinding, "scene_id");
+        // 提案承接声明不可变：同一摘要即使原范围已结清也不能再次确认。
+        // 待标注建议同样承接一次（候选名单已由预留冻结），但不会产生复采承诺。
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(), strProposalClaimKey,
+            dumpJson(Json{{"plan_id", strPlanId}, {"revision", u64Expected}})));
+        if (stringField(jsPlanProposalBinding, "recommendation_kind") != "annotation") {
+            uint64_t u64Target = 0;
+            for (const Json &jsGroup : jsPlan.value("groups", Json::array())) {
+                if (stringField(jsGroup, "task_id") == strTask &&
+                    stringField(jsGroup, "scene_id") == strScene) {
+                    u64Target = jsonUnsignedField(jsGroup, "recollection_target");
+                    break;
+                }
+            }
+            // 范围承诺与确认状态同批写入，失败不会留下半份占用。
+            const Json jsCommitment = {
+                {"schema_version", 1},
+                {"project_id", ctx.m_strProject},
+                {"task_id", strTask},
+                {"scene_id", strScene},
+                {"plan_ref",
+                 {{"plan_id", strPlanId},
+                  {"revision", u64Expected},
+                  {"sha256", planRevisionSha256(jsPlan)}}},
+                {"proposal_digest", strProposalDigest},
+                {"target_count", u64Target},
+                {"allocated_count", uint64_t{0}},
+                {"instruction", stringField(jsPlanProposalBinding, "instruction")}};
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfMeta(),
+                recollectionCommitmentKey(ctx.m_strProject, strTask, strScene),
+                dumpJson(jsCommitment)));
         }
     }
     uint64_t u64EventSeq = jsonUnsignedField(jsState, "event_seq") + 1;
@@ -2137,7 +2639,8 @@ AlOutcome handlePlanConfirm(AlContext &ctx, const Json &jsInput,
 // ---- 计划取消 ----
 
 AlOutcome handlePlanCancel(AlContext &ctx, const Json &jsInput,
-                           std::vector<MetaState::RawWrite> &vWrites) {
+                           std::vector<MetaState::RawWrite> &vWrites,
+                           bool bRecollectionCancel) {
     const std::string strPlanId = stringField(jsInput, "plan_id");
     const auto optState = readPlanState(ctx.m_meta, ctx.m_strProject, strPlanId);
     if (!optState.has_value()) {
@@ -2161,6 +2664,36 @@ AlOutcome handlePlanCancel(AlContext &ctx, const Json &jsInput,
     const std::string strReason = stringField(jsInput, "reason");
     if (strReason.empty() || strReason.size() > kAlMaxReasonBytes) {
         return AlOutcome::failure("invalid_request", "reason 必填");
+    }
+    const uint64_t u64Confirmed = jsonUnsignedField(jsState, "confirmed_revision");
+    if (bRecollectionCancel ||
+        (u64Confirmed != 0 &&
+         ctx.m_meta.maxCommandVersion() >= cmd::kRecollectionSettlementCommandVersion)) {
+        const auto optCurrent = readPlanRevision(ctx.m_meta, ctx.m_strProject, strPlanId,
+                                                 u64Current);
+        const auto optConfirmed = u64Confirmed == u64Current ? optCurrent :
+            readPlanRevision(ctx.m_meta, ctx.m_strProject, strPlanId, u64Confirmed);
+        if (!optCurrent || (u64Confirmed != 0 && !optConfirmed)) {
+            return AlOutcome::failure("invalid_state", "计划正文不可读");
+        }
+        const bool bConfirmedProposal = optConfirmed && optConfirmed->contains("proposal_ref");
+        const bool bProposalPlan = bConfirmedProposal || optCurrent->contains("proposal_ref");
+        if (bProposalPlan != bRecollectionCancel) {
+            return AlOutcome::failure("recollection_conflict", "计划取消协议与确认版本不匹配");
+        }
+        if (bConfirmedProposal) {
+            const Json jsPlanRef = {{"plan_id", strPlanId}, {"revision", u64Confirmed},
+                                    {"sha256", planRevisionSha256(*optConfirmed)}};
+            bool bUnsettled = false;
+            if (!readUnsettledRecollectionTasks(ctx.m_meta, ctx.m_strProject, jsPlanRef,
+                                                bUnsettled)) {
+                return AlOutcome::failure("recollection_conflict", "采集结算记录暂不可核对");
+            }
+            if (bUnsettled) {
+                return AlOutcome::failure("recollection_conflict",
+                                          "请先处置该计划的采集任务、执行单和结项反馈");
+            }
+        }
     }
     uint64_t u64EventSeq = jsonUnsignedField(jsState, "event_seq") + 1;
     const Json jsCancellation = {{"type", "cancelled"},
@@ -2696,6 +3229,11 @@ AlOutcome handlePlanRecord(AlContext &ctx, const Json &jsInput,
     const std::string strKind = stringField(jsInput, "kind");
     if (!recordKinds().contains(strKind)) {
         return AlOutcome::failure("invalid_request", "kind 不受支持", {{"kind", strKind}});
+    }
+    if (optPlan->contains("proposal_ref") && jsInternalOrigin.empty() &&
+        (strKind == "handover" || strKind == "recollection")) {
+        return AlOutcome::failure("recollection_conflict",
+                                  "提案复采须通过采集执行单交接和结项回写");
     }
     const std::string strReason = stringField(jsInput, "reason");
     if (strReason.empty() || strReason.size() > kAlMaxReasonBytes) {
@@ -3319,6 +3857,7 @@ AlOutcome handlePlanRecord(AlContext &ctx, const Json &jsInput,
     if (!strResultKey.empty() && bRecollectionRecord) {
         Json jsResultMeta = {{"evidence_digest", stringField(jsStored, "evidence_digest")},
                              {"record_seq", u64Seq},
+                             {"record", jsStored.value("record", Json::object())},
                              {"credit", jsStored.value("credit", Json::object())},
                              {"response", jsResponse}};
         if (!jsCollectionOrigin.empty()) {
@@ -4071,6 +4610,127 @@ Json readRecollectionProgress(MetaState &meta, const std::string &strProject,
     return jsProgress;
 }
 
+bool readExistingRecollectionScopes(
+    MetaState &meta, const std::string &strProject, const AlGuardFn &fnGuard,
+    std::set<std::pair<std::string, std::string>> &setScopes) {
+    constexpr std::size_t kPlanScanPageSize = 128;
+    const std::string strPrefix = planStatePrefix(strProject);
+    std::string strCursor;
+    while (true) {
+        const MetaState::ScanPage page = meta.scanGenericWithKeysFrom(
+            MetaState::cfMeta(), strPrefix, strCursor, kPlanScanPageSize);
+        if (page.m_bError) return false;
+        for (const MetaState::RawEntry &entry : page.m_vEntries) {
+            Json jsState;
+            try {
+                jsState = parseJsonStrict(entry.m_strValue, "主动学习计划状态");
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!jsState.is_object() || stringField(jsState, "project_id") != strProject) {
+                return false;
+            }
+            const std::string strPlanId = stringField(jsState, "plan_id");
+            if (!validOpaqueId(strPlanId)) return false;
+            std::set<uint64_t> setConfirmedRevisions;
+            const uint64_t u64Confirmed = jsonUnsignedField(jsState, "confirmed_revision");
+            if (u64Confirmed > 0) setConfirmedRevisions.insert(u64Confirmed);
+            for (const Json &jsEvent : readPlanEvents(meta, strProject, strPlanId, false)) {
+                if (stringField(jsEvent, "type") == "confirmed") {
+                    setConfirmedRevisions.insert(jsonUnsignedField(jsEvent, "revision"));
+                }
+            }
+            for (const uint64_t u64Revision : setConfirmedRevisions) {
+                const auto optPlan = readPlanRevision(meta, strProject, strPlanId, u64Revision);
+                if (!optPlan) return false;
+                const Json jsRecords = readPlanRecords(meta, strProject, strPlanId, u64Revision);
+                if (stringField(jsState, "status") == "cancelled" &&
+                    std::none_of(jsRecords.begin(), jsRecords.end(), [](const Json &jsRecord) {
+                        return stringField(jsRecord, "kind") == "handover";
+                    })) {
+                    continue;
+                }
+                for (const Json &jsGroup : readRecollectionProgress(
+                         meta, strProject, strPlanId, u64Revision, *optPlan, jsRecords, fnGuard)) {
+                    if (jsonUnsignedField(jsGroup, "recollection_target") > 0 &&
+                        jsGroup.value("remaining_target", Json()) != Json(uint64_t{0})) {
+                        setScopes.emplace(stringField(jsGroup, "task_id"),
+                                          stringField(jsGroup, "scene_id"));
+                    }
+                }
+            }
+            strCursor = entry.m_strKey;
+        }
+        if (!page.m_bTruncated) break;
+        if (page.m_vEntries.empty()) return false;
+    }
+    return readOpenCollectionScopes(meta, strProject, setScopes);
+}
+
+Json previewInventoryGroups(MetaState &meta, const std::string &strProject,
+                            const Json &jsEvidence, const Json &jsSelection,
+                            const AlGuardFn &fnGuard) {
+    ActiveLearningSelectionInput selectionInput;
+    std::string strError;
+    if (!parseSelectionInput(jsSelection, selectionInput, strError)) {
+        throw err::invalidRequest("固定库存选择证据不可读取");
+    }
+    const auto setUsedEpisodes = jsEvidence.value("consumed_episode_ids", Json::array())
+                                     .get<std::set<std::string>>();
+    const auto setUsedSources = jsEvidence.value("consumed_source_group_ids", Json::array())
+                                    .get<std::set<std::string>>();
+    const auto setProtectedBatches = jsEvidence.value("protected_batches", Json::array())
+                                         .get<std::set<std::string>>();
+    const auto setProtectedSources = jsEvidence.value("protected_sources", Json::array())
+                                         .get<std::set<std::string>>();
+    auto &use = selectionInput.m_useEvidence;
+    for (const EpisodeRecord &record : selectionInput.m_vecInventory) {
+        const bool bUsed = setUsedEpisodes.contains(record.m_strEpisodeId) ||
+                           setUsedSources.contains(record.m_strSourceGroupId);
+        const bool bInventoryUsed = use.m_setConsumedEpisodeIds.contains(record.m_strEpisodeId) ||
+                                    use.m_setConsumedSourceGroupIds.contains(record.m_strSourceGroupId);
+        if (bInventoryUsed != bUsed) {
+            selectionInput.m_scope.m_bActualTrainUseScopeComplete = false;
+        }
+        if (setProtectedBatches.contains(record.m_strCollectionBatchId) ||
+            setProtectedSources.contains(record.m_strSourceGroupId)) {
+            selectionInput.m_protected.m_vecProtectedEpisodes.push_back(
+                {record.m_strEpisodeId, record.m_strCollectionBatchId, record.m_strSourceGroupId});
+        }
+    }
+    use.m_setConsumedEpisodeIds.insert(setUsedEpisodes.begin(), setUsedEpisodes.end());
+    use.m_setConsumedSourceGroupIds.insert(setUsedSources.begin(), setUsedSources.end());
+    if (!loadReservations(meta, strProject, selectionInput.m_vecInventory,
+                          selectionInput.m_reservations)) {
+        throw err::invalidRequest("库存候选的工作预留记录不可读取");
+    }
+
+    std::vector<GroupRequest> vGroups;
+    for (const Json &jsGroup : jsEvidence.value("groups", Json::array())) {
+        GroupRequest group;
+        group.m_strTaskId = stringField(jsGroup, "task_id");
+        group.m_strSceneId = stringField(jsGroup, "scene_id");
+        // One available pending annotation is enough to prioritize existing inventory.
+        group.m_u64AnnotationQuota = 1;
+        selectionInput.m_vecGroups.push_back({group.m_strTaskId, group.m_strSceneId,
+                                              group.m_u64AnnotationQuota});
+        vGroups.push_back(std::move(group));
+    }
+    const ActiveLearningSelectionPlan selection = selectBatchRoundRobinV1(selectionInput);
+    std::string strDigestInput;
+    Json jsGroups = buildPlanGroups(vGroups, selection, selectionInput.m_vecInventory,
+                                   strDigestInput);
+    std::set<std::pair<std::string, std::string>> setScopes;
+    const bool bOpenWorkReadable = readExistingRecollectionScopes(meta, strProject, fnGuard,
+                                                                setScopes);
+    for (Json &jsGroup : jsGroups) {
+        jsGroup["active_recollection"] = setScopes.contains(
+            {stringField(jsGroup, "task_id"), stringField(jsGroup, "scene_id")});
+        if (!bOpenWorkReadable) jsGroup["status"] = "recollection_work_unavailable";
+    }
+    return jsGroups;
+}
+
 // 读期间无法取得稳定 apply 边界时的保守投影：不保留任何“当前有效/当前无效”结论，
 // 把历史入账全部记为未知，并让两个当前剩余目标都为 null。历史计数仍原样保留。
 void forceRecollectionProgressUnknown(Json &jsProgress) {
@@ -4150,6 +4810,14 @@ AlOutcome readPlanGet(MetaState &meta, const std::string &strProject, const Json
     jsResponse["records"] = jsRecords;
     jsResponse["recollection_progress"] = readRecollectionProgress(
         meta, strProject, strPlanId, u64Revision, jsResponse, jsRecords, fnGuard);
+    if (bConfirmed && jsResponse.contains("proposal_ref")) {
+        const Json jsPlanRef = jsResponse.value("plan_ref", Json::object());
+        Json jsWorkItems;
+        jsResponse["recollection_work_items"] =
+            readRecollectionTaskSummary(meta, strProject, jsPlanRef, jsWorkItems)
+                ? std::move(jsWorkItems)
+                : Json{{"status", "unavailable"}, {"items", Json::array()}};
+    }
     return AlOutcome::success(std::move(jsResponse));
 }
 
@@ -4198,8 +4866,18 @@ AlOutcome readPlanExport(MetaState &meta, const std::string &strProject,
                        {"recollection_progress",
                         readRecollectionProgress(meta, strProject, strPlanId, u64Revision,
                                                  *optPlan, jsRecords, fnGuard)},
-                       {"events", readPlanEvents(meta, strProject, strPlanId, bCanManage)},
-                       {"records", jsRecords}};
+                        {"events", readPlanEvents(meta, strProject, strPlanId, bCanManage)},
+                        {"records", jsRecords}};
+    if (optPlan->contains("proposal_ref")) {
+        const Json jsPlanRef = {{"plan_id", strPlanId},
+                                {"revision", u64Revision},
+                                {"sha256", planRevisionSha256(*optPlan)}};
+        Json jsWorkItems;
+        jsResponse["recollection_work_items"] =
+            readRecollectionTaskSummary(meta, strProject, jsPlanRef, jsWorkItems)
+                ? std::move(jsWorkItems)
+                : Json{{"status", "unavailable"}, {"items", Json::array()}};
+    }
     return AlOutcome::success(std::move(jsResponse));
 }
 
@@ -4214,6 +4892,115 @@ EngineResult toEngineResult(const AlOutcome &outcome, int nSuccessStatus) {
 }
 
 }  // namespace
+
+bool readRecollectionCommitmentOpen(
+    MetaState &meta, const Json &jsCommitment,
+    const std::function<bool(const std::string &, const Json &)> &fnGuard, bool &bOpen,
+    bool bStrictOrderScope) {
+    bOpen = false;
+    if (!jsCommitment.is_object()) return false;
+    const std::string strProject = stringField(jsCommitment, "project_id");
+    const std::string strTask = stringField(jsCommitment, "task_id");
+    const std::string strScene = stringField(jsCommitment, "scene_id");
+    const Json jsPlanRef = objectField(jsCommitment, "plan_ref");
+    const std::string strPlanId = stringField(jsPlanRef, "plan_id");
+    const std::string strProposalDigest = stringField(jsCommitment, "proposal_digest");
+    const std::string strInstruction = stringField(jsCommitment, "instruction");
+    uint64_t u64Revision = 0;
+    uint64_t u64TargetCount = 0;
+    uint64_t u64Allocated = 0;
+    const std::string strSha = stringField(jsPlanRef, "sha256");
+    if (jsonUnsignedField(jsCommitment, "schema_version") != 1 ||
+        !validOpaqueId(strProject) || !validOpaqueId(strTask) ||
+        !validOpaqueId(strScene) || !validOpaqueId(strPlanId) ||
+        !jsonUnsigned(jsPlanRef.value("revision", Json()), u64Revision) ||
+        u64Revision == 0 || !isHex64(strSha) || !isHex64(strProposalDigest) ||
+        !jsonUnsigned(jsCommitment.value("target_count", Json()), u64TargetCount) ||
+        u64TargetCount == 0 || u64TargetCount > 512 ||
+        !jsonUnsigned(jsCommitment.value("allocated_count", Json()), u64Allocated) ||
+        u64Allocated > u64TargetCount || strInstruction.empty() ||
+        strInstruction.size() > kAlMaxReasonBytes) {
+        return false;
+    }
+    const auto optState = readPlanState(meta, strProject, strPlanId);
+    if (!optState.has_value()) return false;
+    if (stringField(*optState, "project_id") != strProject ||
+        stringField(*optState, "plan_id") != strPlanId) {
+        return false;
+    }
+    const auto optPlan = readPlanRevision(meta, strProject, strPlanId, u64Revision);
+    if (!optPlan.has_value()) return false;
+    if (stringField(*optPlan, "project_id") != strProject ||
+        stringField(*optPlan, "plan_id") != strPlanId ||
+        jsonUnsignedField(*optPlan, "revision") != u64Revision ||
+        planRevisionSha256(*optPlan) != strSha) {
+        return false;
+    }
+    // 只有实际被确认过的固定计划正文才能成为活承诺；草稿或伪造 sha 一律不可读。
+    if (!planRevisionConfirmed(meta, strProject, strPlanId, u64Revision)) return false;
+    const std::string strStatus = stringField(*optState, "status");
+    if (strStatus != "confirmed" && strStatus != "cancelled") return false;
+
+    const Json jsBinding = objectField(*optPlan, "proposal_binding");
+    if (jsBinding.empty() ||
+        stringField(jsBinding, "proposal_digest") != strProposalDigest ||
+        stringField(jsBinding, "instruction") != strInstruction) {
+        return false;
+    }
+    Json jsGroup = Json::object();
+    for (const Json &jsCandidate : optPlan->value("groups", Json::array())) {
+        if (stringField(jsCandidate, "task_id") == strTask &&
+            stringField(jsCandidate, "scene_id") == strScene) {
+            jsGroup = jsCandidate;
+            break;
+        }
+    }
+    if (jsGroup.empty() ||
+        jsonUnsignedField(jsGroup, "recollection_target") != u64TargetCount) {
+        return false;
+    }
+    const Json jsRecords = readPlanRecords(meta, strProject, strPlanId, u64Revision);
+    if (strStatus == "confirmed") {
+        bool bFoundProgress = false;
+        for (const Json &jsProgress :
+             readRecollectionProgress(meta, strProject, strPlanId, u64Revision, *optPlan,
+                                      jsRecords, fnGuard)) {
+            if (stringField(jsProgress, "task_id") != strTask ||
+                stringField(jsProgress, "scene_id") != strScene) {
+                continue;
+            }
+            bFoundProgress = true;
+            const Json jsRemaining = jsProgress.value("remaining_target", Json());
+            if (jsRemaining.is_null()) {
+                // 当前有效性无法核对时保守保留承诺，不能用未知冒充已结清。
+                bOpen = true;
+            } else {
+                uint64_t u64Remaining = 0;
+                if (!jsonUnsigned(jsRemaining, u64Remaining)) return false;
+                bOpen = u64Remaining > 0;
+            }
+            break;
+        }
+        if (!bFoundProgress) return false;
+        if (bOpen) return true;
+    }
+    // 同范围仍有未处置采集任务/执行单时继续占用；已取消但留有物理交接记录的计划
+    // 也保守保留范围，直到采集侧显式处置。
+    std::set<std::pair<std::string, std::string>> setScopes;
+    if (!readOpenCollectionScopes(meta, strProject, setScopes, &jsPlanRef,
+                                  bStrictOrderScope)) {
+        return false;
+    }
+    if (setScopes.contains({strTask, strScene})) bOpen = true;
+    if (strStatus == "cancelled") {
+        const bool bHasHandover =
+            std::any_of(jsRecords.begin(), jsRecords.end(), [](const Json &jsRecord) {
+                return stringField(jsRecord, "kind") == "handover";
+            });
+        if (bHasHandover) bOpen = true;
+    }
+    return true;
+}
 
 CollectionPlanSource resolveCollectionPlanSource(MetaState &meta,
                                                  const std::string &strProject,
@@ -4352,7 +5139,6 @@ CollectionPlanSource resolveCollectionPlanSource(MetaState &meta,
                        {"task_id", strTaskId},
                        {"scene_id", strSceneId}});
     }
-
     CollectionPlanSource source;
     source.m_bOk = true;
     source.m_strCode = "ok";
@@ -4364,6 +5150,7 @@ CollectionPlanSource resolveCollectionPlanSource(MetaState &meta,
     source.m_strPlanSha256 = strPlanSha256;
     source.m_strRevisionStatus = strRevisionStatus;
     source.m_bCurrentConfirmed = strRevisionStatus == "confirmed";
+    source.m_bProposalBound = jsPlan.contains("proposal_ref");
     source.m_strConfirmedAt = strConfirmedAt;
     source.m_strTaskId = strTaskId;
     source.m_strSceneId = strSceneId;
@@ -4622,6 +5409,12 @@ std::string DistributedEngine::applyActiveLearningCommand(const Json &jsCmd) {
     const std::string strOpName = stringOrEmpty(jsCmd, "op");
     const bool bTypedResultOp = strOpName == cmd::kActiveLearningTypedResultV1;
     const bool bRecheckOp = strOpName == cmd::kActiveLearningRecollectionRecheckV1;
+    const bool bRecollectionProposalOp =
+        strOpName == cmd::kActiveLearningProposalV1;
+    const bool bAnnotationProposalOp =
+        strOpName == cmd::kActiveLearningAnnotationProposalV1;
+    const bool bProposalOp = bRecollectionProposalOp || bAnnotationProposalOp;
+    const bool bRecollectionCancel = strOpName == cmd::kActiveLearningRecollectionCancelV1;
     const std::string strProject = stringOrEmpty(jsCmd, "project_id");
     const std::string strActor = stringOrEmpty(jsCmd, "actor_id");
     const std::string strSession = stringOrEmpty(jsCmd, "session_digest");
@@ -4629,7 +5422,8 @@ std::string DistributedEngine::applyActiveLearningCommand(const Json &jsCmd) {
     const int64_t i64Now = jsonIntField(jsCmd, "now_ms");
     if (strProject.empty() || strActor.empty() || strOperation.empty() ||
         !knownOperations().contains(strOperation) ||
-        !writeOperations().contains(strOperation)) {
+        !writeOperations().contains(strOperation) ||
+        (bRecollectionCancel && strOperation != "plan-cancel")) {
         return applyResult(false, "invalid_request", "命令缺少项目/操作者/操作", Json::object());
     }
     // apply 时的强制项目权限：Leader 初判不能替代状态机复核；时间取命令携带值，重放确定。
@@ -4701,12 +5495,93 @@ std::string DistributedEngine::applyActiveLearningCommand(const Json &jsCmd) {
         return applyResult(false, "invalid_request",
                            "该操作只允许走复采复核命令", Json::object());
     }
+    // cv41：固定提案承接使用独立 op 与独立幂等键族；形状、操作与作用域在重放前确认，
+    // 旧键不会命中新语义，重放仍先于提案依据和权限变化返回首结果。
+    if (bProposalOp) {
+        if (strOperation != "plan-create" && strOperation != "plan-revise" &&
+            strOperation != "plan-confirm") {
+            return applyResult(false, "invalid_request",
+                               "固定提案命令只允许 plan-create/plan-revise/plan-confirm",
+                               Json::object());
+        }
+        const Json jsProposalInput = jsCmd.value("input", Json::object());
+        if (!jsProposalInput.is_object()) {
+            return applyResult(false, "invalid_request", "input 必须是对象", Json::object());
+        }
+        uint64_t u64Basis = 0;
+        const Json jsProposalBinding =
+            objectField(jsProposalInput, "proposal_binding");
+        if (!jsonUnsigned(jsProposalInput.value("proposal_basis_index", Json()), u64Basis) ||
+            !jsProposalBinding.is_object() || jsProposalBinding.empty()) {
+            return applyResult(false, "invalid_request", "固定提案命令缺少预览依据或绑定",
+                               Json::object());
+        }
+        // 旧 cv41 复采绑定在 recommendation_kind 引入前缺省该字段；缺省仍按复采解释。
+        // cv43 只接受待标注绑定，两种 op 不得互相借用。
+        const std::string strBindingKind =
+            stringField(jsProposalBinding, "recommendation_kind").empty()
+                ? std::string("recollection")
+                : stringField(jsProposalBinding, "recommendation_kind");
+        const std::string strExpectedKind =
+            bAnnotationProposalOp ? std::string("annotation")
+                                  : std::string("recollection");
+        if (strBindingKind != strExpectedKind) {
+            return applyResult(false, "invalid_request",
+                               bAnnotationProposalOp
+                                   ? "待标注提案命令只接受 annotation 绑定"
+                                   : "复采提案命令只接受 recollection 绑定",
+                               Json::object());
+        }
+        // cv41 保持历史幂等族逐字不变；cv43 使用独立族，避免两类提案互相重放。
+        const std::string strProposalFamily =
+            (bAnnotationProposalOp
+                 ? std::string("active-learning-annotation-proposal:")
+                 : std::string("active-learning-proposal:")) +
+            strOperation;
+        const std::string strProposalScopePrefix =
+            strProposalFamily + "|" + stringField(jsProposalInput, "plan_id") + "|";
+        const std::string strProposalCommandKey = stringOrEmpty(jsCmd, "idempotency_key");
+        if (strProposalCommandKey.size() <= strProposalScopePrefix.size() ||
+            strProposalCommandKey.compare(0, strProposalScopePrefix.size(),
+                                          strProposalScopePrefix) != 0) {
+            return applyResult(false, "invalid_request",
+                               "固定提案命令缺少独立幂等键作用域", Json::object());
+        }
+    } else {
+        const Json jsProbeInput = jsCmd.value("input", Json::object());
+        if (jsProbeInput.is_object() &&
+            (jsProbeInput.contains("proposal_ref") ||
+             jsProbeInput.contains("proposal_binding") ||
+             jsProbeInput.contains("proposal_basis_index"))) {
+            return applyResult(false, "invalid_request",
+                               "固定提案字段只允许经提案命令提交", Json::object());
+        }
+    }
     if (idempotencyConflict(*m_meta, jsCmd)) {
         return applyResult(false, "idempotency_conflict", "同一编号的请求内容不同",
                            Json::object());
     }
     if (const auto optReplay = idempotentReplay(*m_meta, jsCmd); optReplay.has_value()) {
         return applyResult(true, "ok", "", *optReplay);
+    }
+    // 提案预览依据必须在 apply 时仍对应紧接着的下一条日志：Leader 在预览前后观察到
+    // 同一 applied==commit，提交只会在 basis+1 施加；中间插入任何命令都视为证据变化。
+    if (bProposalOp) {
+        const Json jsProposalInput = jsCmd.value("input", Json::object());
+        uint64_t u64Basis = 0;
+        jsonUnsigned(jsProposalInput.value("proposal_basis_index", Json()), u64Basis);
+        const uint64_t u64ApplyIndex = jsonUnsignedField(jsCmd, "apply_index");
+        if (u64ApplyIndex == 0 ||
+            u64Basis == std::numeric_limits<uint64_t>::max() ||
+            u64ApplyIndex != u64Basis + 1) {
+            return applyResult(false, "evidence_changed",
+                               "固定提案预览依据已过期，请重新预览", Json::object());
+        }
+        // 重放已返回；首次施加仍需训练交付权限，避免数据管理权限单独承接训练侧提案。
+        if (!workflowActorAllowed(strProject, strActor, strSession, "training.deliver",
+                                  i64Now)) {
+            return applyResult(false, "forbidden", "权限或登录状态已改变", Json::object());
+        }
     }
     const Json jsInput = jsCmd.value("input", Json::object());
     if (!jsInput.is_object()) {
@@ -4729,6 +5604,8 @@ std::string DistributedEngine::applyActiveLearningCommand(const Json &jsCmd) {
                       if (hooks.m_fnGuard) return hooks.m_fnGuard(strGuardProject, jsGuards);
                       return activeLearningEvidenceGuardsCurrent(strGuardProject, jsGuards);
                   }};
+    ctx.m_bStrictOrderScope =
+        commandVersionOf(jsCmd) >= cmd::kRecollectionStrictCloseCommandVersion;
     std::vector<MetaState::RawWrite> vWrites;
     AlOutcome outcome;
     if (strOperation == "feedback-register") {
@@ -4736,13 +5613,13 @@ std::string DistributedEngine::applyActiveLearningCommand(const Json &jsCmd) {
     } else if (strOperation == "inventory-freeze") {
         outcome = handleInventoryFreeze(ctx, jsInput, vWrites);
     } else if (strOperation == "plan-create") {
-        outcome = handlePlanCreate(ctx, jsInput, vWrites);
+        outcome = handlePlanCreate(ctx, jsInput, vWrites, bAnnotationProposalOp);
     } else if (strOperation == "plan-revise") {
-        outcome = handlePlanRevise(ctx, jsInput, vWrites);
+        outcome = handlePlanRevise(ctx, jsInput, vWrites, bAnnotationProposalOp);
     } else if (strOperation == "plan-confirm") {
-        outcome = handlePlanConfirm(ctx, jsInput, vWrites);
+        outcome = handlePlanConfirm(ctx, jsInput, vWrites, bAnnotationProposalOp);
     } else if (strOperation == "plan-cancel") {
-        outcome = handlePlanCancel(ctx, jsInput, vWrites);
+        outcome = handlePlanCancel(ctx, jsInput, vWrites, bRecollectionCancel);
     } else if (strOperation == "plan-record") {
         outcome = handlePlanRecord(ctx, jsInput, vWrites, bTypedResultOp);
     } else if (strOperation == "recollection-recheck") {
@@ -4810,6 +5687,107 @@ EngineResult DistributedEngine::activeLearningRequest(
         if (hooks.m_fnGuard) return hooks.m_fnGuard(strGuardProject, jsGuards);
         return activeLearningEvidenceGuardsCurrent(strGuardProject, jsGuards);
     };
+
+    if (strOperation == "recollection-preview") {
+        if (!bCanManage ||
+            !workflowActorAllowed(strProjectId, strUserId, strSessionDigest, "training.deliver",
+                                  i64Now)) {
+            return activeLearningError(403, "forbidden", "复采预览需要数据管理与训练交付权限");
+        }
+        const Json jsFeedbackRef = objectField(jsInput, "feedback_ref");
+        const Json jsInputArtifact = objectField(jsInput, "input_artifact");
+        const Json jsPolicyRef = objectField(jsInput, "policy_ref");
+        const std::string strInventoryId = stringField(jsInput, "inventory_id");
+        std::vector<FeedbackRef> vRefs;
+        if (jsInput.size() != 4 || jsFeedbackRef.size() != 2 ||
+            jsInputArtifact.size() != 5 || jsPolicyRef.size() != 5 ||
+            !validArtifactShape(jsInputArtifact) || !validArtifactShape(jsPolicyRef) ||
+            !validOpaqueId(strInventoryId) ||
+            parseFeedbackRefs(Json::array({jsFeedbackRef}), vRefs).has_value()) {
+            return activeLearningError(400, "invalid_request", "复采预览需要固定反馈、输入、库存与策略引用");
+        }
+        if (m_raft == nullptr || m_meta == nullptr) {
+            return activeLearningError(503, "database_unavailable", "元数据不可读取");
+        }
+        const uint64_t u64PreviewApplied = m_raft->appliedIndex();
+        if (u64PreviewApplied != m_raft->commitIndex()) {
+            return activeLearningError(409, "evidence_changed", "预览证据正在变更，请重试");
+        }
+        const FeedbackRef &ref = vRefs.front();
+        const auto optFeedback = loadFeedback(*m_meta, strProjectId, ref.m_strFeedbackId,
+                                              ref.m_u64Revision);
+        const auto optInventory = loadInventory(*m_meta, strProjectId, strInventoryId);
+        if (!optFeedback || !optInventory) {
+            return activeLearningError(404, "not_found", "反馈或库存不存在");
+        }
+        if (!fnReadGuard(strProjectId, optFeedback->m_jsRecord.value("guards", Json())) ||
+            !fnReadGuard(strProjectId, optInventory->m_jsRecord.value("guards", Json()))) {
+            return activeLearningError(409, "evidence_unavailable", "反馈或库存证据已变更");
+        }
+        constexpr std::size_t kMaxPreviewArtifactBytes = 64U * 1024U * 1024U;
+        std::size_t nReadArtifacts = 0;
+        std::size_t nReadArtifactBytes = 0;
+        bool bEvidenceBudgetExceeded = false;
+        const auto fnReadArtifact = [&](const Json &jsRef, std::string &strBytes) {
+            if (nReadArtifacts < kRecollectionRulesMaxEvidenceRefs &&
+                !bEvidenceBudgetExceeded) {
+                ++nReadArtifacts;
+                EngineResult result = readActiveLearningArtifact(strProjectId, jsRef, strBytes);
+                nReadArtifactBytes += strBytes.size();
+                if (nReadArtifactBytes <= kMaxPreviewArtifactBytes) return result;
+                strBytes.clear();
+            }
+            bEvidenceBudgetExceeded = true;
+            return activeLearningError(413, "preview_evidence_limit", "复采预览证据超过读取上限");
+        };
+        const auto fnReadSnapshot = [&](const std::string &strSnapshotId) {
+            return workflowRequest(strProjectId, strUserId, strSessionDigest, "snapshot-export",
+                                   {{"snapshot_id", strSnapshotId}}, "");
+        };
+        std::string strPolicyBytes;
+        EngineResult policyArtifact = fnReadArtifact(jsPolicyRef, strPolicyBytes);
+        if (policyArtifact.m_nStatus != 200) return policyArtifact;
+        Json jsPolicy;
+        try {
+            jsPolicy = parseJsonStrict(strPolicyBytes, "复采分析策略");
+        } catch (const std::exception &) {
+            return activeLearningError(422, "invalid_policy", "复采分析策略不是有效的 JSON");
+        }
+        EngineResult evidence = normalizeRecollectionEvidence(
+            optFeedback->m_jsRecord, jsInputArtifact, fnReadArtifact, fnReadSnapshot);
+        if (bEvidenceBudgetExceeded) {
+            return activeLearningError(413, "preview_evidence_limit", "复采预览证据超过读取上限");
+        }
+        if (evidence.m_nStatus != 200) return evidence;
+        Json &jsEvidence = evidence.m_jsBody;
+        const auto fnAddGap = [&jsEvidence](const std::string &strReason) {
+            jsEvidence["complete"] = false;
+            jsEvidence["reasons"].push_back(strReason);
+        };
+        if (!optFeedback->m_bPlannable) fnAddGap("feedback_not_plannable");
+        if (!jsonBoolField(optInventory->m_jsRecord, "plannable")) {
+            fnAddGap("inventory_not_plannable");
+        }
+        if (optFeedback->m_strModelRef != optInventory->m_strReferenceModel ||
+            optFeedback->m_strContextMapping != optInventory->m_strContextMapping) {
+            fnAddGap("feedback_inventory_reference_mismatch");
+        }
+        const Json jsInventoryGroups = previewInventoryGroups(
+            *m_meta, strProjectId, jsEvidence,
+            objectField(optInventory->m_jsRecord, "selection_input"), fnReadGuard);
+        const Json jsBasis = {{"project_id", strProjectId},
+                              {"feedback_ref", jsFeedbackRef},
+                              {"input_artifact", jsInputArtifact},
+                              {"policy_ref", jsPolicyRef},
+                              {"inventory_id", strInventoryId},
+                              {"inventory_digest", optInventory->m_strEvidenceDigest},
+                              {"feedback_digest", optFeedback->m_strEvidenceDigest}};
+        if (u64PreviewApplied != m_raft->appliedIndex() ||
+            u64PreviewApplied != m_raft->commitIndex()) {
+            return activeLearningError(409, "evidence_changed", "预览证据已变更，请重试");
+        }
+        return buildRecollectionPreview(jsEvidence, jsPolicy, jsInventoryGroups, jsBasis);
+    }
 
     if (!bWrite) {
         if (strOperation == "feedback-list") {
@@ -4879,6 +5857,90 @@ EngineResult DistributedEngine::activeLearningRequest(
         strOperation == "plan-record" &&
         typedResultKinds().contains(stringField(jsInput, "kind"));
     const bool bRecheckWrite = strOperation == "recollection-recheck";
+    // cv41 复用既有 create/revise/confirm 操作名，但只在新提案/已绑定提案的路径上启用。
+    // 先只看客户端是否带 proposal_ref；确认则按目标计划修订是否已有不可变绑定判定。
+    bool bProposalConfirm = false;
+    bool bRecollectionConfirmCv49 = false;
+    if (strOperation == "plan-confirm") {
+        const std::string strPlanId = stringField(jsInput, "plan_id");
+        uint64_t u64Expected = 0;
+        if (validOpaqueId(strPlanId) &&
+            jsonUnsigned(jsInput.value("expected_revision", Json()), u64Expected) &&
+            u64Expected > 0) {
+            if (const auto optPlan =
+                    readPlanRevision(*m_meta, strProjectId, strPlanId, u64Expected);
+                optPlan.has_value()) {
+                bProposalConfirm = !objectField(*optPlan, "proposal_ref").empty() ||
+                                   !objectField(*optPlan, "proposal_binding").empty();
+            }
+        }
+    }
+    const bool bClientProposal =
+        (strOperation == "plan-create" || strOperation == "plan-revise") &&
+        jsInput.contains("proposal_ref");
+    const bool bProposalWrite = bClientProposal || bProposalConfirm;
+    // 提案写操作在提交前就要选择独立幂等族与命令 op。复采保持历史 cv41 族，
+    // 待标注使用 cv43 族；这里只做确定性的“预期类别”推导，真正类别仍由服务端
+    // 重跑预览后的 decision 复核，客户端正文不能自报类别。
+    std::string strProposalAction;
+    if (bClientProposal) {
+        uint64_t u64Quota = 0;
+        uint64_t u64Target = 0;
+        const Json jsGroups = jsInput.value("groups", Json::array());
+        if (jsGroups.is_array() && jsGroups.size() == 1 &&
+            jsGroups[0].is_object() &&
+            jsonUnsigned(jsGroups[0].value("annotation_quota", Json()), u64Quota) &&
+            jsonUnsigned(jsGroups[0].value("recollection_target", Json()), u64Target)) {
+            strProposalAction =
+                (u64Target == 0 && u64Quota > 0) ? "annotation" : "recollection";
+        } else if (strOperation == "plan-revise") {
+            // 仅修订绑定、不重传 groups 时，类别由既有不可变绑定决定；否则待标注
+            // 草稿会被误落到 cv41 幂等族。
+            const std::string strPlanId = stringField(jsInput, "plan_id");
+            uint64_t u64Expected = 0;
+            Json jsBinding;
+            if (validOpaqueId(strPlanId) &&
+                jsonUnsigned(jsInput.value("expected_revision", Json()), u64Expected) &&
+                u64Expected > 0) {
+                if (const auto optPlan =
+                        readPlanRevision(*m_meta, strProjectId, strPlanId, u64Expected);
+                    optPlan.has_value()) {
+                    jsBinding = objectField(*optPlan, "proposal_binding");
+                }
+            }
+            strProposalAction =
+                stringField(jsBinding, "recommendation_kind") == "annotation"
+                    ? "annotation"
+                    : "recollection";
+        } else {
+            strProposalAction = "recollection";
+        }
+    } else if (bProposalConfirm) {
+        const std::string strPlanId = stringField(jsInput, "plan_id");
+        uint64_t u64Expected = 0;
+        Json jsBinding;
+        if (validOpaqueId(strPlanId) &&
+            jsonUnsigned(jsInput.value("expected_revision", Json()), u64Expected) &&
+            u64Expected > 0) {
+            if (const auto optPlan =
+                    readPlanRevision(*m_meta, strProjectId, strPlanId, u64Expected);
+                optPlan.has_value()) {
+                jsBinding = objectField(*optPlan, "proposal_binding");
+            }
+        }
+        const std::string strKind = stringField(jsBinding, "recommendation_kind");
+        strProposalAction = strKind == "annotation" ? "annotation" : "recollection";
+    }
+    bool bRecollectionCancel = false;
+    if (strOperation == "plan-cancel") {
+        const std::string strPlanId = stringField(jsInput, "plan_id");
+        const auto optState = readPlanState(*m_meta, strProjectId, strPlanId);
+        if (optState) {
+            const uint64_t u64Current = jsonUnsignedField(*optState, "current_revision");
+            const auto optPlan = readPlanRevision(*m_meta, strProjectId, strPlanId, u64Current);
+            bRecollectionCancel = optPlan && optPlan->contains("proposal_ref");
+        }
+    }
     const int nSuccessStatus = (strOperation == "feedback-register" ||
                                 strOperation == "inventory-freeze" ||
                                 strOperation == "plan-create")
@@ -4896,7 +5958,16 @@ EngineResult DistributedEngine::activeLearningRequest(
     // 非类型化请求保持既有作用域键完全不变（含 plan-record 不带资源的旧键）；类型化
     // 结果使用独立键族，并以 plan_id 作为资源作用域，避免旧 cv14 键命中新 op 的重放。
     std::string strScopedKey;
-    if (bRecheckWrite) {
+    if (bProposalWrite) {
+        // 固定提案有独立键族；既有 cv14 人工计划键、cv41 复采提案键与 cv43 待标注
+        // 提案键互不命中。复采族字符串保持历史逐字不变。
+        strScopedKey = scopeIdempotencyKey(
+            (strProposalAction == "annotation"
+                 ? std::string("active-learning-annotation-proposal:")
+                 : std::string("active-learning-proposal:")) +
+                strOperation,
+            strResource, strIdempotencyKey);
+    } else if (bRecheckWrite) {
         // 独立复核键族：旧 cv14/15 键绝不能命中新操作，反之亦然；以计划作为资源作用域。
         strScopedKey = scopeIdempotencyKey("active-learning-recheck:" + strOperation,
                                            stringField(jsInput, "plan_id"),
@@ -4929,6 +6000,197 @@ EngineResult DistributedEngine::activeLearningRequest(
             return result;
         }
     }
+    // 固定提案的 Leader 预检：严格重跑只读预览，捕获同一边界，验证提交分组摘要，
+    // 再把服务端派生绑定放进内部命令正文。重放已在上方返回，绝不会被新证据状态改写。
+    const auto fnMapProposalPreviewFailure = [](const EngineResult &preview) -> EngineResult {
+        if (preview.m_nStatus == 403) {
+            return activeLearningError(403, "forbidden", "固定提案预览需要训练交付权限");
+        }
+        if (preview.m_nStatus == 413) return preview;
+        if (preview.m_nStatus == 503) {
+            return activeLearningError(503, "database_unavailable",
+                                       "固定提案预览暂时不可用");
+        }
+        if (preview.m_nStatus == 404) {
+            return activeLearningError(404, "not_found", "固定提案引用的证据不存在");
+        }
+        if (preview.m_nStatus == 400 || preview.m_nStatus == 422) {
+            return activeLearningError(422, "invalid_evidence", "固定提案预览证据不合法");
+        }
+        return activeLearningError(409, "evidence_changed",
+                                   "固定提案预览已变化，请重新生成提案");
+    };
+    const auto fnProposalPreview = [&](const Json &jsProposalRef,
+                                       const std::string &strTask,
+                                       const std::string &strScene, uint64_t &u64Basis,
+                                       Json &jsPreviewBody,
+                                       Json &jsGroupOut) -> std::optional<EngineResult> {
+        Json jsPreviewRequest;
+        std::string strDigest;
+        if (!parseProposalRef(jsProposalRef, jsPreviewRequest, strDigest)) {
+            return activeLearningError(422, "invalid_evidence",
+                                       "固定提案引用不完整或格式无效");
+        }
+        if (m_raft == nullptr) {
+            return activeLearningError(503, "database_unavailable", "元数据不可读取");
+        }
+        const uint64_t u64Before = m_raft->appliedIndex();
+        if (u64Before != m_raft->commitIndex()) {
+            return activeLearningError(409, "evidence_changed",
+                                       "预览证据正在变更，请重试");
+        }
+        EngineResult preview =
+            activeLearningRequest(strProjectId, strUserId, strSessionDigest,
+                                  "recollection-preview", jsPreviewRequest, "");
+        if (preview.m_nStatus != 200) return fnMapProposalPreviewFailure(preview);
+        const uint64_t u64After = m_raft->appliedIndex();
+        if (u64Before != u64After || u64After != m_raft->commitIndex()) {
+            return activeLearningError(409, "evidence_changed",
+                                       "预览证据已变更，请重试");
+        }
+        const Json *pGroup = proposalPreviewGroup(preview.m_jsBody, strTask, strScene);
+        if (pGroup == nullptr) {
+            return activeLearningError(422, "invalid_evidence",
+                                       "固定提案摘要未命中计划任务×场景分组");
+        }
+        if (const auto optError =
+                validatePreviewProposalGroup(*pGroup, strDigest)) {
+            if (strOperation == "plan-confirm") {
+                return activeLearningError(409, "evidence_changed",
+                                           "固定提案已变化，请重新预览");
+            }
+            return toEngineResult(*optError, 200);
+        }
+        u64Basis = u64Before;
+        jsPreviewBody = preview.m_jsBody;
+        jsGroupOut = *pGroup;
+        return std::nullopt;
+    };
+    const auto fnResolveProposalGroup =
+        [&](std::string &strTask, std::string &strScene, uint64_t &u64Target,
+            uint64_t &u64Quota) -> std::optional<EngineResult> {
+        std::vector<GroupRequest> vGroups;
+        if (jsInput.contains("groups")) {
+            if (const auto optError = parseGroupRequests(jsInput["groups"], vGroups)) {
+                return toEngineResult(*optError, 200);
+            }
+        } else if (strOperation == "plan-revise") {
+            const std::string strPlanId = stringField(jsInput, "plan_id");
+            uint64_t u64Expected = 0;
+            if (!validOpaqueId(strPlanId) ||
+                !jsonUnsigned(jsInput.value("expected_revision", Json()), u64Expected) ||
+                u64Expected == 0) {
+                return activeLearningError(400, "invalid_request",
+                                           "plan_id/expected_revision 无效");
+            }
+            const auto optState = readPlanState(*m_meta, strProjectId, strPlanId);
+            if (!optState.has_value()) {
+                return activeLearningError(404, "not_found", "计划不存在");
+            }
+            uint64_t u64Base = 0;
+            const std::string strStatus = stringField(*optState, "status");
+            if (strStatus == "draft") {
+                u64Base = jsonUnsignedField(*optState, "current_revision");
+            } else if (strStatus == "confirmed") {
+                u64Base = jsonUnsignedField(*optState, "confirmed_revision");
+            }
+            if (u64Base == 0) {
+                return activeLearningError(409, "invalid_state",
+                                           "计划状态不允许承接固定提案");
+            }
+            const auto optPrior =
+                readPlanRevision(*m_meta, strProjectId, strPlanId, u64Base);
+            if (!optPrior.has_value()) {
+                return activeLearningError(404, "not_found", "当前计划版本不可读");
+            }
+            vGroups = groupRequestsFromPlan(*optPrior);
+        } else {
+            return activeLearningError(400, "invalid_request",
+                                       "固定提案计划必须提供 groups");
+        }
+        if (vGroups.size() != 1) {
+            return activeLearningError(422, "invalid_evidence",
+                                       "一个固定提案只能承接一个任务×场景分组");
+        }
+        strTask = vGroups.front().m_strTaskId;
+        strScene = vGroups.front().m_strSceneId;
+        u64Target = vGroups.front().m_u64RecollectionTarget;
+        u64Quota = vGroups.front().m_u64AnnotationQuota;
+        return std::nullopt;
+    };
+
+    if (bClientProposal) {
+        if (!workflowActorAllowed(strProjectId, strUserId, strSessionDigest,
+                                  "training.deliver", i64Now)) {
+            return activeLearningError(403, "forbidden",
+                                       "承接固定提案需要训练交付权限");
+        }
+        std::string strTask;
+        std::string strScene;
+        uint64_t u64Target = 0;
+        uint64_t u64Quota = 0;
+        if (const auto optFailure =
+                fnResolveProposalGroup(strTask, strScene, u64Target, u64Quota)) {
+            return *optFailure;
+        }
+        uint64_t u64Basis = 0;
+        Json jsPreviewBody;
+        Json jsGroup;
+        if (const auto optFailure = fnProposalPreview(
+                jsInput["proposal_ref"], strTask, strScene, u64Basis, jsPreviewBody,
+                jsGroup)) {
+            return *optFailure;
+        }
+        const Json jsCounts = objectField(jsGroup, "counts");
+        const uint64_t u64Suggested =
+            jsonUnsignedField(jsCounts, "suggested_new_qualified_count");
+        const uint64_t u64Pending =
+            jsonUnsignedField(jsCounts, "pending_annotation_sources");
+        const std::string strDecision = stringField(jsGroup, "decision");
+        // 服务端重跑预览决定的类别才是唯一依据；客户端分组只用于选择初始幂等族，
+        // 两者不一致时失败关闭，绝不让待标注请求落到复采 op（或反向）。
+        const std::string strResolvedAction =
+            strDecision == "annotate_existing" ? "annotation" : "recollection";
+        if (strResolvedAction != strProposalAction) {
+            return activeLearningError(422, "invalid_evidence",
+                                       "固定提案类别与请求额度不一致");
+        }
+        if (!commandVersionAcceptedForSubmission(
+                strResolvedAction == "annotation"
+                    ? cmd::kActiveLearningAnnotationProposalCommandVersion
+                    : cmd::kActiveLearningProposalCommandVersion)) {
+            return activeLearningError(
+                503, "cluster_version_too_old",
+                strResolvedAction == "annotation"
+                    ? "待标注提案承接要求全部成员支持命令版本 43"
+                    : "复采提案承接要求全部成员支持命令版本 41");
+        }
+        if (strDecision == "recollect_demo") {
+            if (u64Quota != 0 || u64Target == 0 || u64Target > u64Suggested) {
+                return activeLearningError(422, "invalid_evidence",
+                                           "复采目标不得超过固定提案建议数量",
+                                           {{"suggested_new_qualified_count",
+                                             u64Suggested},
+                                            {"recollection_target", u64Target},
+                                            {"annotation_quota", u64Quota}});
+            }
+        } else if (strDecision == "annotate_existing") {
+            if (u64Target != 0 || u64Quota == 0 || u64Quota > u64Pending) {
+                return activeLearningError(422, "invalid_evidence",
+                                           "待标注额度不得超过固定提案候选数量",
+                                           {{"pending_annotation_sources", u64Pending},
+                                            {"recollection_target", u64Target},
+                                            {"annotation_quota", u64Quota}});
+            }
+        } else {
+            return activeLearningError(422, "invalid_evidence",
+                                       "固定提案已不是可承接的建议");
+        }
+        jsCommandInput["proposal_binding"] =
+            proposalBindingFromGroup(jsPreviewBody, jsGroup, u64Target, u64Quota);
+        jsCommandInput["proposal_basis_index"] = u64Basis;
+    }
+
     if (strOperation == "recollection-recheck") {
         // Leader 预检：只按目标记录定位原交付，再从它保存的不可变固定 artifact 重新
         // 归一化证据。缺失、不可读、形状不符或守卫在当前元数据上已陈旧都返回 409，
@@ -5160,6 +6422,73 @@ EngineResult DistributedEngine::activeLearningRequest(
         if (!optPlan.has_value()) {
             return activeLearningError(404, "not_found", "计划版本不存在");
         }
+        for (const Json &jsGroup : optPlan->value("groups", Json::array())) {
+            if (jsonUnsignedField(jsGroup, "recollection_target") > 0) {
+                bRecollectionConfirmCv49 = true;
+                break;
+            }
+        }
+        // 固定提案确认：先按不可变 plan 中的原预览请求在同一个 apply 边界重跑，
+        // 摘要/绑定必须逐字段不变；之后才继续既有反馈/库存复核。
+        if (bProposalConfirm) {
+            const Json jsPlanProposalRef = objectField(*optPlan, "proposal_ref");
+            const Json jsPlanProposalBinding = objectField(*optPlan, "proposal_binding");
+            if (jsPlanProposalRef.empty() || jsPlanProposalBinding.empty()) {
+                return activeLearningError(409, "invalid_state",
+                                           "固定提案计划绑定不完整");
+            }
+            if (!workflowActorAllowed(strProjectId, strUserId, strSessionDigest,
+                                      "training.deliver", i64Now)) {
+                return activeLearningError(403, "forbidden",
+                                           "确认固定提案需要训练交付权限");
+            }
+            const std::string strTask = stringField(jsPlanProposalBinding, "task_id");
+            const std::string strScene = stringField(jsPlanProposalBinding, "scene_id");
+            const std::string strRecommendationKind =
+                stringField(jsPlanProposalBinding, "recommendation_kind").empty()
+                    ? std::string("recollection")
+                    : stringField(jsPlanProposalBinding, "recommendation_kind");
+            uint64_t u64Target = jsonUnsignedField(jsPlanProposalBinding,
+                                                   "recollection_target");
+            uint64_t u64Quota = jsonUnsignedField(jsPlanProposalBinding,
+                                                  "annotation_quota");
+            if (!validOpaqueId(strTask) || !validOpaqueId(strScene) ||
+                (strRecommendationKind != "recollection" &&
+                 strRecommendationKind != "annotation") ||
+                (strRecommendationKind == "recollection" && u64Target == 0) ||
+                (strRecommendationKind == "annotation" &&
+                 (u64Target != 0 || u64Quota == 0))) {
+                return activeLearningError(409, "invalid_state",
+                                           "固定提案计划缺少有效任务×场景目标");
+            }
+            if (!commandVersionAcceptedForSubmission(
+                    strRecommendationKind == "annotation"
+                        ? cmd::kActiveLearningAnnotationProposalCommandVersion
+                        : cmd::kActiveLearningProposalCommandVersion)) {
+                return activeLearningError(
+                    503, "cluster_version_too_old",
+                    strRecommendationKind == "annotation"
+                        ? "待标注提案确认要求全部成员支持命令版本 43"
+                        : "固定提案确认要求全部成员支持命令版本 41");
+            }
+            uint64_t u64Basis = 0;
+            Json jsPreviewBody;
+            Json jsGroup;
+            if (const auto optFailure =
+                    fnProposalPreview(jsPlanProposalRef, strTask, strScene, u64Basis,
+                                      jsPreviewBody, jsGroup)) {
+                return *optFailure;
+            }
+            const Json jsRecomputedBinding =
+                proposalBindingFromGroup(jsPreviewBody, jsGroup, u64Target, u64Quota);
+            if (canonicalJson(jsRecomputedBinding) !=
+                canonicalJson(jsPlanProposalBinding)) {
+                return activeLearningError(409, "evidence_changed",
+                                           "固定提案在草稿生成后已变化，请重新预览");
+            }
+            jsCommandInput["proposal_binding"] = jsPlanProposalBinding;
+            jsCommandInput["proposal_basis_index"] = u64Basis;
+        }
         Json jsRechecks = Json::array();
         const std::string strInventoryId = stringField(*optPlan, "inventory_id");
         const auto optInventory = loadInventory(*m_meta, strProjectId, strInventoryId);
@@ -5238,12 +6567,27 @@ EngineResult DistributedEngine::activeLearningRequest(
     const std::string strCreatedAt = nowRfc3339();
     std::string strCommandOp = cmd::kActiveLearningV1;
     uint64_t u64CommandVersion = cmd::kActiveLearningCommandVersion;
-    if (bRecheckWrite) {
+    if (bRecollectionCancel) {
+        strCommandOp = cmd::kActiveLearningRecollectionCancelV1;
+        u64CommandVersion = cmd::kRecollectionSettlementCommandVersion;
+    } else if (bProposalWrite) {
+        strCommandOp = strProposalAction == "annotation"
+                           ? cmd::kActiveLearningAnnotationProposalV1
+                           : cmd::kActiveLearningProposalV1;
+        u64CommandVersion =
+            strProposalAction == "annotation"
+                ? cmd::kActiveLearningAnnotationProposalCommandVersion
+                : cmd::kActiveLearningProposalCommandVersion;
+    } else if (bRecheckWrite) {
         strCommandOp = cmd::kActiveLearningRecollectionRecheckV1;
         u64CommandVersion = cmd::kActiveLearningRecollectionRecheckCommandVersion;
     } else if (bTypedResultWrite) {
         strCommandOp = cmd::kActiveLearningTypedResultV1;
         u64CommandVersion = cmd::kActiveLearningTypedResultCommandVersion;
+    }
+    if (strOperation == "plan-confirm" && bRecollectionConfirmCv49 &&
+        commandVersionAcceptedForSubmission(cmd::kRecollectionStrictCloseCommandVersion)) {
+        u64CommandVersion = cmd::kRecollectionStrictCloseCommandVersion;
     }
     Json jsCmd = {{"op", strCommandOp},
                   {"cv", u64CommandVersion},

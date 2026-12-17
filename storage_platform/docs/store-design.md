@@ -56,7 +56,7 @@ ChunkRecord；手动迁移逐块推进 placement_epoch（§6.3）。`committed` 
 | `task/<task_id>` | tasks | 修复任务；可续传 ID 为 `repair/<chunk>/<generation>/<target_node>`，旧协议 ID 保留 |
 | `idempotency/<tenant>/<key>` | idempotency | ResultRecord |
 | `pg/<pg_id>` | placement | **目标，未实现**：当前不写入，PG 副本列表即时派生（§11） |
-| `state/placement_v1` | placement | `epoch/state/nodes/target_nodes/cursor/processed/admin_op_id/last_apply_index`，手动迁移进度 |
+| `state/placement_v1` | placement | `epoch/state/nodes/target_nodes/cursor/processed/admin_op_id/last_apply_index`，手动迁移进度；自动 Placement 额外持久化 `auto/auto_attempt_id/auto_conf_index/auto_sample_digest/auto_budget_bytes_per_sec/auto_effective_bandwidth_bytes_per_sec/prior_state/prior_nodes` |
 | `retire/<epoch>/<chunk_id>` | placement | `{epoch,chunk_id,generation,remaining}`，切换后旧副本的专用退休授权 |
 
 ObjectRecord 保存租户、大小、块数、版本、状态、创建时间和提交索引。ChunkRecord 保存长度、SHA-256、PG、期望副本、实际副本、generation、placement_epoch 和状态；旧记录缺 placement_epoch 时按 0 解码。
@@ -376,11 +376,40 @@ RUNNING 暂停块登记，旧 epoch 在途 put_chunk 由 apply 拒绝；元数�
 最高已应用命令水位达到5后，成员变更还须确认目标中所有voter/learner可达并支持cv≥5；
 沿用既有 `state/max_command_version` 的快照水位，不另设协议开关。
 
-这是节点集合持久化加逐块 CAS 的有写暂停方案；4096 PG 的 pg/ 物化、无写暂停迁移和
-自动重平衡仍未实施，不能把待评审的 Placement 草案全部视为已交付。
+这是节点集合持久化加逐块 CAS 的有写暂停方案；4096 PG 的 pg/ 物化与无写暂停迁移仍未实施。
 
-**升级与回滚**：最高命令版本升到 5；迁移、退休、修复 v2/control 都是 cv=5，要求全部
-voter 与 learner 明确报告支持；cv≤4 保持既有门控。先升级全部节点，再发新命令。
+**自动 Placement（P3，cv44）**：默认关闭（`PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC=0`）。
+开启后，Leader 在 `IDLE`/`COMPLETE` 时通过 Membership 扩展字段逐个采集**全部已提交
+voter** 的容量（响应方自报 node_id、available、capacity、valid；Leader 用单调时钟盖章）。
+目标集合是当前已用比例**严格 <80%** 的 voter（`used=capacity-available`），按节点 ID
+升序；CPU 不是放置判据。缺样本、身份不符、采样阶段 >5s、容量为 0、available>capacity、
+目标文件系统身份缺失/重复（共用同一物理文件系统）、扫描错误/溢出/超过安全块数上限一律
+fail-closed。
+
+自动尝试使用独立 op/版本 `placement_auto_begin` / `placement_auto_start` /
+`placement_auto_abort`（cv44），命令携带发起 Leader 的 `leader_term`/`leader_epoch` 及
+单调 `plan_seq`。begin 持久化由**命令冻结**的源节点（不得写入本机 CLUSTER_NODES 默认值）、
+prior 状态/节点并进入 `PLANNING`（权威写暂停，put_chunk/put_chunk_v3 在 preflight 与
+apply 都拒绝）；abort 后 `plan_seq` 继续作为围栏，迟到的重复 begin 不能重开同一计划。
+Leader 在 PLANNING 下先用持久化目标集合完整扫描 committed 块，然后重新采样、要求目标集合
+不变、并复核 term/leader_epoch/配置未变；worker 会重写每个目标副本，因此投影按
+`Placement::groupForPg` 对每个目标计入一次块长（缺失=新增，已存在=临时覆盖峰值），不把
+已记录副本当成免费，再校验投影仍严格 <80% 且可用/容量 ≥ `MIN_FREE_RATIO`。start 持久化
+post-scan 样本摘要；生效带宽必须 >0 且不超过 30% 预算（预算 1–3 的 floor=0 不得启动或
+退化为不限速）。扫描期间删除只会减少投影；不冻结删除。自动复制按最多一秒额度分段等待，
+每段复核运行状态与当前 Leader 任期，完成后再复核一次，避免低带宽下停机/换主后继续复制。
+自动迁移复用既有迁移/退休 worker，但使用独立限速器；手动迁移继续使用修复限速器。换
+Leader/重启时以**冻结计划预算**和**当前 Leader 的非零修复上限**重算本地 cap
+（floor(预算*30%)，再与当前 repair cap 取 min），不沿用前任 repair 派生出的更严格值；
+持久化 effective cap 仅作为计划证据并继续由 apply 校验。自动复制按最多一秒额度分段
+等待，每段复核运行状态与当前任期，完成后写文件前再复核一次。abort 的提交版本门控只在
+**已持久化 CV44 计划 + 水位>=44** 时允许未知能力的已提交成员按已证明支持计票，以保证
+多数派能清除写暂停；显式低版本报告仍拒绝，begin/start 不放宽。`sp_host_cpu_busy_ratio`
+持续 5 分钟严格高于 70% 发出告警，不作为放置决策输入。
+
+**升级与回滚**：手动 Placement 引入时最高命令版本升到 5（历史；当前二进制最高版本见
+`include/engine/command.h`，P3 自动 Placement 为 cv44）；迁移、退休、修复 v2/control 都是
+cv=5，要求全部 voter 与 learner 明确报告支持；cv≤4 保持既有门控。先升级全部节点，再发新命令。
 普通业务仍按各 op 最低 cv 编码，新增 placement_epoch 是附加字段。任何 cv=5 已应用后
 禁止旧二进制原地回滚，须恢复升级前整集群冷备份。快照按既有六 CF 保存进度与任务。
 
@@ -481,10 +510,14 @@ SHA（小 Range 不再被放大成整块读+哈希），文件身份变化、过
 
 **现状**：
 
-- 仅修复路径有令牌桶限速（`RateLimiter`，`REPAIR_BANDWIDTH_BYTES_PER_SEC`，默认 0=不限速，
-  上限 2^50）。Raft 日志、compaction、前台 IO 均无限速；没有每 PG 并发上限；没有 CPU/带宽
-  占比控制。前台并发只受 `CONNECTION_LIMIT`、`UPLOAD_CONCURRENCY`、`DOWNLOAD_CONCURRENCY`
+- 修复路径使用令牌桶限速（`RateLimiter`，`REPAIR_BANDWIDTH_BYTES_PER_SEC`，默认 0=不限速，
+  上限 2^50）。P3 自动 Placement 使用独立令牌桶，速率由 `PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC`
+  按 floor(30%) 推导；两者互不覆盖。Raft 日志、compaction、前台 IO 均无限速；没有每 PG
+  并发上限；主机 CPU 70% 阈值只用于告警，不控制资源占比。
+  前台并发只受 `CONNECTION_LIMIT`、`UPLOAD_CONCURRENCY`、`DOWNLOAD_CONCURRENCY`
   等接入层配置约束。
+- 自动 Placement 的“已用 <80%”只是**选节点**的容量门槛，不是全局磁盘水位；释放后仍由
+  `MIN_FREE_RATIO` 拒写线兜底。
 - “磁盘空间 80%”与现有水位的关系：80% 使用率等价于空闲 20%，比 `WARN_FREE_RATIO`
   （默认 0.15，即使用率 85%）与 `MIN_FREE_RATIO`（默认 0.10，即使用率 90%）都更严，
   **三者尚未统一**。当前真正生效的只有 `MIN_FREE_RATIO`（拒写线，§10）；`WARN_FREE_RATIO`

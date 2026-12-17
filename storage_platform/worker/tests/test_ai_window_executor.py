@@ -1201,6 +1201,49 @@ def test_prepared_annotation_prompt_path_success_exact_media_and_digest():
     assert lst_content[1]["detail"] == "low"
 
 
+def test_prepared_annotation_prompt_path_without_approved_labels():
+    """激活未批准任何预设标签：schema 不含 label_id，note-only 结果可通过。"""
+    profile, prepared, js_context = _annotation_prompt_setup(allowed_labels={})
+    js_model = copy.deepcopy(_fixture_json("model-annotation.json"))
+    js_model["limitations"] = list(js_context.get("gaps", []))
+    js_model["items"][0].pop("label_id", None)
+    outcome, _begin, send = _prepare_call(
+        profile, prepared, _wire_from_model(js_model))
+
+    assert outcome.success is True
+    assert outcome.result == js_model
+    js_wire = json.loads(send.calls[0][1])
+    js_item_props = js_wire["text"]["format"]["schema"]["properties"]["items"] \
+        ["items"]["properties"]
+    assert "label_id" not in js_item_props
+    assert "note" in js_item_props
+
+
+def test_prepared_annotation_without_labels_rejects_label_id():
+    """空白名单下模型仍给出 label_id：按稳定标签错误码拒绝该结果。"""
+    profile, prepared, js_context = _annotation_prompt_setup(allowed_labels={})
+    js_model = copy.deepcopy(_fixture_json("model-annotation.json"))
+    js_model["limitations"] = list(js_context.get("gaps", []))
+    outcome, _begin, _send = _prepare_call(
+        profile, prepared, _wire_from_model(js_model))
+
+    assert outcome.success is False
+    assert outcome.code == "ai_result_label"
+    assert outcome.result is None
+
+
+def test_prepared_annotation_all_empty_kind_sets_are_allowed():
+    """两类集合都为空（interval/point 均为空）同样视为无预设标签。"""
+    profile, prepared, js_context = _annotation_prompt_setup(
+        allowed_labels={"interval": (), "point": ()})
+    js_model = copy.deepcopy(_fixture_json("model-annotation.json"))
+    js_model["limitations"] = list(js_context.get("gaps", []))
+    js_model["items"][0].pop("label_id", None)
+    outcome, _begin, _send = _prepare_call(
+        profile, prepared, _wire_from_model(js_model))
+    assert outcome.success is True
+
+
 def test_prepared_annotation_two_evidence_binds_each_media_once_in_order():
     """frame+signal 严格按 bundle.evidence 顺序绑定，不混用裸序列。"""
     profile, prepared, js_context, str_frame_id, str_signal_id = \

@@ -11,7 +11,8 @@
  *     与允许的输入缺口全部由调用方冻结。
  *   - 只校验已经解析好的结果 JSON：envelope/items 闭键、身份精确匹配、时间安全整数与
  *     窗口边界、标签按 kind、arm 白名单、证据闭包与计数、QC event 精确覆盖一次、状态
- *     相关证据规则、文本 UTF-8 码点长度、置信度有限区间。空标注 items 是合法成功。
+ *     相关证据规则、文本 UTF-8 码点长度、置信度有限区间。空标注 items 与空标签白名单
+ *     都是合法成功；未携带 `label_id` 的标注项必须由非空 `note` 承载 clip 标签文本。
  *   - 不读取原始 result 包、不信任 Worker 自建锚点、不生成 suggestion/finding ID，不做
  *     GC/上传/路由/发布，也不修改传入结果。服务端仍需在 apply 阶段独立复核租约、引用
  *     闭包、事务与可用性。
@@ -43,6 +44,13 @@ inline constexpr std::size_t kAiResultMaxTextChars = 2048;
 inline constexpr std::size_t kAiResultMaxConclusionChars = 512;
 /** @brief QC recommendation 上限（Unicode 码点）。 */
 inline constexpr std::size_t kAiResultMaxRecommendationChars = 512;
+/**
+ * @brief 标注候选 `note` 的 UTF-8 字节上限。
+ *
+ * 与标注事件校验使用的 `ANNOTATION_MAX_NOTE_BYTES` 默认值（512）一致。纯校验器使用固定
+ * 缺省上界，避免把节点本地配置带入可复制的校验结果；测试可经 `m_nMaxNoteBytes` 调小。
+ */
+inline constexpr std::size_t kAiResultMaxNoteBytes = 512;
 /** @brief object_id 模式上限（ASCII 字符）。 */
 inline constexpr std::size_t kAiResultMaxObjectIdChars = 64;
 /** @brief 物化证据清单上限（与 worker `k_max_evidence_manifest_items` 一致）。 */
@@ -129,6 +137,8 @@ struct AiResultFrozenContext {
     // 标注 v1。
     std::vector<AiResultLabel> m_vLabels;
     std::vector<std::string> m_vAllowedArms;
+    /// 标注候选 `note` 的 UTF-8 字节上限；缺省与 `ANNOTATION_MAX_NOTE_BYTES` 默认值一致。
+    std::size_t m_nMaxNoteBytes = kAiResultMaxNoteBytes;
 
     // QC_SEGMENT_REVIEW v2。
     std::vector<std::string> m_vExpectedEventIds;
@@ -154,7 +164,8 @@ struct AiResultEvidenceProjection {
 struct AiResultItemProjection {
     std::size_t m_nSourceIndex = 0;
     std::string m_strKind;     ///< 标注 kind；QC 为空
-    std::string m_strLabelId;  ///< 标注标签；QC 为空
+    /// 标注标签；为空表示 clip 标签尚未提升为项目标签（由 note 承载标签文本）。QC 为空。
+    std::string m_strLabelId;
     std::string m_strEventId;  ///< QC event；标注为空
     std::string m_strStatus;   ///< QC status；标注为空
     std::optional<std::uint64_t> m_optStartUs;
@@ -162,6 +173,8 @@ struct AiResultItemProjection {
     std::optional<std::string> m_strArm;
     std::optional<std::string> m_strObjectId;
     std::optional<std::string> m_strRationale;
+    /// 标注候选自由文本备注；缺省表示结果未提供（导入时写成空 note）。
+    std::optional<std::string> m_strNote;
     std::optional<std::string> m_strConclusion;
     std::optional<std::string> m_strRecommendation;
     std::optional<double> m_optConfidence;

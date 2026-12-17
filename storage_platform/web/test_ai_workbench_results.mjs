@@ -258,6 +258,32 @@ console.log("草稿：严格校验失败整批");
   check(errLabel instanceof draft.AiDraftError && errLabel.code === "malformed_event",
     "非当前 active 标签使整批失败");
 
+  // 无项目标签的候选：片段标签由 note 承载；空 note 仍被拒绝。
+  const noLabel = mkCandidate(kAiB, { label_id: undefined, label_name: undefined,
+    note: "把杯子放到盒子里" });
+  const timelineNoLabel = draft.buildAiDraftTimeline({
+    task_id: "task-1",
+    candidates: [noLabel],
+    provenance: [mkProvenance(kAiB)],
+    labels: kLabels,
+    duration_us: 10000,
+  });
+  const noLabelEvent = timelineNoLabel.events.find((event) => event.event_id === kAiB);
+  check(noLabelEvent !== undefined && noLabelEvent.label_id === undefined &&
+    noLabelEvent.note === "把杯子放到盒子里",
+    "没有 label_id 的候选可渲染，片段标签保留在 note");
+
+  const noLabelNoNote = mkCandidate(kAiB, { label_id: undefined, note: undefined });
+  const errNoNote = catchError(() => draft.buildAiDraftTimeline({
+    task_id: "task-1",
+    candidates: [noLabelNoNote],
+    provenance: [mkProvenance(kAiB)],
+    labels: kLabels,
+    duration_us: 10000,
+  }));
+  check(errNoNote instanceof draft.AiDraftError && errNoNote.code === "malformed_event",
+    "没有 label_id 且没有 note 的候选被拒绝");
+
   const badTime = mkCandidate(kAiB, { start_us: 200, end_us: 100 });
   const errTime = catchError(() => draft.buildAiDraftTimeline({
     task_id: "task-1",

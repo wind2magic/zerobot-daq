@@ -193,6 +193,11 @@ void testAnnotationAccepts() {
     check(result.m_jsNormalized == jsResult, "annotation normalized equals input");
     check(jsResult == jsBefore, "annotation result immutable");
     check(result.m_strDigest == kAnnotationDigest, "annotation cross-language digest");
+    // 无 note 的旧结果必须保持原规范化形状：不补 note 键，摘要与改动前一致。
+    check(!result.m_jsNormalized["items"][0].contains("note"),
+          "annotation without note keeps legacy normalized shape");
+    check(result.m_strCanonicalJson.find("\"note\"") == std::string::npos,
+          "annotation without note keeps legacy canonical bytes");
     check(result.m_strCanonicalJson.find("\"episode_id\":\"0\"") != std::string::npos,
           "annotation canonical JSON is compact");
     check(result.m_vItems.size() == 1, "annotation projection item count");
@@ -400,6 +405,169 @@ void testAnnotationRejects() {
                   "annotation total evidence refs over context cap");
 }
 
+void testAnnotationNote() {
+    const AiResultFrozenContext context = makeContext(AiResultTaskKind::kAnnotationV1);
+
+    // 带 note 合法：规范化结果与结构化投影都携带原文，摘要覆盖文本。
+    Json jsWithNote = makeAnnotationResult();
+    jsWithNote["items"][0]["note"] = "夹具备注";
+    const AiResultValidation withNote = validateAiResult(jsWithNote, context);
+    check(withNote.m_eStatus == AiResultStatus::kOk, "annotation note accepted");
+    check(withNote.m_jsNormalized["items"][0].value("note", std::string()) == "夹具备注",
+          "annotation note normalized");
+    check(withNote.m_vItems.size() == 1 && withNote.m_vItems[0].m_strNote.has_value() &&
+              *withNote.m_vItems[0].m_strNote == "夹具备注",
+          "annotation note projection");
+    check(withNote.m_strDigest != kAnnotationDigest, "annotation note changes digest");
+    check(withNote.m_strCanonicalJson.find("\"note\":\"夹具备注\"") != std::string::npos,
+          "annotation note appears in canonical JSON");
+
+    // 空 note 合法（键存在且为字符串），与缺省在摘要上不同。
+    Json jsEmptyNote = makeAnnotationResult();
+    jsEmptyNote["items"][0]["note"] = "";
+    const AiResultValidation emptyNote = validateAiResult(jsEmptyNote, context);
+    check(emptyNote.m_eStatus == AiResultStatus::kOk &&
+              emptyNote.m_jsNormalized["items"][0].contains("note") &&
+              emptyNote.m_jsNormalized["items"][0].value("note", std::string("x")).empty(),
+          "annotation empty note accepted and kept");
+    check(emptyNote.m_strDigest != kAnnotationDigest,
+          "annotation empty note changes digest");
+
+    // 错误类型：null/数字/布尔/对象都必须是稳定失败，不得静默当成空文本。
+    for (const Json &jsBadType :
+         {Json(nullptr), Json(7), Json(true), Json::object()}) {
+        Json jsResult = makeAnnotationResult();
+        jsResult["items"][0]["note"] = jsBadType;
+        checkRejected(jsResult, context, AiResultStatus::kInvalidResult,
+                      "annotation note wrong type");
+    }
+
+    Json jsInvalidUtf8 = makeAnnotationResult();
+    std::string strInvalidUtf8;
+    strInvalidUtf8.push_back(static_cast<char>(0xC0));
+    strInvalidUtf8.push_back(static_cast<char>(0x80));
+    jsInvalidUtf8["items"][0]["note"] = strInvalidUtf8;
+    checkRejected(jsInvalidUtf8, context, AiResultStatus::kInvalidResult,
+                  "annotation note invalid UTF-8");
+
+    // 控制字符（换行/制表符等）与标注事件 note 校验一致：合法 UTF-8 文本允许存在。
+    const std::string strMultilineNote = "first line\nsecond\tline\r";
+    Json jsMultiline = makeAnnotationResult();
+    jsMultiline["items"][0]["note"] = strMultilineNote;
+    const AiResultValidation multiline = validateAiResult(jsMultiline, context);
+    check(multiline.m_eStatus == AiResultStatus::kOk &&
+              multiline.m_jsNormalized["items"][0].value("note", std::string()) ==
+                  strMultilineNote &&
+              multiline.m_vItems.size() == 1 &&
+              multiline.m_vItems[0].m_strNote ==
+                  std::optional<std::string>{strMultilineNote},
+          "annotation note accepts newlines and tabs");
+
+    // 默认上限：恰好 512 字节通过，513 字节失败。
+    Json jsExact = makeAnnotationResult();
+    jsExact["items"][0]["note"] = textOf('x', kAiResultMaxNoteBytes);
+    check(validateAiResult(jsExact, context).m_eStatus == AiResultStatus::kOk,
+          "annotation note at default byte limit accepted");
+    Json jsOver = makeAnnotationResult();
+    jsOver["items"][0]["note"] = textOf('x', kAiResultMaxNoteBytes + 1);
+    checkRejected(jsOver, context, AiResultStatus::kInvalidResult,
+                  "annotation note over default byte limit");
+
+    // 未知键仍被拒绝（无 note 的 8 键与有 note 的 9 键两种闭键长度）。
+    Json jsUnknown = makeAnnotationResult();
+    jsUnknown["items"][0]["extra"] = nullptr;
+    checkRejected(jsUnknown, context, AiResultStatus::kInvalidResult,
+                  "annotation item unknown key without note");
+    jsUnknown["items"][0]["note"] = "x";
+    checkRejected(jsUnknown, context, AiResultStatus::kInvalidResult,
+                  "annotation item unknown key with note");
+
+    // 多字节边界：上限按 UTF-8 字节计数，而不是字符计数。
+    AiResultFrozenContext tight = makeContext(AiResultTaskKind::kAnnotationV1);
+    tight.m_nMaxNoteBytes = 4;
+    Json jsThree = makeAnnotationResult();
+    jsThree["items"][0]["note"] = "你";  // 3 字节 / 1 字符
+    check(validateAiResult(jsThree, tight).m_eStatus == AiResultStatus::kOk,
+          "annotation note 3 UTF-8 bytes under limit");
+    Json jsFour = makeAnnotationResult();
+    jsFour["items"][0]["note"] = "你a";  // 4 字节 / 2 字符
+    check(validateAiResult(jsFour, tight).m_eStatus == AiResultStatus::kOk,
+          "annotation note 4 UTF-8 bytes at limit");
+    Json jsSix = makeAnnotationResult();
+    jsSix["items"][0]["note"] = "你好";  // 6 字节 / 2 字符：按字符会误放行
+    checkRejected(jsSix, tight, AiResultStatus::kInvalidResult,
+                  "annotation note multibyte over byte limit");
+    Json jsAsciiFour = makeAnnotationResult();
+    jsAsciiFour["items"][0]["note"] = "abcd";  // 4 字节 / 4 字符
+    check(validateAiResult(jsAsciiFour, tight).m_eStatus == AiResultStatus::kOk,
+          "annotation note 4 ASCII bytes at limit");
+    Json jsAsciiFive = makeAnnotationResult();
+    jsAsciiFive["items"][0]["note"] = "abcde";  // 5 字节
+    checkRejected(jsAsciiFive, tight, AiResultStatus::kInvalidResult,
+                  "annotation note 5 ASCII bytes over limit");
+}
+
+void testAnnotationUnpromotedLabel() {
+    const AiResultFrozenContext context = makeContext(AiResultTaskKind::kAnnotationV1);
+
+    // 仅非空 note：合法，clip 标签由 note 承载；规范化不写 label_id。
+    Json jsNoteOnly = makeAnnotationResult();
+    jsNoteOnly["items"][0].erase("label_id");
+    jsNoteOnly["items"][0]["note"] = "未提升标签";
+    const AiResultValidation noteOnly = validateAiResult(jsNoteOnly, context);
+    check(noteOnly.m_eStatus == AiResultStatus::kOk, "unpromoted label note-only accepted");
+    check(!noteOnly.m_jsNormalized["items"][0].contains("label_id") &&
+              noteOnly.m_jsNormalized["items"][0].value("note", std::string()) ==
+                  "未提升标签",
+          "unpromoted label note-only normalized shape");
+    check(noteOnly.m_vItems.size() == 1 &&
+              noteOnly.m_vItems[0].m_strLabelId.empty() &&
+              noteOnly.m_vItems[0].m_strNote ==
+                  std::optional<std::string>{"未提升标签"},
+          "unpromoted label note-only projection");
+    check(noteOnly.m_strCanonicalJson == canonicalJson(jsNoteOnly),
+          "unpromoted label note-only canonical bytes");
+
+    // 仅有 label_id、没有 note：旧结果仍合法，规范化字节与摘要保持不变。
+    Json jsLabelOnly = makeAnnotationResult();
+    const AiResultValidation labelOnly = validateAiResult(jsLabelOnly, context);
+    check(labelOnly.m_eStatus == AiResultStatus::kOk &&
+              labelOnly.m_strDigest == kAnnotationDigest,
+          "legacy label-only result keeps canonical digest");
+    check(labelOnly.m_strCanonicalJson == canonicalJson(jsLabelOnly),
+          "legacy label-only canonical bytes unchanged");
+
+    // 两者同时存在：旧结果规范化字节逐字不变。
+    Json jsBoth = makeAnnotationResult();
+    jsBoth["items"][0]["note"] = "带标签备注";
+    const AiResultValidation both = validateAiResult(jsBoth, context);
+    check(both.m_eStatus == AiResultStatus::kOk && both.m_jsNormalized == jsBoth &&
+              both.m_strCanonicalJson == canonicalJson(jsBoth),
+          "legacy label+note canonical bytes unchanged");
+
+    // 两者都没有：稳定拒绝。
+    Json jsNeither = makeAnnotationResult();
+    jsNeither["items"][0].erase("label_id");
+    checkRejected(jsNeither, context, AiResultStatus::kLabel,
+                  "annotation item needs label_id or note");
+
+    // 缺省 label_id 时空白 note 仍被拒绝。
+    for (const std::string &strBlank : {std::string(), std::string(" \t\n\r")}) {
+        Json jsBlank = makeAnnotationResult();
+        jsBlank["items"][0].erase("label_id");
+        jsBlank["items"][0]["note"] = strBlank;
+        checkRejected(jsBlank, context, AiResultStatus::kLabel,
+                      "annotation blank note without label_id rejected");
+    }
+
+    // 空标签白名单：note-only 成功。
+    AiResultFrozenContext emptyLabels = context;
+    emptyLabels.m_vLabels.clear();
+    const AiResultValidation emptyContext = validateAiResult(jsNoteOnly, emptyLabels);
+    check(emptyContext.m_eStatus == AiResultStatus::kOk,
+          "empty allowed-label set accepts note-only item");
+}
+
 void testQcAccepts() {
     const Json jsResult = makeQcReviewResult();
     const Json jsBefore = jsResult;
@@ -520,6 +688,12 @@ void testQcRejects() {
     checkRejected(jsResult, context, AiResultStatus::kInvalidResult,
                   "QC open item key");
 
+    // QC 任务不接受 note：与任意未知键一样拒绝，行为不因标注分支新增字段而改变。
+    jsResult = makeQcReviewResult();
+    jsResult["items"][0]["note"] = "caption";
+    checkRejected(jsResult, context, AiResultStatus::kInvalidResult,
+                  "QC note is an unknown key");
+
     Json jsOldQc = Json{
         {"schema_version", 1},
         {"task_kind", "QC_ADVISORY"},
@@ -581,10 +755,16 @@ void testContextRejects() {
     checkRejected(jsAnnotation, context, AiResultStatus::kInvalidContext,
                   "context evidence time outside window");
 
+    // 空标签白名单合法：note-only 候选仍成功；带 label_id 的候选被白名单拒绝。
     context = makeContext(AiResultTaskKind::kAnnotationV1);
     context.m_vLabels.clear();
-    checkRejected(jsAnnotation, context, AiResultStatus::kInvalidContext,
-                  "context empty labels");
+    Json jsNoteOnly = makeAnnotationResult();
+    jsNoteOnly["items"][0].erase("label_id");
+    jsNoteOnly["items"][0]["note"] = "未提升标签";
+    check(validateAiResult(jsNoteOnly, context).m_eStatus == AiResultStatus::kOk,
+          "context empty labels accepts note-only item");
+    checkRejected(jsAnnotation, context, AiResultStatus::kLabel,
+                  "context empty labels rejects label item");
 
     context = makeContext(AiResultTaskKind::kAnnotationV1);
     context.m_vLabels.push_back({kLabelInterval, "interval"});
@@ -661,6 +841,8 @@ int main() {
 
     runStage("testAnnotationAccepts", testAnnotationAccepts);
     runStage("testAnnotationRejects", testAnnotationRejects);
+    runStage("testAnnotationNote", testAnnotationNote);
+    runStage("testAnnotationUnpromotedLabel", testAnnotationUnpromotedLabel);
     runStage("testQcAccepts", testQcAccepts);
     runStage("testQcRejects", testQcRejects);
     runStage("testContextRejects", testContextRejects);

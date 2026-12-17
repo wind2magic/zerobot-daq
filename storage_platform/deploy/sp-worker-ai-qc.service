@@ -1,0 +1,68 @@
+# Resident AI QC dispatch worker (deployment sample).
+#
+# The Python service starts and stays idle when its dedicated token is absent;
+# it must not be gated by a ConditionPathExists on the credential.  The service
+# consumes explicit dispatch records from the shared spool only; it is not a
+# queue scanner and never uses --serve-qc or --task-id.
+#
+# /etc/sp/ai/qc.env is a non-secret configuration file that must define
+# SP_AI_PROJECT_ID and SP_AI_USER_ID.
+
+[Unit]
+Description=Storage Platform AI QC Dispatch Worker
+Documentation=file:/opt/storage-platform/worker/README.md
+After=storage-server.service
+PartOf=sp-workers.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sp-worker
+Group=sp-worker
+WorkingDirectory=/opt/storage-platform/worker
+EnvironmentFile=-/etc/sp/ai/qc.env
+Environment=PYTHONPATH=/opt/storage-platform/python:/opt/storage-platform/worker
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=sp-ai-qc sp-worker-ai-dispatch
+StateDirectoryMode=0700
+# Project/user IDs are non-secret scope, not credentials.  If the sample env
+# file is not provisioned, skip cleanly instead of running with empty IDs.
+ExecCondition=/usr/bin/test -n "${SP_AI_PROJECT_ID}"
+ExecCondition=/usr/bin/test -n "${SP_AI_USER_ID}"
+ExecStart=/opt/storage-platform/.venv/bin/python -m sp_worker.ai_dispatch \
+    --kind qc \
+    --spool-dir /var/lib/sp-worker-ai-dispatch \
+    --api-url http://127.0.0.1:8080 \
+    --project-id ${SP_AI_PROJECT_ID} \
+    --user-id ${SP_AI_USER_ID} \
+    --session-file /etc/sp/ai/qc.token \
+    --r4-key-file /etc/sp/ai/r4.key \
+    --data-dir /var/lib/sp-ai-qc
+Restart=on-failure
+RestartSec=5
+
+# Strict worker surface.  Do not add PrivateNetwork: dispatch reads the
+# loopback API and writes the shared spool.  The state directories are
+# writable; credentials remain read-only in /etc/sp/ai.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+CPUQuota=100%
+MemoryMax=4G
+TasksMax=256
+LimitNOFILE=8192
+
+[Install]
+WantedBy=sp-workers.target

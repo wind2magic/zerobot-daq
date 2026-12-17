@@ -41,11 +41,83 @@ enum class IngestSemantics {
     kConsistent,
 };
 
-/** @brief 项目功能开关与修订号；revision=0 表示尚未写入。 */
+/** @brief 全局功能开关、修订号与原子 outbox 激活标记；revision=0 表示尚未写入。 */
 struct FeatureState {
     bool m_bEnabled = false;
     uint64_t m_u64Revision = 0;
+    /**
+     * @brief 全局原子 outbox 激活标记（单调，只升不降）。
+     *
+     * 缺失或 false 表示旧语义；true 表示后续 CV45 生产者边界已激活。该标记不是项目级
+     * 开关：`lineage/feature` 是全局记录，项目能力读取只回显这一全局值。
+     */
+    bool m_bAtomicOutbox = false;
 };
+
+/**
+ * @brief 全局功能记录的严格读取结果。
+ *
+ * 与 `readFeature` 的兼容口径不同：这里必须把「键不存在」与「存在但损坏/不可读」分开。
+ * 缺键按旧语义默认 disabled/revision=0/atomic=false；损坏或不可读一律失败关闭，调用方
+ * 不得把它当成缺省关闭继续写入。
+ */
+enum class FeatureReadStatus {
+    kAbsent,   // 键不存在：旧语义默认值
+    kOk,       // 存在且形状严格合法
+    kCorrupt,  // 存在但读取失败/JSON 畸形/字段类型非法
+};
+
+/**
+ * @brief CV45 严格 marker/enabled 快照。
+ *
+ * 所有 native producer 与激活路径共用同一谓词，避免各自重复解码功能记录。
+ */
+struct AtomicOutboxGateState {
+    bool m_bMarker = false;
+    bool m_bEnabled = false;
+};
+
+/** @brief 对外可重试的 503 错误码：过期 producer 命中了已激活的 CV45 边界。 */
+inline constexpr char kAtomicOutboxRequiredCode[] = "lineage_atomic_outbox_required";
+
+/**
+ * @brief 严格读取全局 marker 并做 CV45 水位一致性检查。
+ *
+ * - 缺键按旧语义 marker=false/enabled=false；
+ * - 读取失败、JSON 畸形、字段类型非法：返回 false，strError 为原因（调用方
+ *   storage_failure，绝不当作缺省关闭）；
+ * - marker=true 且已应用水位 <45：自相矛盾，返回 false；
+ * - marker=false 且水位 >=45 合法（后续更高 CV 功能可能已应用）。
+ */
+bool readAtomicOutboxGate(MetaState &meta, AtomicOutboxGateState &state, std::string &strError);
+
+/** @brief 激活回执的严格读取结果；损坏与身份不匹配必须分开。 */
+enum class AtomicOutboxReceiptStatus {
+    kAbsent,
+    kOk,
+    kCorrupt,
+    kIdentityMismatch,
+};
+
+/** @brief 已校验的激活回执正文。 */
+struct AtomicOutboxReceipt {
+    Json m_jsResponse = Json::object();
+    uint64_t m_u64Revision = 0;
+    bool m_bEnabled = false;
+};
+
+/**
+ * @brief 严格读取 200 成功激活回执。
+ *
+ * - 缺键返回 kAbsent；原始字节不可解析、status≠200、字段类型异常、response 形状非法、
+ *   marker 非 true、revision 非正数、已编码的 tenant/key 与期望不匹配 → kCorrupt。
+ * - fingerprint 与期望不同返回 kIdentityMismatch（同一幂等键不同请求）。
+ * - 绝不修复或重写损坏回执；调用方按 storage_failure 失败关闭。
+ */
+AtomicOutboxReceiptStatus readAtomicOutboxReceipt(
+    MetaState &meta, const std::string &strTenant, const std::string &strKey,
+    const std::string &strExpectedFingerprint, uint64_t u64ExpectedRevision,
+    bool bExpectedEnabled, AtomicOutboxReceipt &receipt, std::string &strError);
 
 /** @brief 一次事实批次的结果；m_vStatuses 与输入记录一一对应。 */
 struct IngestOutcome {
@@ -102,17 +174,70 @@ class LineageStore {
 public:
     explicit LineageStore(MetaState &meta);
 
-    /** @brief 读全局功能开关；未写入时返回 disabled/revision=0。 */
+    /**
+     * @brief 读全局功能开关；未写入时返回 disabled/revision=0/atomic=false。
+     *
+     * 兼容口径（旧路径）：缺键与整体 JSON 畸形都按历史 disabled 缺省处理。
+     * `atomic_outbox` 存在时必须是布尔，否则返回 false；历史 cv11 记录没有该字段，
+     * 因此旧编码/回放语义不受影响。CV45 正确性关键路径必须用 `readFeatureStrict`
+     * 区分「缺键」与「损坏/不可读」。
+     */
     bool readFeature(FeatureState &state);
     /**
+     * @brief 在同一请求的只读快照上读全局功能开关；语义与 `readFeature` 相同。
+     *
+     * 缺键按历史默认值；JSON 畸形、字段类型非法或底层点读错误均返回 false，调用方不得
+     * 把读失败当成缺省关闭。供需要跨键一致视图的读路径使用。
+     */
+    bool readFeature(const MetaStateReadSnapshot &snapshot, FeatureState &state);
+    /**
      * @brief 条件更新功能开关（CAS）。
+     *
+     * 普通旧路径：读取口径与历史一致（缺键/整体 JSON 畸形按 disabled 缺省处理），
+     * `atomic_outbox` 一旦存在则严格按布尔解析并原样保留，普通开关写不会清除它。
      *
      * @param u64ExpectedRevision 0 表示首次创建；不匹配返回 false 且不写。
      */
     bool writeFeature(bool bEnabled, uint64_t u64ExpectedRevision, uint64_t &u64NewRevision);
 
+    /**
+     * @brief 严格读取全局功能记录：缺键按旧默认值；损坏/不可读失败关闭。
+     *
+     * - `kAbsent`：disabled/revision=0/atomic=false。
+     * - `kOk`：persisted `schema_version==1` 且字段严格合法；缺失 `atomic_outbox` 视为 false。
+     * - `kCorrupt`：读取失败、JSON 畸形、非对象、`schema_version` 非 1、字段类型非法，或
+     *   `atomic_outbox` 存在但非布尔。`strError` 给出原因，调用方不得当缺键继续。
+     *
+     * 仅供 CV45 正确性关键路径；普通旧路径继续用 `readFeature` 保持历史回放语义。
+     */
+    FeatureReadStatus readFeatureStrict(FeatureState &state, std::string &strError);
+
+    /**
+     * @brief 只构建功能记录写入，追加到调用方的单个 `vWrites`，不落盘。
+     *
+     * 调用方（后续 CV45 激活 apply）必须把幂等回执等也放入同一 `vWrites`，在激活命令的
+     * apply 作用域内只调用一次 `MetaState::applyBatch`（水位随 pending CV 同批追加）。
+     *
+     * 严格读取当前记录，缺键按 revision=0；精确 CAS（缺键只接受 0，禁 `UINT64_MAX`），
+     * 成功后新 revision=+1，`atomic_outbox` 为旧值 OR 本次请求（永不清除）。标记为 false
+     * 时编码与旧 cv11 写入器逐字节一致。失败不追加任何功能记录写入。
+     *
+     * @param stateOut 成功时的功能记录新状态。
+     */
+    bool buildFeatureWrite(bool bEnabled, bool bAtomicOutboxRequest,
+                           uint64_t u64ExpectedRevision,
+                           std::vector<MetaState::RawWrite> &vWrites, FeatureState &stateOut,
+                           std::string &strError);
+
     /** @brief 读项目登记水位；未初始化返回 0 与 true。 */
     bool readRegistrationSeq(const std::string &strProjectId, uint64_t &u64Seq);
+    /**
+     * @brief 在只读快照上读项目登记水位；未初始化返回 0 与 true。
+     *
+     * 点读错误或值不是合法十进制 uint64 时返回 false。
+     */
+    bool readRegistrationSeq(const MetaStateReadSnapshot &snapshot,
+                             const std::string &strProjectId, uint64_t &u64Seq);
 
     /**
      * @brief 原子登记一批已规范化的 native_fact。
@@ -245,6 +370,13 @@ public:
     std::optional<Json> readEdge(const std::string &strProjectId, const std::string &strRelationId);
     /** @brief 项目内全部事实（字典序），供证据检索与索引重建。 */
     bool listFacts(const std::string &strProjectId, std::vector<Json> &vFacts);
+    /**
+     * @brief 在只读快照上读项目内全部事实（字典序）；失败清空输出并返回 false。
+     *
+     * 键前缀扫描错误或任一事实不可解析都必须让调用方看到失败，不得退化成空事实集。
+     */
+    bool listFacts(const MetaStateReadSnapshot &snapshot, const std::string &strProjectId,
+                   std::vector<Json> &vFacts);
     /** @brief 项目内全部矛盾组（字典序）。 */
     bool listConflicts(const std::string &strProjectId, std::vector<Json> &vConflicts);
     /** @brief 点查矛盾组。 */
@@ -253,6 +385,13 @@ public:
     /** @brief 项目内全部实体/边（字典序），供查询快照组装。 */
     bool scanGraph(const std::string &strProjectId, std::vector<Json> &vEntities,
                    std::vector<Json> &vEdges);
+    /**
+     * @brief 在只读快照上读项目内全部实体/边（字典序）；失败清空输出并返回 false。
+     *
+     * 扫描错误或任一记录不可解析都必须显式失败，调用方不得把残缺图当成完整图。
+     */
+    bool scanGraph(const MetaStateReadSnapshot &snapshot, const std::string &strProjectId,
+                   std::vector<Json> &vEntities, std::vector<Json> &vEdges);
 
     /** @brief 键布局（测试与运维诊断复用；外部 ID 一律 encodeSegment）。 */
     static std::string featureKey();

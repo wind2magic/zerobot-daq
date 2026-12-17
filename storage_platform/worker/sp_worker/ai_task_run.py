@@ -63,8 +63,12 @@ from . import ai_worker_port as worker_port
 from .sandbox import _kill_process_group, _reap, cleaned_child_env
 
 # 试点硬边界：只允许 Episode 起点 0–5 秒内的单窗口。
+# 该常量保持不变；标注整集分支使用下方独立的 60 秒上限。
 k_pilot_window_start_us = 0
 k_pilot_window_end_us = 5_000_000
+# 标注整集分支：允许覆盖已授权的完整 Episode，但绝不超过 60 秒。
+# QC 短窗仍严格使用 5 秒试点边界，QC 扩展仍使用 20 秒边界。
+k_annotation_max_window_us = 60_000_000
 # 正式 CV36 整集 QC：显式扩展路径，窗口必须从 0 开始且不超过 20 秒。
 k_extended_window_end_us = 20_000_000
 # 三路同步整集 QC（claim v3）：[0,duration) <=20s，包含所有冻结 segment，
@@ -76,9 +80,14 @@ k_sync_max_output_tokens = 4096
 # 扩展窗口沿用 0.5s 采样；16s 窗口产生 32 帧，远低于 64 帧存储护栏。
 k_extended_max_output_frames = 40
 k_store_frame_guard = 64
+# 标注整集最多采样 64 帧；500ms 栅格会超限时按确定步长增大采样周期。
+# 短窗 QC 仍沿用 k_max_output_frames=10，QC 整集仍沿用 40。
+k_annotation_max_output_frames = 64
 # 正式整集 QC 的名义相机尾部容差：只允许小于等于 50ms 且不超过一个
 # 观测帧间隔的极小 metadata 尾部，且任何 segment 都不得触碰该尾部。
 k_camera_tail_max_us = 50_000
+# 标注整集的未采样尾部上限：取 50ms 与一个观测帧间隔的较小值。
+k_annotation_tail_max_us = 50_000
 
 # 与已成功实际试跑对齐：10 帧、480 长边、高质量 JPEG。
 # 窗口 [0,5s) 为 end-exclusive，5s 边界帧不会进入采样。
@@ -98,14 +107,15 @@ k_sync_materialize_budget_seconds = (
     k_decode_timeout_ms / 1000.0 + k_media_process_grace_seconds)
 k_err_media_process = "ai_task_run_media_process_failed"
 k_max_output_frames = 10
+# 短窗 QC 仍沿用 10 帧；标注整集使用 k_annotation_max_output_frames=64。
 # 2 MiB 请求硬上限；由 executor 的 shared prepared builder 与 profile 同时执行。
 k_max_request_bytes = 2 * 1024 * 1024
 
-# 生产冻结：与部署中的具名 R4 Chat profile 一致。标注保持首版 256 输出上限；
-# QC v2 允许同一冻结模型下的最多 4096 输出 token，但只复核窗口内至多 3 个
-# 完整既有 segment。窗口时长上限仍是 5 秒（起始时间可落在 Episode 任意位置）。
+# 生产冻结：与部署中的具名 R4 Chat profile 一致。标注整集允许最多 4096
+# 输出 token；QC v2 允许同一冻结模型下的最多 4096 输出 token，但只复核窗口内
+# 至多 3 个完整既有 segment。QC 短窗的 5 秒边界保持不变。
 k_production_model = "deepseek-v4.1-flash"
-k_production_annotation_max_output_tokens = 256
+k_production_annotation_max_output_tokens = 4096
 k_production_qc_max_output_tokens = 4096
 k_production_qc_max_segments = 3
 
@@ -347,7 +357,12 @@ def _validate_plan(plan: Any, *, production: bool = False) -> task_plan.Executio
         _fail(k_err_window)
     n_duration_us = plan.end_us - plan.start_us
     b_extended = production and _is_extended_qc_plan(plan)
-    if b_extended:
+    if plan.task_kind == task_plan.k_task_annotation:
+        # 标注整集分支：授权窗口可覆盖完整 Episode，但绝不超过 60 秒。
+        # 试点 5 秒常量与 QC 两条门禁都保持不变。
+        if n_duration_us > k_annotation_max_window_us:
+            _fail(k_err_window)
+    elif b_extended:
         # 正式整集 QC：必须从 Episode 起点 0 开始，且不超过 20 秒。
         if plan.start_us != 0 or n_duration_us > k_extended_window_end_us:
             _fail(k_err_window)
@@ -728,6 +743,67 @@ def _camera_duration_us(index_bytes: bytes,
     return n_duration_us
 
 
+def _last_frame_interval_us(index_bytes: bytes,
+                            plan: task_plan.ExecutionPlan) -> int:
+    """读取索引中最后一个观测帧间隔；缺失/非法时返回 0（由物料化 fail closed）。"""
+    js_episode = _episode_from_index(index_bytes, plan)
+    v_times = js_episode.get("frame_timestamps_us")
+    if not isinstance(v_times, list) or len(v_times) < 2:
+        return 0
+    n_prev = v_times[-2]
+    n_last = v_times[-1]
+    if not _is_safe_int(n_prev) or not _is_safe_int(n_last) or \
+            n_last <= n_prev:
+        return 0
+    return n_last - n_prev
+
+
+def _annotation_camera_tail_budget_us(
+    plan: task_plan.ExecutionPlan,
+    bundle: preview_bundle_lib.PreviewBundle,
+) -> int:
+    """标注整集允许的名义相机尾部：min(50ms, 一个观测帧间隔)，否则 0。
+
+    只授权一个很小的、未被任何帧证据覆盖的 metadata 尾部；实际尾部是否可接受
+    仍由 `ai_window_media` 用同一观测帧间隔复核，超出即 fail closed。
+    """
+    if plan.task_kind != task_plan.k_task_annotation:
+        return 0
+    n_camera_duration_us = _camera_duration_us(bundle.index_bytes, plan)
+    if n_camera_duration_us is None:
+        return 0
+    if plan.end_us - n_camera_duration_us <= 0:
+        return 0
+    n_interval_us = _last_frame_interval_us(bundle.index_bytes, plan)
+    if n_interval_us <= 0:
+        return 0
+    return min(k_annotation_tail_max_us, n_interval_us)
+
+
+def _annotation_unevidenced_tail_us(
+    plan: task_plan.ExecutionPlan,
+    bundle: preview_bundle_lib.PreviewBundle,
+) -> int:
+    """标注整集在授权窗口末尾实际存在的未采样 metadata 尾部长度。"""
+    if plan.task_kind != task_plan.k_task_annotation:
+        return 0
+    n_camera_duration_us = _camera_duration_us(bundle.index_bytes, plan)
+    if n_camera_duration_us is None:
+        return 0
+    n_tail_us = plan.end_us - n_camera_duration_us
+    return n_tail_us if n_tail_us > 0 else 0
+
+
+def _annotation_sample_period_us(n_duration_us: int) -> int:
+    """标注整集的确定性采样周期：500ms 超 64 帧时按需增大，保证帧数 <=64。"""
+    n_period_us = k_sample_period_us
+    if n_duration_us > k_annotation_max_output_frames * n_period_us:
+        n_period_us = (n_duration_us + k_annotation_max_output_frames - 1) \
+            // k_annotation_max_output_frames
+    return max(k_sample_period_us,
+               min(n_period_us, media.k_max_sample_period_us))
+
+
 def _nominal_camera_tail_us(plan: task_plan.ExecutionPlan,
                             bundle: preview_bundle_lib.PreviewBundle) -> int:
     """为正式整集 QC 计算允许的名义相机尾部；越界/segment 重叠即 fail closed。"""
@@ -1033,13 +1109,30 @@ def _run_isolated_media(method: str, request: Any, n_timeout_seconds: float,
 
 def _materialize_request(plan: task_plan.ExecutionPlan,
                          bundle: preview_bundle_lib.PreviewBundle,
-                         workspace: Path, *, production: bool = False
+                         workspace: Path, *, production: bool = False,
+                         sample_period_us: Optional[int] = None,
+                         max_image_edge: Optional[int] = None,
+                         jpeg_quality: Optional[int] = None,
                          ) -> media.MaterializeRequest:
-    """构造单路物料化请求：只用索引与目标相机两条目，源版本为预览源版本。"""
+    """构造单路物料化请求：只用索引与目标相机两条目，源版本为预览源版本。
+
+    标注整集分支使用独立的 64 帧上限与确定性采样周期，并允许一个由
+    `min(50ms, 一个观测帧间隔)` 界定的名义相机尾部；QC 两条路径保持原有规则。
+    可选的采样周期/编码参数只由确定性的请求体积回退提供，绝不改变授权窗口。
+    """
     b_extended = bool(production and _is_extended_qc_plan(plan))
-    n_max_frames = k_extended_max_output_frames if b_extended \
-        else k_max_output_frames
-    n_allow_tail_us = _nominal_camera_tail_us(plan, bundle) if b_extended else 0
+    if plan.task_kind == task_plan.k_task_annotation:
+        n_max_frames = k_annotation_max_output_frames
+        n_period_us = sample_period_us if sample_period_us is not None \
+            else _annotation_sample_period_us(plan.end_us - plan.start_us)
+        n_allow_tail_us = _annotation_camera_tail_budget_us(plan, bundle)
+    else:
+        n_max_frames = k_extended_max_output_frames if b_extended \
+            else k_max_output_frames
+        n_period_us = sample_period_us if sample_period_us is not None \
+            else k_sample_period_us
+        n_allow_tail_us = _nominal_camera_tail_us(plan, bundle) \
+            if b_extended else 0
     return media.MaterializeRequest(
         work_root=workspace,
         manifest_files=(_manifest_file(bundle.index_entry),
@@ -1048,9 +1141,10 @@ def _materialize_request(plan: task_plan.ExecutionPlan,
         camera_key=plan.camera.camera_key,
         window_start_us=plan.start_us,
         window_end_us=plan.end_us,
-        sample_period_us=k_sample_period_us,
-        max_image_edge=k_max_image_edge,
-        jpeg_quality=k_jpeg_quality,
+        sample_period_us=n_period_us,
+        max_image_edge=k_max_image_edge if max_image_edge is None
+        else max_image_edge,
+        jpeg_quality=k_jpeg_quality if jpeg_quality is None else jpeg_quality,
         task_id=plan.task_id,
         window_id=plan.window_id,
         source_package_id=plan.source.package_id,
@@ -1065,10 +1159,16 @@ def _materialize_request(plan: task_plan.ExecutionPlan,
 def _materialize(plan: task_plan.ExecutionPlan,
                  bundle: preview_bundle_lib.PreviewBundle,
                  workspace: Path,
-                 *, production: bool = False) -> media.MaterializeResult:
+                 *, production: bool = False,
+                 sample_period_us: Optional[int] = None,
+                 max_image_edge: Optional[int] = None,
+                 jpeg_quality: Optional[int] = None) -> media.MaterializeResult:
     """同进程物料化（离线单测/诊断用）；生产入口走 `_materialize_isolated`。"""
     result = media.materialize_preview_segment(
-        _materialize_request(plan, bundle, workspace, production=production))
+        _materialize_request(
+            plan, bundle, workspace, production=production,
+            sample_period_us=sample_period_us,
+            max_image_edge=max_image_edge, jpeg_quality=jpeg_quality))
     if len(result.frames) > k_store_frame_guard:
         _fail(k_err_capacity)
     return result
@@ -1076,10 +1176,16 @@ def _materialize(plan: task_plan.ExecutionPlan,
 
 def _materialize_isolated(plan: task_plan.ExecutionPlan,
                           bundle: preview_bundle_lib.PreviewBundle,
-                          workspace: Path, *, production: bool = False
+                          workspace: Path, *, production: bool = False,
+                          sample_period_us: Optional[int] = None,
+                          max_image_edge: Optional[int] = None,
+                          jpeg_quality: Optional[int] = None
                           ) -> media.MaterializeResult:
     """在受父进程硬截止控制的子进程中解码/编码单路窗口。"""
-    request = _materialize_request(plan, bundle, workspace, production=production)
+    request = _materialize_request(
+        plan, bundle, workspace, production=production,
+        sample_period_us=sample_period_us,
+        max_image_edge=max_image_edge, jpeg_quality=jpeg_quality)
     result = _run_isolated_media(
         "single", request, _media_child_timeout_seconds(request),
         opt_work_dir=workspace)
@@ -1271,7 +1377,10 @@ def run_sync_task_once(
         # 质量回退可重试，但解码预算只给一次：所有 attempt 共享同一个单调截止，
         # 下一轮只能用剩余时间；耗尽即失败关闭，不重新获得完整预算。
         tp_materialize_deadline = time.monotonic() + k_sync_materialize_budget_seconds
-        for n_edge, n_quality in _sync_materialize_settings():
+        v_attempts = _sync_materialize_settings()
+        n_level = 0
+        n_last_bytes = 0
+        for n_index, (n_edge, n_quality) in enumerate(v_attempts):
             n_budget = tp_materialize_deadline - time.monotonic()
             if n_budget <= 0.0:
                 raise media.AiWindowMediaError(
@@ -1286,8 +1395,9 @@ def run_sync_task_once(
                 frame.evidence_id: frame.sample_time_us
                 for frame in result.frames}
             built = task_window.build_sync_task_window(plan, result)
+            b_request = None
             try:
-                b_request = executor.build_prepared_request_body(
+                b_request = _build_request_for_capacity(
                     profile, built.prepared)
             except Exception as exc:
                 if getattr(exc, "code", None) in (
@@ -1296,12 +1406,24 @@ def run_sync_task_once(
                     # 编码后仍超过冻结的请求/Profile 上限：继续缩小图片，而不是
                     # 丢弃相机/segment/时间组。
                     built = None
-                    continue
-                _fail(k_err_sync_media)
-            if len(b_request) <= k_max_request_bytes:
-                break
-            built = None
+                else:
+                    _fail(k_err_sync_media)
+            if b_request is not None:
+                n_last_bytes = len(b_request)
+                if n_last_bytes <= k_max_request_bytes:
+                    built = _with_fallback_level(built, n_level)
+                    break
+                built = None
+            if n_index + 1 < len(v_attempts):
+                for str_token in _fallback_step_tokens(
+                        (0, n_edge, n_quality),
+                        (0, v_attempts[n_index + 1][0],
+                         v_attempts[n_index + 1][1])):
+                    executor.log_request_fallback_step(
+                        n_last_bytes, str_token)
+                    n_level += 1
         if built is None or result is None:
+            executor.log_request_final(n_last_bytes, n_level)
             _fail(k_err_sync_capacity)
 
         outcome, receipt = worker_port.execute_prepared_sync_window_with_receipt(
@@ -1344,6 +1466,124 @@ def run_sync_task_once(
             evidence_times_us=evidence_times_us)
 
 
+def _annotation_materialize_settings() -> tuple[tuple[int, int], ...]:
+    """标注请求体积回退的确定性编码阶梯：只缩图/降 JPEG，不改采样时间。"""
+    return (
+        (480, 84),
+        (448, 82),
+        (416, 80),
+        (384, 78),
+        (352, 76),
+        (320, 72),
+        (288, 68),
+        (256, 64),
+        (240, 60),
+        (224, 56),
+        (224, 52),
+        (224, 50),
+    )
+
+
+def _annotation_sample_period_ladder(n_base_period_us: int) -> tuple[int, ...]:
+    """编码阶梯仍超限时，确定性地按 2 倍增大采样周期，直到模块硬上限。"""
+    v_out = [int(n_base_period_us)]
+    while v_out[-1] < media.k_max_sample_period_us:
+        n_next = min(media.k_max_sample_period_us, v_out[-1] * 2)
+        if n_next <= v_out[-1]:
+            break
+        v_out.append(n_next)
+    return tuple(v_out)
+
+
+def _build_request_for_capacity(
+    profile: executor.FrozenPromptProfile,
+    prepared: executor.PreparedPromptWindow,
+) -> bytes:
+    """只做一次序列化：宽上限取得真实字节，再由调用方按冻结上限判定。"""
+    permissive = replace(
+        profile, max_payload_bytes=protocol.k_max_payload_bytes)
+    return executor.build_prepared_request_body(permissive, prepared)
+
+
+def _with_fallback_level(built: Any, n_level: int) -> Any:
+    """把已应用的确定性回退步数写到 prepared 上，供值无关日志读取。"""
+    if n_level <= 0:
+        return built
+    return replace(built, prepared=replace(
+        built.prepared, fallback_level=n_level))
+
+
+def _fallback_step_tokens(
+    prev: tuple[int, int, int],
+    nxt: tuple[int, int, int],
+) -> tuple[str, ...]:
+    """返回一次 ladder 迁移中实际被降低的维度 token；周期变化优先。"""
+    if nxt[0] != prev[0]:
+        return ("sample_period",)
+    v_tokens: List[str] = []
+    if nxt[1] < prev[1]:
+        v_tokens.append("image_size")
+    if nxt[2] < prev[2]:
+        v_tokens.append("jpeg_quality")
+    return tuple(v_tokens) if v_tokens else ("resample",)
+
+
+def _materialize_annotation_with_fallback(
+    plan: task_plan.ExecutionPlan,
+    bundle: preview_bundle_lib.PreviewBundle,
+    workspace: Path,
+    profile: executor.FrozenPromptProfile,
+    *,
+    n_tail_us: int,
+    production: bool = False,
+) -> tuple[media.MaterializeResult, task_window.BuiltTaskWindow, bytes]:
+    """标注整集：先保采样时间缩图/降质，仍超 2 MiB 才增大采样周期。
+
+    任何一轮都使用确定性阶梯，绝不静默截断帧列表；全部尝试仍放不进冻结的
+    请求上限时，在 `begin-call` 之前用稳定 code `k_err_capacity` 失败关闭。
+    每次迁移只输出值无关的 `fallback_step` 行；成功时由 receipt builder 输出
+    唯一一行 finalized 日志，全部失败时在此输出最后一行并立即失败。
+    """
+    n_base_period_us = _annotation_sample_period_us(
+        plan.end_us - plan.start_us)
+    v_attempts = [
+        (n_period_us, n_edge, n_quality)
+        for n_period_us in _annotation_sample_period_ladder(n_base_period_us)
+        for n_edge, n_quality in _annotation_materialize_settings()
+    ]
+    n_level = 0
+    n_last_bytes = 0
+    for n_index, (n_period_us, n_edge, n_quality) in enumerate(v_attempts):
+        result = _materialize_isolated(
+            plan, bundle, workspace, production=production,
+            sample_period_us=n_period_us,
+            max_image_edge=n_edge, jpeg_quality=n_quality)
+        built = task_window.build_task_window(
+            plan, result, unevidenced_tail_us=n_tail_us)
+        b_request = None
+        try:
+            b_request = _build_request_for_capacity(profile, built.prepared)
+        except (prompts.AiPromptError,
+                protocol.ResponsesProtocolError) as exc:
+            if getattr(exc, "code", None) not in (
+                    protocol.k_err_capacity_exceeded,
+                    prompts.k_err_prompt_capacity):
+                _fail(k_err_capacity)
+        if b_request is not None:
+            n_last_bytes = len(b_request)
+            if n_last_bytes <= k_max_request_bytes:
+                return (result, _with_fallback_level(built, n_level),
+                        b_request)
+        if n_index + 1 < len(v_attempts):
+            for str_token in _fallback_step_tokens(
+                    (n_period_us, n_edge, n_quality),
+                    v_attempts[n_index + 1]):
+                executor.log_request_fallback_step(n_last_bytes, str_token)
+                n_level += 1
+    executor.log_request_final(n_last_bytes, n_level)
+    _fail(k_err_capacity)
+
+
 def run_task_once(
     *,
     plan: task_plan.ExecutionPlan,
@@ -1360,7 +1600,8 @@ def run_task_once(
     """对一个已验证计划执行唯一一次离线窗口；失败不重试、不补发。
 
     Args:
-        plan: 严格解析/复核后的冻结执行计划；生产窗口长度不超过 5 秒。
+        plan: 严格解析/复核后的冻结执行计划；标注整集最多 60 秒，QC 保持
+            原有 5 秒短窗/20 秒扩展边界。
         claim: 平台端口已领取的 fresh grant；本函数不会自行 claim。
         lease_token: 与 `claim.lease_digest` 对应的独立明文 token；不进入结果。
         port: 已绑定显式 program session scope 的 `AiWorkerPort`。
@@ -1394,12 +1635,20 @@ def run_task_once(
             _fail(k_err_invalid_input)
         profile = _profile(plan)
 
-        result = _materialize_isolated(
-            plan, bundle, path_root, production=production)
+        if plan.task_kind == task_plan.k_task_annotation:
+            # 标注整集：未采样尾部只用于 prompt 披露；授权窗口保持不变。
+            n_tail_us = _annotation_unevidenced_tail_us(plan, bundle)
+            result, built, _b_request = \
+                _materialize_annotation_with_fallback(
+                    plan, bundle, path_root, profile,
+                    n_tail_us=n_tail_us, production=production)
+        else:
+            result = _materialize_isolated(
+                plan, bundle, path_root, production=production)
+            built = task_window.build_task_window(plan, result)
         frame_count = len(result.frames)
         evidence_times_us = {
             frame.evidence_id: frame.source_time_us for frame in result.frames}
-        built = task_window.build_task_window(plan, result)
         outcome, receipt = worker_port.execute_prepared_window_with_receipt(
             port=port,
             profile=profile,
@@ -1458,6 +1707,9 @@ __all__ = [
     "SyncPreviewDownloadRequest",
     "SyncPreviewDownloader",
     "TaskRunResult",
+    "k_annotation_max_output_frames",
+    "k_annotation_max_window_us",
+    "k_annotation_tail_max_us",
     "k_camera_tail_max_us",
     "k_decode_timeout_ms",
     "k_err_camera_tail",

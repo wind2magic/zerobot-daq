@@ -30,8 +30,16 @@
 - 报告登记使用原文件的来源、模型身份、任务×场景、口径和指标；报告之间不聚合出统一得分。模型、名单、协议、映射等引用仍须逐项查验，缺失或独立测试不得支持 `weak`/`regressed`，不能变更 `dataset_role` 规避。人工 `not_evaluated` / `insufficient_evidence` 只建议补验证。
 - 库存文件须显式声明本次可覆盖范围、参考模型、实际候选名单与逐项来源，平台固定接受时间和登记水位，复核原始/派生项目和固定身份、任务/场景、同源、采集时间及质量／成功纯遥操依据。库存不是全项目或机器人本地数据全集。
 - 训练使用依赖固定的实际消费记录及参考检查点父链；快照成员不等于已用。不足以闭合时未命中为 `unknown`。隔离来源同时覆盖本项目当前批次/同源划分与固定外部评估成员名单；未解决同源别名或保护成员时阻止确定性选择。
-- 人工分组字段：`task_id`、`scene_id`、`assessment`（`kind`、`reason`；`regressed` 另需 `compare_to: {feedback_id, revision}`）、`priority_order`、非负整数 `annotation_quota`、非负整数 `recollection_target`。本次依据报告由 `feedback_refs` 固定；正标注额度要求报告固定成员名单与库存中一份受保护名单的完整引用一致。两类额度独立。系统生成 `batch_round_robin_v1` 名单、复用建议、各项排除原因和短缺；不放宽质量/隔离，不从缺口推算复采目标。草稿可修订并反复预览；确认时对固定证据和当前数据状态再校验。
+- 人工分组字段：`task_id`、`scene_id`、`assessment`（`kind`、`reason`；`regressed` 另需 `compare_to: {feedback_id, revision}`）、`priority_order`、非负整数 `annotation_quota`、非负整数 `recollection_target`。本次依据报告由 `feedback_refs` 固定；正标注额度要求报告固定成员名单与库存中一份受保护名单的完整引用一致。两类额度独立。系统生成 `batch_round_robin_v1` 名单、复用建议、各项排除原因和短缺；不放宽质量/隔离，不从缺口推算复采目标。草稿可修订并反复预览；确认时对固定证据和当前数据状态再校验。分组仍拒绝 `condition_id`、`condition_ref`、`condition_target`；当前额度范围只到 `task_id`×`scene_id`。
 - 交接/结果追加绑定确认版本、项目、操作者、时间和证据。执行方声明合格数不直接计作合格示范；不把上传、交接、提交、快照包含当成质量通过或实际训练使用。
+
+### 复采提案承接
+
+`plan-create` 和草稿修订可提交 `proposal_ref: {preview, proposal_digest}`。`preview` 是原四字段预览请求，摘要使用选中分组的 `groups[].proposal_digest`。服务端重跑预览决定类别：`recollect_demo` 走 cv41 复采提案，`annotate_existing` 走 cv43 待标注提案；客户端不能自选，类别与额度不符按 `invalid_evidence` 拒绝。提案固定一个有正建议的薄弱分组，计划须匹配预览的库存与反馈版本，服务端将提案引用和派生的 `proposal_binding` 写入不可变计划正文。仅修改草稿时也须提交固定提案引用。
+
+创建、修订及确认提案需要 `data.manage` 和 `training.deliver`。确认时重算预览和固定依据，在同一状态机批次登记计划确认、提案承接和分组额度。同一项目的同一提案摘要仅承接一次。cv41 复采提案带 `instruction`、正 `recollection_target` 且 `annotation_quota` 为零，确认后建立 task×scene 采集承诺；只有已确认计划通过绑定正文摘要的 `plan_ref` 进入采集任务，确认采集任务才分配额度。cv43 待标注提案 `recollection_target` 为零、`annotation_quota` 为正且无 `instruction`，确认只按原计划流程预留精确候选，不创建采集任务或复采承诺，也不把文件发布视作标注完成；其后续仍走既有正式标注、质检/审核和训练准入状态机。复采交接和结果登记分别通过采集执行单与结项反馈。精确重放可返回首次提交结果。[训练回传与复采设计](active-learning-recollection-design.md)
+
+已确认的提案计划详情与导出返回 `recollection_work_items`：`status=available` 时给出绑定 `plan_ref` 的 `task_count`、`settled_task_count`、`unsettled_task_count`、`items`、`truncated`、`max_items`；`items` 最多 128 条，超出只截断明细并置 `truncated=true`，计数仍覆盖全部匹配任务。项目内扫描超过 4096 个任务、分页失败或任一记录损坏/引用不一致时返回 `status=unavailable` 和空 `items`，失败关闭，不得按零任务或已结清推断该计划范围。
 
 人工交接或回执（`kind=handover` / `receipt`）未附文件时，传 `handover: {work_type, recipient, manifest_sha256}`，其中 `work_type` 为 `annotation` 或 `recollection`，`manifest_sha256` 必须等于该确认版本的 `selection_digest`。其余结果记录需要固定 `artifact`，文件内的计划编号和修订号必须与请求绑定的确认版本一致。确认过的旧版被新版取代后，仍可针对旧版登记其实际交接结果，不改写旧版计划内容或重复分配工作。
 
@@ -52,6 +60,8 @@
 已入账但依据已变化、尚无匹配复核的条目计入未知，不宣称仍然有效；只要有未知，当前剩余目标为 `null`，
 历史差额另见 `historical_remaining_target`。详情与导出的 `remaining_target` 表示当前差额。
 
+复采数据首次纳入冻结快照时，新固定的批次和同源 split 会使此前的守卫过期。用原交付的 `record_seq` 重新核对即可确认它在当前划分下是否仍有效。
+
 若当前 QC/审核只是待处理（包括 `NEEDS_CONFIRMATION`、`RETURNED`、`QC_FAILED`）或无法读取，复核结果为 `unknown` 而不是失效；只有原固定证据重核一致且服务端
 权威质量状态明确进入 `QUARANTINED` 隔离/拒绝，才能记录 `invalid`。当前批次/同源 split 暂时不可读时也是 `unknown`，绝不将读取错误当作 `train` 或失效。原交付文件暂不可读、
 守卫冲突、计划版本不匹配或映射不唯一均不得据此销账。
@@ -64,3 +74,7 @@ voter 与 learner 支持所需命令且没有冲突的成员变更才放行相�
 不会回退到复采解析。预留的 cv12/13 不被启用，也不能用 `>=12`／`>=13` 推断已支持相应协议。
 apply 再核对项目权限、预期版本、引用及工作占用；业务冲突不写半条记录。确认、审计与工作占用同批落盘；
 apply 不重新解析外部文件或做 Blob I/O。水位到达新版本后，不得原地降级到不认识该版本的二进制。
+
+提案承接使用两个独立 op/能力：复采提案 `active_learning_proposal_v1`（cv=41）保持历史 8 字段绑定形状与重放语义，`recollection_proposal_enabled` 仅表示该 op 可用；待标注提案 `active_learning_annotation_proposal_v1`（cv=43）使用扩展绑定，`recollection_annotation_proposal_enabled` 仅表示 cv43 可用。两者都要求全部成员支持对应版本且无在途成员配置，不能用 `>=41` 或 `>=43` 互相推断。既有人工标注额度和采集命令语义不变。
+
+提案计划取消与采集结算使用 cv=42（`recollection_settlement_enabled`）。取消前该计划的全部绑定采集任务必须已结清：执行单安全结束（已报告完成或已确认取消）、待处理回流/交付已处置、每个合格批次已通过固定结项反馈入账（credited/receipted）并完成额度结算；仍有未结清任务或扫描不可读（项目内超过 4096 个任务也按不可读）返回 `recollection_conflict`。计划取消不代替执行方确认，也不修改已确认计划、提案承接记录或同源信用。若旧版本已先取消计划，已确认但未派单的采集任务仍可在升级后撤销并结算。待标注提案没有采集任务或复采承诺，取消不释放采集额度。

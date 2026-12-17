@@ -66,3 +66,50 @@ def test_a9_removed_node_reconnect_does_not_raise_term(tmp_path):
 def test_a15_membership_change_keeps_placement_bytes(tmp_path):
     """A15：成员变更前后全部 4096 个 PG 的 QueryPlacement 输出逐字节相同。"""
     _run_scenario(tmp_path, "a15")
+
+
+def test_follower_queued_membership_change_hands_off_to_new_leader(tmp_path):
+    """原节点重启成 Follower 后，离线入队的成员变更应跨 Leader 转交生效并清空队列。"""
+    import time
+
+    cl = smoke.Cluster(tmp_path / "handoff", sp_server.server_bin())
+    cl.bootstrap_all()
+    try:
+        cl.start_all()
+        assert cl.wait_ready(smoke.k_nodes, 60)
+        old = cl.wait_leader(smoke.k_nodes, 30)
+        assert old in smoke.k_nodes
+        remain = [n for n in smoke.k_nodes if n != old]
+
+        cl.stop_all()
+        rc, out, err = cl.enqueue_change(old, remain)
+        assert rc == 0, f"enqueue_change failed: rc={rc} out={out} err={err}"
+
+        for n in remain:
+            cl.start(n)
+        new_leader = cl.wait_leader(remain, 30)
+        assert new_leader in remain
+
+        cl.start(old)
+        tp_deadline = time.monotonic() + 20.0
+        b_converged = False
+        while time.monotonic() < tp_deadline:
+            mem = cl.probe_membership(remain[0])
+            st_old, body_old = cl.ready(old)
+            m_old = cl.metrics(old)
+            if (
+                mem is not None
+                and sorted(mem.get("voters", [])) == sorted(remain)
+                and m_old.get("sp_admin_queue_pending") == 0.0
+                and st_old == 503
+                and body_old.get("database_detail") == "node_not_member"
+            ):
+                b_converged = True
+                break
+            time.sleep(0.25)
+        assert b_converged, (
+            f"handoff did not converge: mem={cl.probe_membership(remain[0])} "
+            f"ready={cl.ready(old)} metrics={cl.metrics(old)}"
+        )
+    finally:
+        cl.stop_all()

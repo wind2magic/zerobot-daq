@@ -11,7 +11,15 @@
 
 用 `sp --help` 查看命令组，用 `sp <业务域> --help` 查看操作，再用操作的 `--help` 查看参数。服务端仍按当前项目、账号权限、功能开关、版本和状态校验每次请求。HTTP 字段和错误码见 [API 契约](api.md)。
 
-当前 HTTP 注册表有 182 条操作员路由和 8 条 Worker 协议路由。前者都有具名命令，后者由对应的 Worker 进程执行。节点间复制 RPC、后台自动维护循环和部署主机生命周期各沿用自己的入口。[覆盖检查](../python/tests/test_sp_cli_coverage.py)会在 HTTP 注册表变更时检查命令是否同步更新。
+当前 HTTP 注册表有 183 条操作员路由和 8 条 Worker 协议路由。前者都有具名命令，后者由对应的 Worker 进程执行。节点间复制 RPC、后台自动维护循环和部署主机生命周期各沿用自己的入口。[覆盖检查](../python/tests/test_sp_cli_coverage.py)会在 HTTP 注册表变更时检查命令是否同步更新。
+
+上传并登记固定训练回流与库存后，可用 `sp active-learning recollection-preview --body-file preview.json` 计算定向建议。正文固定 `feedback_ref`、`input_artifact`、`inventory_id`、`policy_ref`。预览需要当前项目的数据管理和训练交付权限，返回逐组建议或证据缺口，不创建计划或占用额度。[训练回流与复采设计](active-learning-recollection-design.md#5-平台接口和复采交接)
+
+复核建议后，用 `sp active-learning plan-create --body-file plan.json` 承接一个分组。正文中的 `proposal_ref.preview` 取自 `preview.json`，`proposal_ref.proposal_digest` 取自响应中选中的 `groups[].proposal_digest`。服务端重跑预览后区分 `recollect_demo`（复采，cv=41，`recollection_target` 为正、`annotation_quota` 为零）与 `annotate_existing`（待标注，cv=43，`annotation_quota` 为正、`recollection_target` 为零且无 `instruction`）；客户端不能自选类别。能力位 `recollection_proposal_enabled`（cv=41）和 `recollection_annotation_proposal_enabled`（cv=43）分别控制两类承接；计划详情/导出另带 `recollection_work_items`（明细最多 128 条，扫描超限或不可读时 `unavailable` 失败关闭）。用 `sp active-learning plan-confirm` 确认，再把已确认版的 `plan_ref` 放入 `sp collection create` 的 `source`；待标注提案只冻结候选，不创建采集任务。任务确认后可用 `sp collection order-create` 建执行单，结项后用 `sp collection plan-feedback-template` 和 `sp collection plan-feedback-create` 回写计划；提案计划取消前须结清全部采集任务与结项反馈。[API 契约](api.md#主动学习)
+
+机器人侧已记录尝试后，用 `sp offline feedback recorder-facts --attempts attempts.json --output facts` 生成离线事实。`--attempts` 必须显式给出每次尝试的 `robot_id`、`collection_batch_id`、`attempt_index`、`recording_status`、`started_at`/`ended_at`/`retention_expires_at`、`priority`，`events` 显式给出（省略即空）；`--control` 提供观测切换与 producer 声明覆盖，只有完整覆盖整个尝试且首个切换不晚于 `started_at` 才记 `coverage=complete`/`whole_episode=true`，否则记 `partial`/`unknown`；`--session` 提供绑定到该尝试的固定运行时会话，缺失或未绑定写 `identity_status=missing`；`--operator` 单独提供操作员结论，尝试索引不得自带结果字段。输出带 `verification.status=producer_declared`、`platform_confirmed=false`，不推断身份或结果，随后用 `sp offline feedback pack` 打包。[事实与统计口径](online-episode-feedback-design.md#离线事实适配和线上尝试聚合)
+
+接收方可对多个已核验批次运行 `sp offline feedback aggregate --bundle <目录> --window-start <起点> --window-end <终点> --json`，也可加 `--facts` 和可选的 `--expected-roster` 核对漏供尝试。聚合必须给出固定左闭右开时间窗；只汇总 producer 声明事实，报告标 `producer_declaration_only=true`、`producer_identity_verified=false`、`eligible_for_auto_recollection=false`，仅作诊断，不自动触发主动学习复采，也不提升为平台确认。
 
 ## 在线会话
 
@@ -64,6 +72,8 @@ sp offline backup --output /srv/sp-backup/node-1
 ```
 
 `sp offline` 也提供备份验证、恢复、快照重建与修复、项目键空间迁移、队列诊断及冷导出。`sp offline collection`、`sp offline feedback` 和 `sp offline lineage` 可以处理离线交接制品。联网发布和接收用 `sp collection publish-capture`、`sp feedback receive` 和 `sp feedback migrate-pins --apply`，它们使用 `sp auth` 当前会话及项目。
+
+Placement 迁移仍以 `sp-admin placement migrate`（停机入队）与 `sp-admin placement status`（停机只读）为准；手动迁移不受自动放置配置影响。自动 Placement 默认关闭，开启方式是设置服务端 `PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC>0`，由 Leader 维护循环驱动，没有在线“立即开始”的 CLI 入口。容量采样只经节点间 Membership RPC，不提供任意外部可控的容量/CPU 指标端点。
 
 停机签发旧项目令牌时，用 `sp offline token issue --project "$project_id" --secret-output <新文件>` 保存一次性明文，命令输出仅保留回执。`migrate-state` 用于当前引擎的项目记录键空间迁移；旧后端的数据迁移仍无实现。仓库内的 [HDF5 离线数据准备工具](../tools/README.md)可按其独立入口运行。
 

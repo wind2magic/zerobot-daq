@@ -19,14 +19,15 @@
 #                            （与 CI 相同；会执行 scripts/check_pytest_skips.py）。
 #   SP_CI_SKIP_BUILD=1       复用已有构建产物（仅当二进制已存在），构建步骤标 SKIP。
 #   SP_CI_JOBS               并行度，默认 nproc。
-#   SP_CI_BUILD_DIR          生产构建目录，默认 build。
-#   SP_CI_GRPC_BUILD_DIR     独立 gRPC 门禁构建目录，默认 build-grpc。
-#   SP_CI_FP_BUILD_DIR       故障注入构建目录，默认 build-fp。
+#   SP_CI_BUILD_DIR          生产构建目录，默认 build；绝对路径原样使用，相对路径相对仓库根。
+#   SP_CI_GRPC_BUILD_DIR     独立 gRPC 门禁构建目录，默认 build-grpc；路径规则同上。
+#   SP_CI_FP_BUILD_DIR       故障注入构建目录，默认 build-fp；路径规则同上。
 #   SP_CI_GRPC_PREFIX        gRPC/Protobuf 前缀，默认 $HOME/opt/sp-grpc；不存在时回落到系统包。
 #   SP_CI_ARGON2_PREFIX      libargon2 前缀，默认 $HOME/opt/argon2；不存在时回落到系统库。
 #   SP_CI_ROCKSDB_PREFIX     RocksDB 前缀；默认依次探测 $HOME/opt/rocksdb-8.9、$HOME/opt/rocksdb，
 #                            否则用系统 pkg-config。
-#   SP_CI_RUN_DIR            运行目录（日志与集群临时现场），默认 /tmp/sp-ci-local-XXXXXX。
+#   SP_CI_RUN_DIR            运行目录（日志、集群临时现场与 Web 构建输出），默认
+#                            /tmp/sp-ci-local-XXXXXX；相对路径相对仓库根。
 #   SP_CI_KEEP_RUN=1         保留集群/备份演练临时目录，便于复跑取证。
 #
 # 退出码：0 全部执行且通过；1 任一步骤 FAIL；2 用法/环境错误；3 有 SKIP（PARTIAL，默认）。
@@ -36,9 +37,21 @@ set -uo pipefail
 k_repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$k_repo_root" || exit 2
 
-str_build_dir="${SP_CI_BUILD_DIR:-build}"
-str_grpc_build_dir="${SP_CI_GRPC_BUILD_DIR:-build-grpc}"
-str_fp_build_dir="${SP_CI_FP_BUILD_DIR:-build-fp}"
+# —— 构建目录解析 ——
+# 只区分绝对与相对：绝对路径原样保留（含 ..、符号链接与尾随 /，交由 OS 解析），
+# 相对路径按仓库根拼接。不能一律拼 $k_repo_root，否则 SP_CI_BUILD_DIR=/tmp/x 会变成
+# <repo>/tmp/x；也不做词法归一化，避免把 a/symlink/../x 收窄成与 OS 不同的路径。
+resolve_build_dir() {
+  local str_dir="$1"
+  case "$str_dir" in
+    /*) printf '%s\n' "$str_dir" ;;
+    *) printf '%s\n' "$k_repo_root/$str_dir" ;;
+  esac
+}
+
+str_build_dir="$(resolve_build_dir "${SP_CI_BUILD_DIR:-build}")"
+str_grpc_build_dir="$(resolve_build_dir "${SP_CI_GRPC_BUILD_DIR:-build-grpc}")"
+str_fp_build_dir="$(resolve_build_dir "${SP_CI_FP_BUILD_DIR:-build-fp}")"
 str_grpc_prefix="${SP_CI_GRPC_PREFIX:-${HOME:-}/opt/sp-grpc}"
 str_argon2_prefix="${SP_CI_ARGON2_PREFIX:-${HOME:-}/opt/argon2}"
 str_rocksdb_prefix="${SP_CI_ROCKSDB_PREFIX:-}"
@@ -68,12 +81,21 @@ done
 # —— 运行目录与日志 ——
 if [[ -n "${SP_CI_RUN_DIR:-}" ]]; then
   str_run_dir="$SP_CI_RUN_DIR"
+  # 相对路径以脚本初始 cwd（仓库根）为基准。后续 step_web_build 会 cd web/，
+  # 必须先把运行目录定成绝对路径，日志与 Web 输出才不会落到别处。
+  case "$str_run_dir" in
+    /*) ;;
+    *) str_run_dir="$k_repo_root/$str_run_dir" ;;
+  esac
   mkdir -p "$str_run_dir" || exit 2
 else
   str_run_dir="$(mktemp -d /tmp/sp-ci-local-XXXXXX)" || exit 2
 fi
 str_log_dir="$str_run_dir/logs"
 mkdir -p "$str_log_dir"
+# Web 严格构建只写运行目录下的唯一空子目录；仓库内 web/dist 受版本控制，
+# 本脚本绝不覆盖。子目录天然为空，Vite 无需 --emptyOutDir。
+str_web_dist="$(mktemp -d "$str_run_dir/web-dist.XXXXXX")" || exit 2
 
 v_step_names=()
 v_step_status=()
@@ -144,14 +166,16 @@ if [[ -n "$str_rocksdb_prefix" && -f "$str_rocksdb_prefix/lib/pkgconfig/rocksdb.
   export PKG_CONFIG_PATH="$str_rocksdb_prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
   export CMAKE_PREFIX_PATH="$str_rocksdb_prefix;$str_grpc_prefix"
 fi
-if ! pkg-config --exists rocksdb 2>/dev/null && [[ "${SP_USE_BUNDLED_ROCKSDB:-0}" != "1" ]]; then
+# 本脚本固定 -DSP_USE_BUNDLED_ROCKSDB=OFF，没有树内 RocksDB 的退路；找不到系统
+# pkg-config 时提前失败，而不是等到 CMake 阶段报一个难归因的错误。
+if ! pkg-config --exists rocksdb 2>/dev/null; then
   echo "错误：pkg-config 找不到 rocksdb；请设置 SP_CI_ROCKSDB_PREFIX 或安装 librocksdb-dev。" >&2
   exit 2
 fi
 
 # sp-admin 会剥离 LD_*；非系统前缀构建时必须用固定变量名显式提供运行库路径。
 export SP_ADMIN_LD_LIBRARY_PATH="$str_grpc_prefix/lib:$str_grpc_prefix/lib64"
-export SP_TEST_SERVER_BIN="$k_repo_root/$str_build_dir/storage-server"
+export SP_TEST_SERVER_BIN="$str_build_dir/storage-server"
 export SP_SERVER_BIN="$SP_TEST_SERVER_BIN"
 export SP_REQUIRE_SERVER_BIN=1
 export NO_PROXY='*'
@@ -163,7 +187,11 @@ unset_proxy_env() {
 }
 
 # —— CMake 参数 ——
-v_base_cmake_args=(-S "$k_repo_root" -DCMAKE_BUILD_TYPE=Release -DSP_ENABLE_NODE_RPC=ON)
+# 显式关闭树内 RocksDB：README 说明 third_party/rocksdb（11.x）与当前打开接口不兼容，
+# 必须用系统/前缀提供的 8.9.1。写成 -D 而不是依赖默认值，避免复用旧构建目录时
+# CMakeCache.txt 里的 SP_USE_BUNDLED_ROCKSDB=ON 覆盖受支持依赖。
+v_base_cmake_args=(-S "$k_repo_root" -DCMAKE_BUILD_TYPE=Release -DSP_ENABLE_NODE_RPC=ON
+                   -DSP_USE_BUNDLED_ROCKSDB=OFF)
 if [[ -d "$str_grpc_prefix/lib/cmake/grpc" ]]; then
   v_base_cmake_args+=(
     -DProtobuf_DIR="$str_grpc_prefix/lib/cmake/protobuf"
@@ -202,19 +230,19 @@ if [[ -n "$str_rocksdb_prefix" ]]; then
 fi
 v_base_cmake_args+=(-DCMAKE_PREFIX_PATH="$str_prefix_path")
 
-v_cmake_args=("${v_base_cmake_args[@]}" -B "$k_repo_root/$str_build_dir")
-v_grpc_cmake_args=("${v_base_cmake_args[@]}" -B "$k_repo_root/$str_grpc_build_dir")
-v_fp_cmake_args=("${v_base_cmake_args[@]}" -B "$k_repo_root/$str_fp_build_dir"
+v_cmake_args=("${v_base_cmake_args[@]}" -B "$str_build_dir")
+v_grpc_cmake_args=("${v_base_cmake_args[@]}" -B "$str_grpc_build_dir")
+v_fp_cmake_args=("${v_base_cmake_args[@]}" -B "$str_fp_build_dir"
                  -DSP_ENABLE_FAILPOINTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo)
 
 # —— 清理：只杀本目录构建出的 storage-server，避免影响同机其它 worktree ——
+v_server_bins=("$str_build_dir/storage-server" "$str_grpc_build_dir/storage-server"
+               "$str_fp_build_dir/storage-server")
 cleanup() {
   local n_rc=$?
   trap - EXIT INT TERM
   local str_exe
-  for str_exe in "$k_repo_root/$str_build_dir/storage-server" \
-                   "$k_repo_root/$str_grpc_build_dir/storage-server" \
-                   "$k_repo_root/$str_fp_build_dir/storage-server"; do
+  for str_exe in "${v_server_bins[@]}"; do
     [[ -x "$str_exe" ]] || continue
     local str_resolved
     str_resolved="$(readlink -f "$str_exe" 2>/dev/null || echo "$str_exe")"
@@ -230,9 +258,7 @@ cleanup() {
     done
   done
   sleep 0.5
-  for str_exe in "$k_repo_root/$str_build_dir/storage-server" \
-                   "$k_repo_root/$str_grpc_build_dir/storage-server" \
-                   "$k_repo_root/$str_fp_build_dir/storage-server"; do
+  for str_exe in "${v_server_bins[@]}"; do
     [[ -x "$str_exe" ]] || continue
     local str_resolved
     str_resolved="$(readlink -f "$str_exe" 2>/dev/null || echo "$str_exe")"
@@ -273,7 +299,7 @@ step_configure() {
     echo "配置输出未确认「节点 RPC: 启用」。" >&2; return 1; }
   grep -qE '^-- Argon2: /' "$str_log_dir/configure.log" || {
     echo "配置输出未确认 Argon2 已找到。" >&2; return 1; }
-  grep -q "SP_ENABLE_FAILPOINTS:BOOL=ON" "$k_repo_root/$str_build_dir/CMakeCache.txt" && {
+  grep -q "SP_ENABLE_FAILPOINTS:BOOL=ON" "$str_build_dir/CMakeCache.txt" && {
     echo "生产构建目录开启了 SP_ENABLE_FAILPOINTS=ON。" >&2; return 1; }
   return 0
 }
@@ -288,7 +314,7 @@ if [[ $b_configure_ok -ne 1 ]]; then
   skip_step "构建（生产）" "前置配置失败"
   b_build_ok=0
 elif [[ $b_skip_build -eq 1 ]]; then
-  if [[ -x "$k_repo_root/$str_build_dir/storage-server" ]]; then
+  if [[ -x "$str_build_dir/storage-server" ]]; then
     skip_step "构建（生产）" "SP_CI_SKIP_BUILD=1，复用已有 storage-server"
     b_build_ok=1
   else
@@ -297,7 +323,7 @@ elif [[ $b_skip_build -eq 1 ]]; then
   fi
 else
   if run_step "构建（生产）" "$str_log_dir/build.log" "cmake --build -j$n_jobs" \
-       cmake --build "$k_repo_root/$str_build_dir" -j"$n_jobs"; then
+       cmake --build "$str_build_dir" -j"$n_jobs"; then
     b_build_ok=1
   else
     b_build_ok=0
@@ -309,7 +335,7 @@ step_grpc_gate() {
   cmake "${v_grpc_cmake_args[@]}" 2>&1 || return $?
   grep -q "节点 RPC: 启用" "$str_log_dir/grpc-gate.log" || {
     echo "gRPC 门禁配置未启用节点 RPC。" >&2; return 1; }
-  cmake --build "$k_repo_root/$str_grpc_build_dir" -j"$n_jobs" 2>&1
+  cmake --build "$str_grpc_build_dir" -j"$n_jobs" 2>&1
 }
 if is_truthy "$b_skip_heavy"; then
   skip_step "gRPC 构建门禁" "SP_CI_SKIP_HEAVY=1"
@@ -329,7 +355,9 @@ step_web_test() {
 }
 step_web_build() {
   cd "$k_repo_root/web" || return 1
-  unset_proxy_env npm run build 2>&1
+  # 保留 npm 脚本里的 tsc -b；仅把 Vite 产物改到运行目录，避免覆盖受版本控制的
+  # web/dist。npm 会把 -- 之后的参数追加给脚本最后一条命令（vite build）。
+  unset_proxy_env npm run build -- --outDir "$str_web_dist" 2>&1
 }
 if ! command -v npm >/dev/null 2>&1; then
   record_step "Web 契约测试" FAIL "缺少 npm" 0
@@ -355,12 +383,12 @@ elif [[ $b_build_ok -ne 1 ]]; then
 else
   run_step "C++ 单元测试（ctest）" "$str_log_dir/ctest.log" "ctest --output-on-failure" \
     env SP_ENGINE_UNIT_ROOT="$str_run_dir/engine-unit" \
-        ctest --test-dir "$k_repo_root/$str_build_dir" --output-on-failure
+        ctest --test-dir "$str_build_dir" --output-on-failure
 fi
 
 # —— 7. Python SDK / Worker 测试 ——
 step_pytest() {
-  export SP_TEST_SERVER_BIN="$k_repo_root/$str_build_dir/storage-server"
+  export SP_TEST_SERVER_BIN="$str_build_dir/storage-server"
   export SP_SERVER_BIN="$SP_TEST_SERVER_BIN"
   export SP_REQUIRE_SERVER_BIN=1
   export SP_ADMIN_LD_LIBRARY_PATH="$str_grpc_prefix/lib:$str_grpc_prefix/lib64"
@@ -397,11 +425,11 @@ fi
 # —— 9/10. 故障注入构建与用例（含成员变更注入点）——
 step_fp_build() {
   cmake "${v_fp_cmake_args[@]}" 2>&1 || return $?
-  grep -q "SP_ENABLE_FAILPOINTS:BOOL=ON" "$k_repo_root/$str_fp_build_dir/CMakeCache.txt" || {
+  grep -q "SP_ENABLE_FAILPOINTS:BOOL=ON" "$str_fp_build_dir/CMakeCache.txt" || {
     echo "build-fp 未开启 SP_ENABLE_FAILPOINTS。" >&2; return 1; }
   grep -q "节点 RPC: 启用" "$str_log_dir/failpoint-build.log" || {
     echo "build-fp 未启用节点 RPC（成员变更注入点需要）。" >&2; return 1; }
-  cmake --build "$k_repo_root/$str_fp_build_dir" -j"$n_jobs" 2>&1
+  cmake --build "$str_fp_build_dir" -j"$n_jobs" 2>&1
 }
 if is_truthy "$b_skip_heavy"; then
   skip_step "故障注入构建" "SP_CI_SKIP_HEAVY=1"
@@ -423,11 +451,12 @@ else
   if [[ $b_fp_ok -eq 1 ]]; then
     run_step "故障注入用例（含成员变更）" "$str_log_dir/failpoints.log" "test_failpoints.py" \
       env SP_FAILPOINT_TEST=1 SP_REQUIRE_SERVER_BIN=1 \
-          SP_TEST_SERVER_BIN="$k_repo_root/$str_fp_build_dir/storage-server" \
-          python3 -m pytest python/tests/test_failpoints.py -q
+          SP_TEST_SERVER_BIN="$str_fp_build_dir/storage-server" \
+          python3 -m pytest python/tests/test_failpoints.py \
+            python/tests/test_placement_auto_failpoints.py -q
     run_step "管理标记 cv 门控冒烟" "$str_log_dir/admin-flags.log" "cluster_admin_flags_smoke.py" \
       env SP_REQUIRE_SERVER_BIN=1 \
-          SP_TEST_SERVER_BIN="$k_repo_root/$str_fp_build_dir/storage-server" \
+          SP_TEST_SERVER_BIN="$str_fp_build_dir/storage-server" \
           python3 python/tests/cluster_admin_flags_smoke.py
   else
     skip_step "故障注入用例（含成员变更）" "故障注入构建失败"
@@ -445,7 +474,7 @@ run_cluster_script() {
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
       SP_CLUSTER_IT_ROOT="$str_root" SP_CLUSTER_TLS_ROOT="$str_tls_root" \
       SP_REQUIRE_SERVER_BIN=1 \
-      SP_TEST_SERVER_BIN="$k_repo_root/$str_build_dir/storage-server" \
+      SP_TEST_SERVER_BIN="$str_build_dir/storage-server" \
       python3 "python/tests/$str_script" 2>&1
 }
 cluster_step() {
@@ -482,12 +511,12 @@ else
   run_step "三节点停机备份/恢复演练" "$str_log_dir/backup-drill.log" "45 项判据" \
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
         SP_BACKUP_DRILL_ROOT="$str_run_dir/backup-drill" SP_REQUIRE_SERVER_BIN=1 \
-        SP_TEST_SERVER_BIN="$k_repo_root/$str_build_dir/storage-server" \
+        SP_TEST_SERVER_BIN="$str_build_dir/storage-server" \
         python3 python/tests/cluster_backup_restore_drill.py
   run_step "三节点成员变更验收" "$str_log_dir/membership.log" "A8/A9/A15" \
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
         SP_CLUSTER_IT_ROOT="$str_run_dir/cluster/membership" SP_REQUIRE_SERVER_BIN=1 \
-        SP_TEST_SERVER_BIN="$k_repo_root/$str_build_dir/storage-server" \
+        SP_TEST_SERVER_BIN="$str_build_dir/storage-server" \
         python3 python/tests/cluster_membership_smoke.py
 fi
 

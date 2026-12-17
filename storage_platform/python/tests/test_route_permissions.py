@@ -52,6 +52,8 @@ K_DATA_READ = frozenset({
     "GET /v1/collection-tasks/{id}/closures/{closure_id}/plan-feedback",
     "GET /v1/collection-tasks/{id}/assignment-differences",
     "GET /v1/collection-tasks/{id}/orders/{order_id}/revisions",
+    "GET /v1/collection-tasks/{id}/handovers",
+    "GET /v1/collection-tasks/{id}/returns",
     "GET /v1/collection-tasks/{id}/handovers/{transfer_id}",
     "GET /v1/collection-tasks/{id}/returns/{transfer_id}",
 })
@@ -75,6 +77,9 @@ K_AI_ROUTES = {
     "POST /v1/admin/projects/{id}/ai-activation/disable": "admin",
     "GET /v1/admin/projects/{id}/ai-qc-activation": None,
     "PUT /v1/admin/projects/{id}/ai-qc-activation": "admin",
+    "GET /v1/admin/projects/{id}/qc-worker-readiness": None,
+    "PUT /v1/admin/projects/{id}/qc-worker-readiness": "admin",
+    "POST /v1/quality/worker-heartbeat": "engine",
     "POST /v1/admin/projects/{id}/ai-qc-activation/disable": "admin",
     "POST /v1/admin/projects/{id}/annotation-preview-rebind": "admin",
     "POST /v1/admin/ai-workers/{id}/credential": "admin",
@@ -90,7 +95,7 @@ K_AI_ROUTES = {
     "POST /v1/packages/{id}/annotation/episodes/{episode}/ai-import": "annotation.edit",
 }
 
-# 血缘路由权限逐条固定：读 14、管 6、admin 3，共 23 条。不能按前缀泛化，
+# 血缘路由权限逐条固定：读 14、管 6、admin 5（含 CV47 两个 gate），共 25 条。不能按前缀泛化，
 # 因为同一 /v1/lineage/* 前缀混有 data.read、data.manage 与 admin。
 K_LINEAGE = {
     "GET /v1/lineage/capability": "data.read",
@@ -116,6 +121,8 @@ K_LINEAGE = {
     "POST /v1/admin/features/lineage": "admin",
     "POST /v1/admin/lineage/rebuilds": "admin",
     "GET /v1/admin/lineage/rebuilds/{id}": "admin",
+    "POST /v1/admin/lineage/report-blob-gate/enable": "admin",
+    "POST /v1/admin/lineage/report-blob-retire-gate/enable": "admin",
 }
 
 
@@ -155,7 +162,7 @@ def _registrations():
         if not v_names:
             continue  # /health/* 等非业务路由不参与权限契约
         assert len(v_names) == 1, f"路由名识别异常：{str_block[:120]}"
-        m_perm = re.search(r', "([a-z.]+)"\}\);$', str_block.strip(), re.DOTALL)
+        m_perm = re.search(r', "([a-z.]+)"(?:, true)?\}\);$', str_block.strip(), re.DOTALL)
         v_routes.append((v_names[0][0] + " " + v_names[0][1], m_perm.group(1) if m_perm else None))
     assert len(v_routes) >= 60, f"/v1/ 路由解析异常：仅 {len(v_routes)} 条"
     return v_routes
@@ -196,16 +203,28 @@ def test_ai_route_permissions_and_auth_modes_are_exact():
 
 
 def test_lineage_route_permissions_are_exact():
-    """23 条血缘路由逐条固定读/管/admin 权限；缺一条或多一条都失败。"""
+    """25 条血缘路由逐条固定读/管/admin 权限；缺一条或多一条都失败。"""
     v_routes = _registrations()
     map_lineage = {str_name: str_perm for str_name, str_perm in v_routes
                    if _is_lineage(str_name)}
-    assert len(K_LINEAGE) == 23
+    assert len(K_LINEAGE) == 25
     assert set(map_lineage) == set(K_LINEAGE), (
         sorted(set(map_lineage) ^ set(K_LINEAGE)))
     for str_name, str_expected in K_LINEAGE.items():
         assert map_lineage[str_name] == str_expected, (
             f"{str_name} 期望 {str_expected}，实际 {map_lineage[str_name]}")
+
+
+def test_qc_worker_heartbeat_route_has_bounded_body():
+    """cv48 heartbeat declares a tiny route-specific buffered body bound and pre-auth read."""
+    str_source = (Path(__file__).resolve().parents[2] / "src" / "api" / "handlers.cpp").read_text(encoding="utf-8")
+    v_blocks = re.findall(r"router\.add\(\{.*?\}\);", str_source, re.DOTALL)
+    v_matches = [str_block for str_block in v_blocks
+                 if '"POST /v1/quality/worker-heartbeat"' in str_block]
+    assert len(v_matches) == 1, v_matches
+    assert "BodyMode::kBuffered" in v_matches[0], v_matches[0]
+    assert "kQcWorkerHeartbeatMaxBodyBytes" in v_matches[0], v_matches[0]
+    assert re.search(r', "engine", true\}\);$', v_matches[0].strip()), v_matches[0]
 
 
 def test_declared_permissions_are_known_values():

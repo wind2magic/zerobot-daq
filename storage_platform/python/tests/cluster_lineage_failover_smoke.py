@@ -16,10 +16,13 @@ F0 判据（本文件只做这些，不含 InstallSnapshot / 容量基准 / 故�
   失败的情形），不 pkill。
 - 历史报告按 `query_id` 固定：比较剔除动态 `availability_overlay` 后的稳定字段与
   `report_sha256`，**不**比较整包（`checked_at` 每次读取都会变）。
+- CV26+ 的复制边界要求全体成员可确认：旧 Leader 离线期间只验证新 Leader/剩余节点的
+  能力与历史读连续；写入前必须把旧 Leader 作为 follower 拉起，并确认新 Leader 仍是
+  换主后的节点（没有复位），然后才提交新事实与验证新边。缺少成员容量时不声称写入成功。
 
-已知不完整（不得据此称强验收）：换主后只做"剩余节点当前值一致 + 提交新事实后 seq
-前进"，未补新图关系（trace/impact 新边、冲突决定、generation、配额、pin），也未做
-follower 长期离线/日志压缩的 InstallSnapshot 路径验证。这些属于后续任务，不在 F0。
+已知不完整（不得据此称强验收）：换主后只验证 `initialized_from` 一条新边（trace +
+impact + evidence），未覆盖冲突决定/generation/配额/pin，也未做 follower 长期离线/
+日志压缩的 InstallSnapshot 路径验证。这些属于后续任务，不在 F0。
 """
 from __future__ import annotations
 
@@ -189,13 +192,19 @@ def _enable_lineage(cluster, map_headers, str_node):
 
 
 def _build_seed_package(cluster, map_headers, str_tag, str_episode_id, str_node,
-                        js_training_run=None):
+                        js_training_run=None, js_checkpoint=None):
     """上传一个来源包并返回导入请求体（`str_tag` 用于区分多次种子导入）。
 
     `js_training_run` 非空时追加一条 `training_run` 记录：其 payload 带
     `initialization` checkpoint_ref，解析器据此产出 `initialized_from` 边
     （run → checkpoint；注册表 `lineage.cpp:523` 定义 trace=OUT / impact=IN）。
     这使得"换主后新增一条可遍历的真实图关系"可被断言。
+
+    `js_checkpoint` 非空时追加一条 `checkpoint` 记录，把同一 checkpoint_ref 登记为
+    **KNOWN** 节点。仅靠 training_run 的 initialization 只是引用了一个
+    PENDING_REFERENCE 端点；`src/engine/lineage_query.cpp` 明确"不通过非 KNOWN 端点
+    继续传播"，因此 impact 以该 checkpoint 为根时无法反查到 run。补一条真实
+    checkpoint 事实既保留 `initialized_from` 边，又让反向遍历可证。
     """
     from sp_client.client import StorageClient
     from sp_client.manifest import build_manifest
@@ -236,6 +245,20 @@ def _build_seed_package(cluster, map_headers, str_tag, str_episode_id, str_node,
                           "correction": None})
         v_files.append({"path": "records/training.jsonl", "size_bytes": len(by_train),
                         "sha256": hashlib.sha256(by_train).hexdigest()})
+    if js_checkpoint is not None:
+        by_ckpt = (json.dumps(js_checkpoint) + "\n").encode()
+        (path_tmp / "records" / "checkpoint.jsonl").write_bytes(by_ckpt)
+        v_records.append({"record_type": "checkpoint", "payload_schema_version": 1,
+                          "record_id": f"{js_checkpoint['run_id']}/{str_tag}/checkpoint/r1",
+                          "producer": {"component": "trainer", "version": "trainer-1"},
+                          "occurred_at": "2026-11-17T00:00:03Z",
+                          "event_seq": 1,
+                          "source": {"path": "records/checkpoint.jsonl",
+                                     "sha256": hashlib.sha256(by_ckpt).hexdigest(),
+                                     "locator": {"kind": "jsonl_line", "value": 1}},
+                          "correction": None})
+        v_files.append({"path": "records/checkpoint.jsonl", "size_bytes": len(by_ckpt),
+                        "sha256": hashlib.sha256(by_ckpt).hexdigest()})
     # event_seq 在记录信封里可空（null 合法）；这里给整数 1 只是让事实具备事件序号，
     # 并不暗示 null 会被判 invalid。nullability 见 src/engine/lineage_import.cpp
     # （occurred_at/event_seq/correction 通过 null 表达可空语义）。
@@ -263,6 +286,11 @@ def _build_seed_package(cluster, map_headers, str_tag, str_episode_id, str_node,
                 {"path": "records/training.jsonl", "role": "raw",
                  "blob_id": client.upload_file(
                      path_tmp / "records" / "training.jsonl").str_blob_id})
+        if js_checkpoint is not None:
+            v_manifest_files.append(
+                {"path": "records/checkpoint.jsonl", "role": "raw",
+                 "blob_id": client.upload_file(
+                     path_tmp / "records" / "checkpoint.jsonl").str_blob_id})
         v_manifest_files.append(
             {"path": "lineage-index.json", "role": "auxiliary",
              "blob_id": client.upload_file(path_tmp / "lineage-index.json").str_blob_id})
@@ -290,8 +318,10 @@ def _mk_training_run_payload(str_run_id, str_attempt_id, str_snapshot_id, str_sn
     """构造 `training_run` payload。
 
     字段严格按 `parseTrainingRun` 必填集（`src/engine/lineage_external.cpp:962-1013`）：
-    `run_id/attempt_id/snapshot_id/snapshot_sha256/frozen_config_sha256/training_status`
-    + `initialization`/`resume_from`/`gaps` 三键必须出现（值可为 null）。
+    `schema_version/run_id/attempt_id/snapshot_id/snapshot_sha256/frozen_config_sha256/
+    training_status` + `initialization`/`resume_from`/`gaps` 三键必须出现（值可为 null）。
+    `schema_version` 由 `requirePayloadObject` 强制为 1（同上 `:798-802`），文档契约
+    `docs/contracts/lineage-v1.schema.json` 也把它列为 required；漏掉会被判 INVALID_PAYLOAD。
 
     - 默认产出带 checkpoint_ref 的 `initialization` → 解析器为该记录产出
       `initialized_from`(run→checkpoint) 边。
@@ -304,7 +334,8 @@ def _mk_training_run_payload(str_run_id, str_attempt_id, str_snapshot_id, str_sn
         js_initialization = {"kind": "checkpoint", "run_id": str_ckpt_run_id,
                              "attempt_id": str_ckpt_attempt_id, "step": int(n_ckpt_step),
                              "digest": str_ckpt_digest}
-    return {"run_id": str_run_id, "attempt_id": str_attempt_id,
+    return {"schema_version": 1,
+            "run_id": str_run_id, "attempt_id": str_attempt_id,
             "snapshot_id": str_snapshot_id, "snapshot_sha256": str_snapshot_sha,
             "frozen_config_sha256": str_config_sha, "training_status": "succeeded",
             "initialization": js_initialization,
@@ -377,16 +408,19 @@ def _assert_import_succeeded(cluster, map_headers, str_import_id, str_node):
     return js_task, v_items
 
 
-def _seed_lineage(cluster, map_headers, str_tag, str_node, js_training_run=None):
+def _seed_lineage(cluster, map_headers, str_tag, str_node, js_training_run=None,
+                  js_checkpoint=None):
     """导入事实到 `str_node`；返回 `(task, items)`。
 
     只做"提交导入 + 等待终态 + 校验 evidence"，**不**启用功能：启用由 `main` 在第一次
     导入前显式调用一次（重复 `POST /v1/admin/features/lineage` 会因 revision 冲突 409）。
-    `js_training_run` 非空时同一包内再导入一条 training_run，产出 run→checkpoint 边。
+    `js_training_run` 非空时同一包内再导入一条 training_run，产出 run→checkpoint 边；
+    `js_checkpoint` 非空时再导入 checkpoint 事实，使该端点成为 KNOWN 以支持 impact 反查。
     """
     body = _build_seed_package(cluster, map_headers, str_tag,
                               f"robot/failover/{str_tag}/attempt-001", str_node,
-                              js_training_run=js_training_run)
+                              js_training_run=js_training_run,
+                              js_checkpoint=js_checkpoint)
     st, js_task = cm.http_request("POST", cluster.http_url(str_node, "/v1/lineage/imports"),
                                   body, {**map_headers,
                                          "Idempotency-Key": f"lineage-failover-import-{str_tag}"},
@@ -1280,7 +1314,7 @@ def main() -> int:
             print(f"PASS: 换主前导出基线已固定（CSV {len(js_export_baseline['csv'])} 字节），"
                   f"分页基线 {n_rows_baseline} 行")
 
-            # 5) 停当前 Leader，剩余两节点选出新 Leader；后续请求只走存活节点。
+            # 5) 停当前 Leader，剩余两节点选出新 Leader；旧 Leader 离线期间只做读验证。
             str_leader = _leader_of(cluster, cm.k_nodes)
             if not str_leader:
                 _dump_failure_context(cluster, "未识别 Leader")
@@ -1290,16 +1324,73 @@ def main() -> int:
             if not cluster.wait_ready(v_rest, 120):
                 _dump_failure_context(cluster, "剩余节点未就绪")
                 return 1
-            cluster.wait_leader(v_rest, 90)
-            str_active = v_rest[0]
+            str_new_leader = cluster.wait_leader(v_rest, 90)
+            if not str_new_leader:
+                _dump_failure_context(cluster, "剩余节点未选出新 Leader")
+                return 1
+            if str_new_leader == str_leader:
+                _dump_failure_context(
+                    cluster, f"停机节点 {str_leader} 仍被报为 Leader（未真正换主）")
+                return 1
+            str_active = str_new_leader
 
-            # 6) 换主后：剩余节点一致 → 提交新事实（含 training_run）→ seq 前进。
+            # 6) 换主后（旧 Leader 仍离线）：能力与历史/导出的读连续必须成立。
+            #    CV26 起复制边界对全体成员做严格门控：旧 Leader 未回归、peer 版本
+            #    不可确认时，普通写入会返回 503 cluster_version_too_old。这里不把
+            #    "缺少成员容量时的读通过"冒充成写入成功；写操作留到 5b 成员回归后。
             try:
                 js_after, _ = _wait_consistent(cluster, v_rest)
             except ConsistencyError as exc:
                 _dump_failure_context(cluster, f"换主后能力一致判定失败: {exc}")
                 return 1
-            print(f"PASS: 换主后剩余节点能力一致（seq={js_after['registration_seq']}）")
+            try:
+                _compare_history_report(cluster, k_headers, js_baseline, v_rest)
+                _compare_export_against_baseline(cluster, k_headers, v_rest,
+                                                 js_baseline["query_id"], js_export_baseline)
+                map_rows_offline, js_meta_offline = _read_all_report_pages(
+                    cluster, k_headers, str_active, js_baseline["query_id"], 1)
+                _assert_pages_complete(map_rows_offline, js_meta_offline,
+                                       "换主后旧 Leader 离线 limit=1")
+                _assert_pages_match_baseline(map_rows_offline, map_rows_baseline,
+                                             "换主后旧 Leader 离线 limit=1")
+                if js_meta_offline["report_sha256"] != js_baseline["report_sha256"]:
+                    raise RuntimeError(
+                        f"旧 Leader 离线期间分页读到 report_sha256 "
+                        f"{js_meta_offline['report_sha256']!r} 与基线不符")
+            except RuntimeError as exc:
+                _dump_failure_context(cluster, str(exc))
+                return 1
+            print(f"PASS: 换主后旧 Leader {str_leader} 仍离线时，新 Leader {str_new_leader} "
+                  f"与剩余节点能力一致（seq={js_after['registration_seq']}），"
+                  f"历史报告/导出读连续且与换主前基线一致")
+
+            # 5b) 严格全员门控：把旧 Leader 作为 follower 重新拉起，确认 Leader 仍是
+            #     换主后的节点（不是旧 Leader 复位），三节点一致后才允许写入。
+            cluster.start(str_leader)
+            if not cluster.wait_ready([str_leader], 120):
+                _dump_failure_context(cluster, "旧 Leader 未重新就绪")
+                return 1
+            str_leader_after = cluster.wait_leader(cm.k_nodes, 90)
+            if not str_leader_after:
+                _dump_failure_context(cluster, "旧 Leader 回归后未选出 Leader")
+                return 1
+            if str_leader_after == str_leader:
+                _dump_failure_context(
+                    cluster, f"旧 Leader {str_leader} 回归后重新当选，换主结论失效")
+                return 1
+            if str_leader_after != str_new_leader:
+                _dump_failure_context(
+                    cluster,
+                    f"旧 Leader 回归后 Leader 从 {str_new_leader} 变为 {str_leader_after}")
+                return 1
+            try:
+                js_rejoined, _ = _wait_consistent(cluster, cm.k_nodes)
+            except ConsistencyError as exc:
+                _dump_failure_context(cluster, f"旧 Leader 回归后三节点一致判定失败: {exc}")
+                return 1
+            print(f"PASS: 旧 Leader {str_leader} 已作为 follower 回归，Leader 仍为 "
+                  f"{str_leader_after}（distinct），三节点能力一致"
+                  f"（seq={js_rejoined['registration_seq']}）")
 
             # F1：新事实里带一条 training_run（initialization checkpoint_ref），
             # 从而在换主后**新增**一条 run → checkpoint 的真实可遍历边。
@@ -1308,16 +1399,24 @@ def main() -> int:
                 hashlib.sha256(b"snapshot-failover").hexdigest(),
                 hashlib.sha256(b"config-failover").hexdigest(),
                 str_ckpt_run_id, "attempt-000", 10, str_ckpt_digest)
+            # 同包补一条 checkpoint 事实：把 initialized_from 的 checkpoint 端点从
+            # PENDING_REFERENCE 升为 KNOWN，impact(checkpoint) 才能反查到 run；
+            # 只加 training_run 时 trace(run) 的该端点仍是 PENDING_REFERENCE，反查会停住。
+            js_checkpoint = {"schema_version": 1, "run_id": str_ckpt_run_id,
+                             "attempt_id": "attempt-000", "step": 10,
+                             "inventory_file": "inventories/base-checkpoint.json",
+                             "inventory_sha256": str_ckpt_digest}
             js_new, v_new_items = _seed_lineage(cluster, k_headers, "failover", str_active,
-                                                js_training_run=js_training_run)
+                                                js_training_run=js_training_run,
+                                                js_checkpoint=js_checkpoint)
             n_seq_floor_after = js_after["registration_seq"] + 1
             try:
-                js_advanced, _ = _wait_seq_advanced(cluster, v_rest, n_seq_floor_after)
+                js_advanced, _ = _wait_seq_advanced(cluster, cm.k_nodes, n_seq_floor_after)
             except ConsistencyError as exc:
                 _dump_failure_context(cluster, f"换主后新事实未落盘: {exc}")
                 return 1
             print(f"PASS: 换主后新导入 {js_new['import_id']} SUCCEEDED，"
-                  f"items={len(v_new_items)}，两节点 seq 前进到 {js_advanced['registration_seq']}")
+                  f"items={len(v_new_items)}，三节点 seq 前进到 {js_advanced['registration_seq']}")
 
             # 6b) F1：新边可达——trace(run) 正向到 checkpoint，impact(checkpoint) 反向到 run，
             #     并校验该边自身的 evidence_ids 确实包含换主后这条 training_run 的证据。
@@ -1367,12 +1466,17 @@ def main() -> int:
                 return 1
             print(f"PASS: 历史报告 {js_baseline['query_id']} 在剩余节点稳定一致")
 
-            # 8) 旧 Leader 回归：重新就绪后三节点再次一致，历史报告仍不变。
-            cluster.start(str_leader)
-            if not cluster.wait_ready([str_leader], 120):
-                _dump_failure_context(cluster, "旧 Leader 未重新就绪")
+            # 8) 旧 Leader 已作为 follower 回归（5b 已完成）：三节点再次一致，历史报告仍不变。
+            str_leader_final = cluster.wait_leader(cm.k_nodes, 90)
+            if not str_leader_final:
+                _dump_failure_context(cluster, "旧 Leader 回归后未识别 Leader")
                 return 1
-            cluster.wait_leader(cm.k_nodes, 90)
+            if str_leader_final == str_leader or str_leader_final != str_new_leader:
+                _dump_failure_context(
+                    cluster,
+                    f"旧 Leader 回归后 Leader 不是换主后的节点：old={str_leader} "
+                    f"new={str_new_leader} final={str_leader_final}")
+                return 1
             try:
                 js_final, _ = _wait_consistent(cluster, cm.k_nodes)
             except ConsistencyError as exc:

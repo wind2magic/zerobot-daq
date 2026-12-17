@@ -179,23 +179,60 @@ def _wait_trace(server: SimpleNamespace, str_kind: str, str_id: str,
 _TERMINAL_IMPORT_STATES = {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELED"}
 
 
-def _wait_import_terminal(server: SimpleNamespace, str_import_id: str) -> dict:
-    """轮询异步血缘导入到终态；接收登记返回的 import_id 不能直接当成功。"""
+def _retryable_import_503(res: requests.Response) -> bool:
+    """503 是否为文档化的可重试形状：``error.code == service_unavailable``。
 
-    deadline = time.time() + 30.0
+    只认通用错误结构 ``{"error":{"code":"service_unavailable",...}}``（包含会话
+    续期未提交这类观测到的失败）。非 JSON、结构不符或其它 503 业务码
+    （``database_unavailable``/``node_not_member`` 等）一律返回 False，由调用方
+    立即断言失败，避免真实故障被拖到 30s 截止后才暴露。
+    """
+
+    try:
+        js_body = res.json()
+    except ValueError:
+        return False
+    if not isinstance(js_body, dict):
+        return False
+    js_error = js_body.get("error")
+    if not isinstance(js_error, dict):
+        return False
+    return js_error.get("code") == "service_unavailable"
+
+
+def _wait_import_terminal(server: SimpleNamespace, str_import_id: str) -> dict:
+    """轮询异步血缘导入到终态；接收登记返回的 import_id 不能直接当成功。
+
+    导入队列由 Leader 的独立维护 worker 每 2s sweep 一次；创建本身只入队，
+    QUEUED 任务最小年龄 1s 后即可被正常领取。故整体轮询窗口取 30s（2s sweep
+    周期 + 1s 最小年龄 + 解析/终态余量），用单调时钟计量总耗时。
+
+    GET 仅在 503 且错误码为 ``service_unavailable``（如会话续期未提交）时按服务端
+    契约重试，避免瞬时 503 导致偶发失败；其它 503（含非 JSON/畸形正文与
+    ``database_unavailable`` 等业务码）立即断言失败，不在 30s 截止内拖住真实故障。
+    """
+
+    deadline = time.monotonic() + 30.0
     js_task = {}
-    while time.time() < deadline:
+    str_last_retry = ""
+    while time.monotonic() < deadline:
         res = requests.get(
             server.endpoint + f"/v1/lineage/imports/{str_import_id}",
             headers=server.admin.headers,
             timeout=30,
         )
+        if res.status_code == 503 and _retryable_import_503(res):
+            # 仅文档化的 503 service_unavailable 可重试；记下最近一次响应便于超时诊断。
+            str_last_retry = res.text
+            time.sleep(0.5)
+            continue
         assert res.status_code == 200, res.text
         js_task = res.json()
         if js_task.get("state") in _TERMINAL_IMPORT_STATES:
             break
         time.sleep(0.2)
-    assert js_task.get("state") in _TERMINAL_IMPORT_STATES, js_task
+    str_diag = "" if not str_last_retry else f"（最近一次可重试 503：{str_last_retry}）"
+    assert js_task.get("state") in _TERMINAL_IMPORT_STATES, f"{js_task!r}{str_diag}"
     assert js_task["state"] == "SUCCEEDED", js_task
     return js_task
 
@@ -213,7 +250,9 @@ def _import_items(server: SimpleNamespace, str_import_id: str) -> list[dict]:
 def _summary_record_id(str_episode_id: str) -> str:
     """接收器为 summary 生成的稳定 record_id（用于把证据定位回具体 episode）。"""
 
-    return "online-feedback/summary/" + _sha(str_episode_id.encode())[:32]
+    str_prefix, str_attempt = str_episode_id.rsplit("/attempt-", 1)
+    str_canonical = f"{str_prefix}/attempt-{int(str_attempt)}"
+    return "online-feedback/summary/" + _sha(str_canonical.encode())[:32]
 
 
 def _get_evidence(server: SimpleNamespace, str_evidence_id: str) -> dict:

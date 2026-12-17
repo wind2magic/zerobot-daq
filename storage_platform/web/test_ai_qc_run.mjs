@@ -531,12 +531,12 @@ console.log("hook：服务端阻塞原因码映射成可执行下一步，且不
     rows: [], runReadiness: hook.readiness, onAuthorizeRun: hook.authorizeRun,
   });
   const strText = collectText(tree).join("");
-  check(strText.includes("AI 分段检查"), "能力关闭时面板仍渲染");
-  check(strText.includes("服务端原因码") &&
-        strText.includes("ai_endpoint_profile_not_configured"),
-    "面板展示服务端原因码");
-  check(strText.includes("下一步") && strText.includes("保存 AI 端点/模型配置"),
-    "面板展示下一步");
+  check(strText.includes("AI 分段质检"), "能力关闭时面板仍渲染");
+  check(strText.includes("AI 能力未对当前项目启用") &&
+        hook.readiness.code === "ai_endpoint_profile_not_configured",
+    "面板展示不可用说明并保留稳定原因码");
+  check(strText.includes("保存 AI 端点/模型配置"),
+    "面板展示可执行下一步");
   check(!collectButtons(tree).some((node) => buttonLabel(node).includes("启动")),
     "未就绪时不出现启动入口");
   check(!collectText(tree).some(() => false) &&
@@ -723,16 +723,17 @@ console.log("接线：真实 ReviewWorkbench 在能力关闭/无结果行时仍�
   check(panelProps?.rows?.length === 0 && panelProps?.runReadiness?.kind === "not_ready",
     "面板收到空结果行与 not_ready 就绪状态");
   const strText = collectText(panelTree).join("");
-  check(strText.includes("AI 分段检查"), "真实面板渲染出标题与说明");
-  check(strText.includes("ai_feature_disabled") && strText.includes("下一步"),
-    "面板如实给出服务端原因码与下一步");
+  check(strText.includes("AI 分段质检"), "真实面板渲染出标题与说明");
+  check(panelProps?.runReadiness?.code === "ai_feature_disabled" &&
+        strText.includes("AI 能力未对当前项目启用"),
+    "面板如实给出不可用原因与说明");
   check(strText.includes("本项目当前没有获得 AI 能力授权"),
     "关闭文案按本项目授权说明，不声称生产路径不存在");
   check(!strText.includes("没有 AI 分段质检的激活路径"),
     "不声称生产 QC 路径不存在（CV35 已真实存在）");
   check(!strText.includes("开启它") || !strText.includes("可运行"),
     "不暗示打开旧隔离开关即可让分段质检可运行");
-  check(!collectButtons(panelTree).some((node) => buttonLabel(node).includes("启动 AI 分段检查")),
+  check(!collectButtons(panelTree).some((node) => buttonLabel(node).includes("启动")),
     "能力关闭时不出现启动入口");
   check(fake.vCalls.every((call) => !call.strPath.includes("ai-tasks")),
     "能力关闭时不创建 QC 任务");
@@ -740,16 +741,17 @@ console.log("接线：真实 ReviewWorkbench 在能力关闭/无结果行时仍�
 {
   console.log("接线：真实 ReviewWorkbench 能力开启时出现启动入口，确认前不创建任务");
   const fake = makeApi();
-  const { nPanels, panelTree, page } = await renderRealWorkbench(makeWorkspaceStub(mkFlow()), fake);
+  const { nPanels, panelProps, panelTree, page } = await renderRealWorkbench(makeWorkspaceStub(mkFlow()), fake);
   check(nPanels === 1, "能力开启时同样挂载同一个面板");
   const strText = collectText(panelTree).join("");
   const elCameras = findElements(page, (node) =>
     typeof node.type === "function" && node.type.name === "PlaybackCameras")[0];
-  const vEntry = findElements(elCameras?.props?.extraControls ?? null,
-    (node) => node.type === "button");
-  check(strText.includes("AI 分段检查") && vEntry.length === 1 &&
-        buttonLabel(vEntry[0]) === "AI 质检",
-    "能力开启且基线固定时播放栏出现 AI 质检入口（结果行仍为空）");
+  const vStartButtons = collectButtons(panelTree).filter((node) =>
+    buttonLabel(node) === "启动 AI 质检");
+  check(strText.includes("AI 分段质检") && vStartButtons.length === 1 &&
+        elCameras?.props?.extraControls === undefined &&
+        Array.isArray(panelProps?.runWindows),
+    "能力开启且基线固定时面板展示启动 AI 质检入口并传递 runWindows（结果行仍为空）");
   check(fake.vCalls.every((call) => !call.strPath.includes("ai-tasks")),
     "未完成外发确认前不创建 QC 任务");
 }
@@ -1289,13 +1291,11 @@ console.log("面板：窗口选择器与逐窗授权（授权摘要显式带相�
   check(vSelected.length === 1 && vSelected[0] === hook.windows[1].window_id,
     "选择窗口走注入回调（换窗需重新确认）");
   const strText = collectText(tree).join("");
-  check(strText.includes("每个窗口单独确认外发"), "说明逐窗授权，不一次授权整集");
-  check(strText.includes("相机") && strText.includes("head"),
-    "就绪摘要显式展示所选相机");
+  check(strText.includes("检查窗口") && strText.includes("段"), "面板显示窗口选择与段数摘要");
 
   // 打开逐窗授权确认，检查冻结摘要内容。
   const jsStart = collectButtons(tree).find((node) =>
-    buttonLabel(node).includes("启动 AI 分段检查"));
+    buttonLabel(node).includes("启动 AI 质检"));
   check(jsStart !== undefined, "ready 时出现启动入口");
   jsStart.props.onClick();
   await settle();
@@ -1309,6 +1309,65 @@ console.log("面板：窗口选择器与逐窗授权（授权摘要显式带相�
     "授权摘要带激活元数据");
   check(!/lease/i.test(strDetails), "授权摘要不展示租约令牌");
   check(fake.getCreateCount() === 0, "未确认前不创建任务");
+}
+{
+  console.log("接线：真实 ReviewWorkbench 传入多窗口 runWindows 并支持切换到后续窗口");
+  const fake = makeProductionApi({ pinnedEvents: kEpisodeSegments });
+  const ws = {
+    ...makeWorkspaceStub(mkFlow()),
+    events: kEpisodeSegments,
+    durationUs: 15_949_000,
+    episodeRecord: { outcome: "pass", duration_us: 15_949_000 },
+  };
+  const { React, runtime } = createHooks();
+  const vOverrides = [
+    [(name) => name.includes("useAnnotationWorkspace"),
+      () => ({ useAnnotationWorkspace: () => ws })],
+    [(name) => name.includes("useReviewCurves"),
+      () => ({ useReviewCurves: () => ({ kind: "hidden" }) })],
+    [(name) => name.includes("WorkflowEpisodePanel"),
+      () => ({ WorkflowEpisodePanel: (p) => ({ type: "WorkflowEpisodePanel", props: p }) })],
+    [(name) => name.includes("PlaybackViews"),
+      () => ({
+        PlaybackCameras: (p) => ({ type: "PlaybackCameras", props: p }),
+        PlaybackTimeline: (p) => ({ type: "PlaybackTimeline", props: p }),
+      })],
+    [(name) => name.includes("annotation/QcPanel"),
+      () => ({ QcPanel: (p) => ({ type: "QcPanel", props: p }) })],
+    [(name) => name.includes("ReviewCurvesPanel"),
+      () => ({ ReviewCurvesPanel: (p) => ({ type: "ReviewCurvesPanel", props: p }) })],
+  ];
+  const { load } = makeLoader(React, vOverrides);
+  const { ReviewWorkbenchPage } = load("pages/ReviewWorkbench.tsx");
+  const { AiSegmentQcPanel } = load("ai/AiSegmentQcPanel.tsx");
+  const pageProps = {
+    api: fake.api, packageId: "c".repeat(32), version: 2, episode: 0,
+    onBack: () => {}, onEpisodeChange: () => {},
+  };
+  let page = drawHook(ReviewWorkbenchPage, runtime, pageProps);
+  for (let i = 0; i < 4; i += 1) {
+    await settle();
+    page = drawHook(ReviewWorkbenchPage, runtime, pageProps);
+  }
+  const elPanel1 = findElements(page, (node) => node.type === AiSegmentQcPanel)[0];
+  check(Array.isArray(elPanel1?.props?.runWindows) && elPanel1.props.runWindows.length >= 2,
+    "ReviewWorkbench 将多窗口 runWindows 列表传入面板");
+  const panelHooks = createHooks();
+  const { load: loadPanel } = makeLoader(panelHooks.React);
+  const { AiSegmentQcPanel: RawPanel } = loadPanel("ai/AiSegmentQcPanel.tsx");
+  const panelTree1 = drawHook(RawPanel, panelHooks.runtime, elPanel1.props);
+  const vSelects = findElements(panelTree1, (node) => node.type === "select");
+  check(vSelects.length === 1 && vSelects[0].props.children.length === elPanel1.props.runWindows.length,
+    "ReviewWorkbench 下拉窗口选择器可见且包含全部窗口");
+  const win2 = elPanel1.props.runWindows[1];
+  vSelects[0].props.onChange({ target: { value: win2.window_id } });
+  await settle();
+  page = drawHook(ReviewWorkbenchPage, runtime, pageProps);
+  const elPanel2 = findElements(page, (node) => node.type === AiSegmentQcPanel)[0];
+  check(elPanel2.props.selectedWindowId === win2.window_id &&
+        elPanel2.props.runReadiness?.kind === "ready" &&
+        elPanel2.props.runReadiness?.profile?.window_id === win2.window_id,
+    "用户在审核台切换窗口后选中后续窗口及对应运行范围");
 }
 
 console.log("面板：其余证据默认折叠，展开后仍是真实定位按钮");

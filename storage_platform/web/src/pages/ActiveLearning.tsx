@@ -16,14 +16,38 @@
  * - 复采进度把「历史入账」与「当前有效/失效/未知」分开显示：旧后端缺字段一律写「未知」，
  *   不拿旧别名或目标值顶替；复核只在写权限下对记录列表里的原交付追加，不改写原记录。
  * - 结论性判断（weak/regressed/not_evaluated…）只来自人工输入，页面不按指标自动分类。
+ *
+ * 复采建议（P1 操作员视图）：
+ * - 实现位于 `src/activeLearning/`：`RecollectionPreviewPanel.tsx`（懒加载分包，自带状态与确认
+ *   对话框）、`ProposalBindingPanel.tsx`（计划侧绑定）与 `recollectionPreview.ts`（类型、文案与
+ *   纯格式化函数）。本页只保留能力判断、计划类型与面板摆放，承接写入仍走 `writePlan`。
+ * - 「复采建议预览」只调用已实现的只读计算入口 `POST /v1/active-learning/recollection-preview`，
+ *   不创建计划、不占用采集额度；请求体固定四个字段，承接计划时原样回传。
+ * - 每处内容都标出「生产方声明」或「平台核验」：训练回传的消费与逐案例评估是生产方声明，
+ *   平台只核对固定文件字节、身份、关联与覆盖；摘要、缺口、计数、决策、库存范围与在途承诺
+ *   是平台核验结果。平台无法判断生产方数据是否为模拟数据，页面不替它断言。
+ * - 承接入口按建议类别分别门控：`recollect_demo` 需要 `recollection_proposal_enabled`（cv=41），
+ *   `annotate_existing` 需要 `recollection_annotation_proposal_enabled`（cv=43）；缺字段一律按未开启，
+ *   不把不支持的写操作发给旧集群。门控只影响承接入口，预览与逐组诊断（决策、原因码、计数、
+ *   库存候选）照常显示；人工草稿里的标注额度不经过固定提案，不受这两个字段影响。
+ * - 缺字段一律显示「未知」，不拿 0 或目标值顶替。
+ * - 采集任务的额度分配、缺额结项与取消释放由采集任务记录；本页只在绑定面板里显示服务端
+ *   随计划详情/导出给出的只读投影 `recollection_work_items`（任务、结算方式与结项事实），
+ *   不推算、不改写，也不在没有路由的情况下伪造「单个采集任务」跳转。
  */
 
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ApiClient, describeApiError, SpApiError } from "../api/client";
 import { useConfirmAction } from "../components/ConfirmDialog";
 import { CopyableId } from "../components/CopyableId";
 import { useAuth } from "../auth/AuthProvider";
+import { ProposalBindingPanel } from "../activeLearning/ProposalBindingPanel";
+// 只取类型：面板与本页共用同一份只读投影形状，运行时仍各自独立（不把懒加载分包拉进来）。
+import type { RecollectionWorkItems } from "../activeLearning/recollectionPreview";
 import styles from "./activeLearning.module.css";
+
+// 复采建议面板按路由懒加载：低频、重表单，放进独立分包（面板自带状态与确认对话框）。
+const RecollectionPreviewPanel = lazy(() => import("../activeLearning/RecollectionPreviewPanel"));
 
 // ---- 服务端形状（按 src/engine/engine_active_learning.cpp 当前实现） ----
 
@@ -200,6 +224,26 @@ interface PlanView {
   records?: PlanRecord[];
   /** 该版本（须已确认）的复采进度；草稿或没有计数时可能缺失/为空数组。 */
   recollection_progress?: RecollectionProgress[];
+  /** 已确认版本的固定正文引用；采集任务承接计划时必须用它，不能用 selection_digest。 */
+  plan_ref?: { plan_id?: string; revision?: number; sha256?: string };
+  /** 承接复采建议时随计划正文保存的固定预览请求与分组摘要。 */
+  proposal_ref?: { preview?: unknown; proposal_digest?: string };
+  /**
+   * 引用本版本固定正文引用的采集工作只读投影；仅「已确认且承接提案」的版本由服务端附加，
+   * 读取不可用时只有 `status` 与空数组。展示全部交给 `ProposalBindingPanel`，本页不推算。
+   */
+  recollection_work_items?: RecollectionWorkItems;
+  /** 服务端核验后写入的提案绑定；不可由客户端提交。 */
+  proposal_binding?: {
+    task_id?: string;
+    scene_id?: string;
+    proposal_digest?: string;
+    input_digest?: string;
+    observed_state_digest?: string;
+    suggested_new_qualified_count?: number;
+    instruction?: string;
+    recollection_target?: number;
+  };
 }
 
 interface PlanExport {
@@ -211,6 +255,8 @@ interface PlanExport {
   events: unknown[];
   records: unknown[];
   recollection_progress?: RecollectionProgress[];
+  /** 导出正文同样带采集工作只读投影；导出文件原样下载，本页不加工。 */
+  recollection_work_items?: RecollectionWorkItems;
 }
 
 // ---- 文案表 ----
@@ -269,6 +315,11 @@ const kCodeHint: Record<string, string> = {
   cluster_version_too_old: "集群尚未全部支持该能力。",
   database_unavailable: "元数据尚未跟上主节点，请稍后重试。",
   invalid_request: "请求内容不完整或超出范围（例如缺少记录序号或复核原因）。",
+  invalid_policy: "复采分析策略文件不是受支持的 v1 格式，或分组字段缺失、越界、重复。",
+  preview_evidence_limit: "预览读取的固定证据超过上限；请拆分或减少引用后重试。",
+  recollection_conflict: "该任务×场景的复采承诺或采集工作尚未处置；先处置或合并，不重复分配同一缺口。",
+  recollection_quota_exceeded: "同一承诺下的累计分配量已超过计划复采目标。",
+  active_recollection_pending: "同一任务×场景已有正在执行的复采承诺；先结清或结算采集任务，再取消计划。",
 };
 
 const kPlanIdPattern = /^[a-f0-9]{32}$/;
@@ -810,7 +861,19 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
   const strProject = session?.current_project_id ?? "";
 
   // 能力与项目读数
-  const [optCap, setOptCap] = useState<{ enabled: boolean; inspection_policy?: string } | null>(null);
+  const [optCap, setOptCap] = useState<{
+    enabled: boolean;
+    inspection_policy?: string;
+    /** 固定提案承接（cv=41，复采建议）；缺键按未开启处理。 */
+    recollection_proposal_enabled?: boolean;
+    /**
+     * 固定待标注提案承接（cv=43，只承接 annotate_existing）；缺键按未开启处理。
+     *
+     * 与 cv=41 分开判断：集群只支持 cv=41 时仍可承接新采建议，但不会给出待标注承接入口；
+     * 缺字段不是「未知」，按未开启处理，避免把不支持的写操作发给旧集群。
+     */
+    recollection_annotation_proposal_enabled?: boolean;
+  } | null>(null);
   const [strCapError, setStrCapError] = useState<string | null>(null);
   const [bCapLoading, setBCapLoading] = useState(true);
 
@@ -874,6 +937,12 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
   const bCapEnabled = optCap?.enabled === true;
   const bCanWrite = ((session?.projects.find((p) => p.project_id === strProject)?.can_write ?? false)
     && (api.isAdmin || api.hasPermission("data.manage"))) && bCapEnabled;
+  // 预览与提案承接都另需训练交付权限；权限表显式列出且不含该权限时才隐藏入口。
+  const bCanPreview = bCanWrite && api.hasPermission("training.deliver");
+  const bProposalEnabled = optCap?.recollection_proposal_enabled === true;
+  // 待标注提案承接独立门控（cv=43）：缺字段按未开启；不影响上面的 cv=41 复采承接，
+  // 也不影响人工草稿里的标注额度（那条路径不经过固定提案）。
+  const bAnnotationProposalEnabled = optCap?.recollection_annotation_proposal_enabled === true;
 
   // ---- 读取能力 ----
 
@@ -1377,7 +1446,7 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
     }
     const bOk = await requestConfirm({
       strTitle: "取消这份计划？",
-      strMessage: <p>取消只会追加一条事件；已经确认并占用的工作项不会自动重新分配。取消后本页不再写入该计划。</p>,
+      strMessage: <p>取消只会追加一条事件；已经确认并占用的工作项不会自动重新分配。固定提案复采计划须先安全处置采集任务、执行单和结项反馈。取消后本页不再写入该计划。</p>,
       strConfirmLabel: "取消计划",
       strCancelLabel: "返回",
       bDanger: true,
@@ -1587,6 +1656,30 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
     } catch (err) {
       if (apiRef.current === api) setPlanError(describeFailure(err));
     }
+  }
+
+  // ---- 复采提案承接（面板组装正文，这里走既有写通道并回填计划视图） ----
+
+  /**
+   * 提交一份承接复采建议的计划草稿。
+   *
+   * 正文由 `RecollectionPreviewPanel` 组装（`proposal_ref.preview` 原样回传预览请求），
+   * 写入、意图级幂等键与单一在途仍由 `writePlan` 负责；成功后与「生成计划草稿」同样回填视图。
+   */
+  async function createProposalPlan(jsBody: Record<string, unknown>): Promise<PlanView | null> {
+    const jsPlan = await writePlan<PlanView>("plans", jsBody, { reloadLists: true });
+    if (jsPlan === null) return null;
+    setOptTarget({ plan_id: jsPlan.plan_id, revision: jsPlan.revision });
+    setOptPlan(jsPlan);
+    setOptSaved(jsPlan);
+    setBRevising(false);
+    setArrDraft(draftFromPlan(jsPlan.groups));
+    setStrInventoryChoice(text(jsPlan.inventory_id));
+    setSetRefs(new Set((jsPlan.feedback_refs ?? []).map((r) => `${r.feedback_id}|${r.revision}`)));
+    setStrChangeReason("");
+    setStrConfirmReason("");
+    setStrCancelReason("");
+    return jsPlan;
   }
 
   // ---- 渲染 ----
@@ -1899,6 +1992,8 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
                 </p>
               )}
 
+              <ProposalBindingPanel plan={optOpenPlan ?? optSaved} />
+
               <ErrorBlock strError={planError} />
               {arrConflicts.length > 0 && (
                 <ul className={styles.conflictList} role="alert">
@@ -2089,6 +2184,19 @@ export function ActiveLearningPage({ api }: { api: ApiClient }) {
               )}
             </section>
           </div>
+
+          <Suspense fallback={<p className={styles.muted}>正在加载复采建议面板…</p>}>
+            <RecollectionPreviewPanel
+              api={api}
+              arrFeedback={arrFeedback}
+              arrInventory={arrInventory}
+              bCanPreview={bCanPreview}
+              bProposalEnabled={bProposalEnabled}
+              bAnnotationProposalEnabled={bAnnotationProposalEnabled}
+              bPlanBusy={bPlanBusy}
+              onCreatePlan={createProposalPlan}
+            />
+          </Suspense>
 
           <section className="card" aria-labelledby="al-plans">
             <div className={styles.sectionHead}>

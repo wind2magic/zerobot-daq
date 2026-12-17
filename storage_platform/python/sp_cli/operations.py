@@ -44,7 +44,7 @@ TRAINING_ACTION_CHOICES: tuple[str, ...] = (
     "purge",
 )
 
-# operator routes (182); worker leases are deliberately separate below.
+# Operator routes. Worker leases are deliberately separate below.
 ROUTES: tuple[Operation, ...] = (
 
     # auth
@@ -104,6 +104,10 @@ ROUTES: tuple[Operation, ...] = (
     Operation(("admin", "quality-activation-get"), "GET", "/v1/admin/quality/activation", "Show project quality activation."),
     Operation(("admin", "lineage-rebuild-create"), "POST", "/v1/admin/lineage/rebuilds", "Start a lineage rebuild.", body="json"),
     Operation(("admin", "lineage-rebuild-get"), "GET", "/v1/admin/lineage/rebuilds/{id}", "Show a lineage rebuild."),
+    Operation(("admin", "project-qc-worker-readiness-get"), "GET", "/v1/admin/projects/{id}/qc-worker-readiness", "Show project QC worker readiness."),
+    Operation(("admin", "project-qc-worker-readiness-set"), "PUT", "/v1/admin/projects/{id}/qc-worker-readiness", "Update project QC worker readiness.", body="json"),
+    Operation(("admin", "lineage-report-blob-gate-enable"), "POST", "/v1/admin/lineage/report-blob-gate/enable", "Enable the lineage report blob gate.", body="json"),
+    Operation(("admin", "lineage-report-blob-retire-gate-enable"), "POST", "/v1/admin/lineage/report-blob-retire-gate/enable", "Enable lineage report blob retirement.", body="json"),
 
     # active-learning
     Operation(("active-learning", "capability"), "GET", "/v1/active-learning/capability", "Show active-learning capability."),
@@ -112,6 +116,7 @@ ROUTES: tuple[Operation, ...] = (
     Operation(("active-learning", "feedback-list"), "GET", "/v1/active-learning/feedback", "List active-learning feedback."),
     Operation(("active-learning", "inventory-create"), "POST", "/v1/active-learning/inventories", "Create an active-learning inventory.", body="json"),
     Operation(("active-learning", "inventory-list"), "GET", "/v1/active-learning/inventories", "List active-learning inventories."),
+    Operation(("active-learning", "recollection-preview"), "POST", "/v1/active-learning/recollection-preview", "Preview a recollection request from training feedback.", body="json"),
     Operation(("active-learning", "plan-create"), "POST", "/v1/active-learning/plans", "Create an active-learning plan.", body="json"),
     Operation(("active-learning", "plan-list"), "GET", "/v1/active-learning/plans", "List active-learning plans."),
     Operation(("active-learning", "plan-export"), "GET", "/v1/active-learning/plans/{plan_id}/export", "Export an active-learning plan."),
@@ -152,6 +157,8 @@ ROUTES: tuple[Operation, ...] = (
     Operation(("collection", "revision-create"), "POST", "/v1/collection-tasks/{id}/revisions", "Create a collection task revision.", body="json"),
     Operation(("collection", "revision-activate"), "POST", "/v1/collection-tasks/{id}/revisions/{revision}/activate", "Activate a collection task revision.", body="json"),
     Operation(("collection", "revision-discard"), "POST", "/v1/collection-tasks/{id}/revisions/{revision}/discard", "Discard a collection task revision.", body="json"),
+    Operation(("collection", "handover-list"), "GET", "/v1/collection-tasks/{id}/handovers", "List collection handovers."),
+    Operation(("collection", "return-list"), "GET", "/v1/collection-tasks/{id}/returns", "List collection returns."),
     Operation(("collection", "handover-get"), "GET", "/v1/collection-tasks/{id}/handovers/{transfer_id}", "Show a collection handover."),
     Operation(("collection", "handover-create"), "POST", "/v1/collection-tasks/{id}/handovers", "Create a collection handover.", body="json"),
     Operation(("collection", "return-get"), "GET", "/v1/collection-tasks/{id}/returns/{transfer_id}", "Show a collection return."),
@@ -270,4 +277,5 @@ WORKER_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/v1/ai-tasks/{id}/windows/{window}/begin-call"): "worker ai",
     ("POST", "/v1/ai-tasks/{id}/windows/{window}/result"): "worker ai",
     ("GET", "/v1/ai-tasks/next-qc"): "worker ai",
+    ("POST", "/v1/quality/worker-heartbeat"): "worker quality",
 }

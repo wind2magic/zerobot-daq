@@ -39,7 +39,8 @@ public:
      * @return 无效或已撤销返回 nullopt；空闲或绝对过期抛 401 session_expired。
      */
     virtual std::optional<WebSessionInfo> resolveSession(const std::string &strSessionPlaintext,
-                                                         const std::string &strProjectId = "") = 0;
+                                                         const std::string &strProjectId = "",
+                                                         bool bTouch = true) = 0;
     /** @brief 刷新会话最近活动时间。 */
     virtual void touchSession(const std::string &strSessionPlaintext) = 0;
     /**

@@ -2632,8 +2632,13 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
     } catch (const std::exception &) {
         jsDraft = Json::array();
     }
-    // - 标签必须仍 active（§4.1）：草稿引用了已停用标签时返回 label_conflict。
+    // - 先拒绝未提升的 clip 标签（label_id 缺省/空），再校验标签仍 active（§4.1）。
+    //   序列化器仍要求项目标签，因此未提升事件不可能进入发布数据。
     for (const Json &jsEvent : jsDraft) {
+        if (jsEvent.value("label_id", std::string()).empty()) {
+            return {409, {{"error", {{"code", "label_not_promoted"},
+                                     {"message", "clip 标签必须先提升为项目标签才能提交"}}}}};
+        }
         if (!mapNames.contains(jsEvent.value("label_id", std::string()))) {
             return {409, {{"error", {{"code", "label_conflict"},
                                      {"message", "草稿引用了已停用或不存在的标签"}}}}};
@@ -2683,10 +2688,21 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
                                      {"message", "AI 来源记录形状非法"}}}}};
         }
         // 只读当前标签 revision 与流程基准，不依赖 AI 任务是否仍在保留期。
+        std::set<std::string> setDraftEventIds;
+        for (const Json &jsEvent : jsDraft) {
+            if (jsEvent.is_object()) {
+                setDraftEventIds.insert(jsEvent.value("event_id", std::string()));
+            }
+        }
         for (const Json &jsSource : jsSources) {
             if (!jsSource.is_object() || !jsSource.contains("baseline_target")) {
                 return {503, {{"error", {{"code", "database_unavailable"},
                                          {"message", "AI 来源条目缺少基准"}}}}};
+            }
+            // 事件已不在草稿中表示只是删除/保留墓碑：允许在基准过期后仍移除陈旧来源。
+            // 同一 event_id 重新出现（撤销）仍会走基准复核，避免用陈旧来源恢复。
+            if (!setDraftEventIds.contains(jsSource.value("event_id", std::string()))) {
+                continue;
             }
             std::string strBaselineCode;
             std::string strBaselineMessage;
@@ -2725,13 +2741,15 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
     const bool bLineageRecipeOk =
         buildAnnotationLineageRecipe(strJsonl, u64EpisodeIndex, jsLineageRecipe,
                                      strLineageRecipeError);
-    lineage::LineageStore lineageStoreForSubmit(*m_meta);
-    lineage::FeatureState lineageFeatureForSubmit;
-    if (!lineageStoreForSubmit.readFeature(lineageFeatureForSubmit)) {
+    lineage::AtomicOutboxGateState lineageGate;
+    std::string strLineageGateError;
+    if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
         return {503, {{"error", {{"code", "database_unavailable"},
-                                 {"message", "血缘功能状态读取失败，请重试"}}}}};
+                                 {"message", strLineageGateError}}}}};
     }
-    if (lineageFeatureForSubmit.m_bEnabled && !bLineageRecipeOk) {
+    // §11.1：enabled=false 时不要求投影配方，也不在 apply 产生事实；marker 仍要求正式
+    // 提交使用精确 cv45（见下方 cv 覆盖）。enabled=true 时配方必须有效。
+    if (lineageGate.m_bEnabled && !bLineageRecipeOk) {
         return {422, {{"error", {{"code", "invalid_annotation"},
                                  {"message", "血缘投影配方无效: " + strLineageRecipeError}}}}};
     }
@@ -2835,6 +2853,13 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
         jsSubmitCommand["ai_sources_digest"] = strAiSourcesDigest;
         jsSubmitCommand["ai_adoption_json"] = dumpJson(jsAiCommandAdoptions);
     }
+    // marker 激活后，正式提交（含 AI 提交）一律精确 cv45；enabled=false 仍要求 cv45，
+    // 但 apply 不产生事实/outbox。此覆盖必须位于 AI cv32 之后。
+    if (lineageGate.m_bMarker) {
+        jsSubmitCommand["cv"] = cmd::kAtomicOutboxCommandVersion;
+    }
+    // 配方在可解析时总是携带：即使 Leader 读到的 enabled=false，apply 若按日志顺序已
+    // 先应用了 enable，仍能用同一配方完成投影；apply 的 enabled=false 分支会忽略它。
     if (bLineageRecipeOk) {
         jsSubmitCommand["lineage_recipe"] = jsLineageRecipe;
     }
@@ -2868,8 +2893,10 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
             nStatus = 410;
         } else if (strCode == "cluster_version_too_old" ||
                    strCode == "predecessor_conf_in_flight" ||
-                   strCode == "database_unavailable") {
-            // - 版本门控/在途成员配置/落盘不可用都是“稍后重试”而非业务冲突；
+                   strCode == "database_unavailable" ||
+                   strCode == lineage::kAtomicOutboxRequiredCode ||
+                   jsApply.value("storage_failure", false)) {
+            // - 版本门控/在途成员配置/落盘不可用/过期生产者命令都是“稍后重试”而非业务冲突；
             //   不能折叠成 409 让调用方丢弃草稿。
             nStatus = 503;
         }
@@ -2891,8 +2918,10 @@ EngineResult DistributedEngine::annotationSubmit(const std::string &strProjectId
     // cv26：platform_annotation 事实已由 apply 在同一业务批次写入 outbox（血缘启用时），
     // 不再在提交后做非原子的 best-effort 投影。这里只尝试立即排空，保持“提交后可见”的
     // 既有观感；排空失败不影响已成功提交，outbox 由维护 sweep 继续处理。
-    if (jsSubmitCommand.value("cv", uint64_t{0}) == cmd::kStateConsistencyCommandVersion ||
-        jsSubmitCommand.value("op", std::string()) == cmd::kSubmitAnnotationEpisodeAi) {
+    if (lineageGate.m_bEnabled &&
+        (jsSubmitCommand.value("cv", uint64_t{0}) == cmd::kStateConsistencyCommandVersion ||
+         jsSubmitCommand.value("cv", uint64_t{0}) == cmd::kAtomicOutboxCommandVersion ||
+         jsSubmitCommand.value("op", std::string()) == cmd::kSubmitAnnotationEpisodeAi)) {
         try {
             (void)drainLineageOutbox(strProjectId);
         } catch (const std::exception &errorDrain) {

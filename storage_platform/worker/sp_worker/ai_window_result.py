@@ -4,7 +4,8 @@
 
 - envelope 闭键、`schema_version=1`、task_kind/episode_id/window_id 精确匹配；
 - items/limitations 数量与枚举，空 items 是合法“模型无候选”，不是错误；
-- 标注 item 的 kind、按 kind 的标签白名单、attrs、时间与证据；
+- 标注 item 的 kind、可选的按 kind 标签白名单、attrs、时间与证据；每条建议都
+  必须带非空自由文本 `note`（clip 自身的标签），`label_id` 可以省略；
 - QC item 的 category/severity、`known_rule_ids` 或精确 `AI:<category>`；
 - 时间使用源 Episode 绝对微秒：两端同时为 null，或落在真实窗口内；
 - `evidence_ids` 非空、唯一、32hex，并在本窗已物料化证据白名单内；
@@ -49,6 +50,8 @@ k_max_items = 500
 k_max_evidence_ids_per_item = 128
 k_max_limitations = 5
 k_max_text_chars = 2048
+# 标注 note 是自由文本字幕；按 UTF-8 字节而非字符计数（与后端一致）。
+k_max_note_bytes = 512
 k_max_rule_id_chars = 128
 k_max_object_id_chars = 64
 k_max_safe_integer = 9007199254740991
@@ -61,8 +64,10 @@ k_envelope_keys = frozenset({
 })
 k_annotation_item_keys = frozenset({
     "kind", "label_id", "start_us", "end_us", "attrs", "evidence_ids",
-    "rationale", "confidence",
+    "rationale", "confidence", "note",
 })
+# `label_id` 只是可选的预设标签引用；每条建议都必须有自由文本 `note`。
+k_annotation_item_required_keys = k_annotation_item_keys - {"label_id"}
 k_qc_item_keys = frozenset({
     "category", "severity", "rule_id", "start_us", "end_us", "evidence_ids",
     "message", "recommendation", "confidence",
@@ -80,6 +85,7 @@ k_err_time = "ai_result_time"
 k_err_label = "ai_result_label"
 k_err_evidence = "ai_result_evidence"
 k_err_rule = "ai_result_rule"
+k_err_note = "ai_result_note"
 k_err_limit = "ai_capacity_exceeded"
 
 
@@ -141,6 +147,22 @@ def _require_text(value: Any, n_min: int, n_max: int,
     if not _is_valid_utf8(value):
         raise _fail(k_err_invalid_result, f"{str_name} is invalid", item_index)
     return value
+
+
+def _validate_note(value: Any, item_index: int) -> None:
+    """校验标注 note：非空字符串、合法 UTF-8、<=512 字节。
+
+    与后端事件 note 校验一致：不拒绝控制字符（例如换行）。只校验、不改写：
+    不裁剪、不截断、不做替换；任何违规都 fail closed。
+    """
+    if not isinstance(value, str):
+        raise _fail(k_err_note, "note is not a string", item_index)
+    if not _is_valid_utf8(value):
+        raise _fail(k_err_note, "note is not valid UTF-8", item_index)
+    if not value.strip():
+        raise _fail(k_err_note, "note is empty", item_index)
+    if len(value.encode("utf-8")) > k_max_note_bytes:
+        raise _fail(k_err_note, "note is too long", item_index)
 
 
 def _require_confidence(value: Any, item_index: Optional[int]) -> None:
@@ -268,19 +290,32 @@ def _validate_annotation_item(
     n_window_end_us: int,
     item_index: int,
 ) -> int:
-    """校验一个 ANNOTATION_CANDIDATE item，返回证据引用数。"""
-    if set(js_item.keys()) != k_annotation_item_keys:
+    """校验一个 ANNOTATION_CANDIDATE item，返回证据引用数。
+
+    `label_id` 可选：空白名单时建议只带自由文本 `note`。若出现 `label_id`，
+    仍按该 kind 的冻结白名单逐项校验；`note` 对每条建议都必须存在且非空。
+    """
+    set_keys = set(js_item.keys())
+    if set_keys - k_annotation_item_keys:
         raise _fail(k_err_invalid_result,
-                    "annotation item has unknown or missing keys", item_index)
+                    "annotation item has unknown keys", item_index)
+    if "note" not in js_item:
+        # 既没有 label_id 也没有 note 的建议无法使用；先给出稳定的 note 错误码。
+        raise _fail(k_err_note, "note is missing", item_index)
+    if not k_annotation_item_required_keys <= set_keys:
+        raise _fail(k_err_invalid_result,
+                    "annotation item has missing keys", item_index)
     str_kind = js_item["kind"]
     if not isinstance(str_kind, str) or str_kind not in k_annotation_kinds:
         raise _fail(k_err_invalid_result, "kind is invalid", item_index)
-    str_label_id = js_item["label_id"]
-    if not _is_id(str_label_id):
-        raise _fail(k_err_label, "label_id is not a 32hex ID", item_index)
-    if str_label_id not in map_allowed_labels[str_kind]:
-        raise _fail(k_err_label,
-                    "label_id is not allowed for this item kind", item_index)
+    if "label_id" in js_item:
+        str_label_id = js_item["label_id"]
+        if not _is_id(str_label_id):
+            raise _fail(k_err_label, "label_id is not a 32hex ID", item_index)
+        if str_label_id not in map_allowed_labels[str_kind]:
+            raise _fail(k_err_label,
+                        "label_id is not allowed for this item kind",
+                        item_index)
     _validate_times(js_item, str_kind, n_window_start_us, n_window_end_us,
                     item_index)
     _validate_attrs(js_item["attrs"], item_index)
@@ -289,6 +324,7 @@ def _validate_annotation_item(
     rationale = js_item["rationale"]
     if rationale is not None:
         _require_text(rationale, 1, k_max_text_chars, item_index, "rationale")
+    _validate_note(js_item["note"], item_index)
     _require_confidence(js_item["confidence"], item_index)
     return n_evidence_count
 
@@ -499,6 +535,7 @@ __all__ = [
     "AiWindowResultError",
     "k_annotation_kinds",
     "k_annotation_item_keys",
+    "k_annotation_item_required_keys",
     "k_attrs_keys",
     "k_envelope_keys",
     "k_err_evidence",
@@ -506,12 +543,14 @@ __all__ = [
     "k_err_invalid_result",
     "k_err_label",
     "k_err_limit",
+    "k_err_note",
     "k_err_rule",
     "k_err_time",
     "k_limitations",
     "k_max_evidence_ids_per_item",
     "k_max_items",
     "k_max_limitations",
+    "k_max_note_bytes",
     "k_max_object_id_chars",
     "k_max_rule_id_chars",
     "k_max_safe_integer",

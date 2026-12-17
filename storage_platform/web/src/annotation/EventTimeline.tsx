@@ -5,10 +5,12 @@
  *
  * - 空白处水平拖动创建区间；不足 kDragThresholdPx 按单击处理，避免误建区间。
  * - 空白处单击定位播放头；"瞬时"模式下单击创建瞬时标记。
- * - 拖动事件实体整体平移，拖动两端手柄调整边界；单击选中后在检查器改标签与备注。
- * - 没有可用标签时先保留选区，等用户装填标签后再落成事件。
- * - 键盘创建与拖拽等价：装填标签后 [ 记起点、] 记终点并创建（起讫同帧不创建、
- *   保留起点），瞬时模式按 P 打点，Escape 取消起点，全部先吸附源帧。
+ * - 拖动事件实体整体平移，拖动两端手柄调整边界；单击选中后就地改文字（点已选中的
+ *   事件条即进入行内编辑），标签与备注仍在右侧检查器可改。
+ * - 新建不依赖预设标签：工具栏没选"新建用标签"时事件照样创建，只是没有绑定项目标签
+ *   （label_id 为空）。这类事件条画成虚线并带「未提升」角标，正式提交前必须提升。
+ * - 键盘创建与拖拽等价：[ 记起点、] 记终点并创建（起讫同帧不创建、保留起点），
+ *   瞬时模式按 P 打点，Escape 取消起点，全部先吸附源帧。
  * - 缩放改的是可视窗口时长，拖动定位仍走同一 us↔px 换算。
  * - 指针事件按帧合并：一次拖动每帧最多提交一次，pointerup 前冲刷最后一条。
  */
@@ -20,12 +22,14 @@ import {
   focusAfterRemoval,
   formatUs,
   formatTickAt,
+  kMaxNoteBytes,
   makeIntervalEvent,
   makePointEvent,
   moveEventTo,
   moveTimelineFocus,
   nearestFrameIndex,
   nearestFrameUs,
+  noteBytes,
   nudgeEventEdge,
   resizeEventTo,
   resolveTimelineNavKey,
@@ -37,11 +41,34 @@ import {
 type DragMode =
   | { kind: "none" }
   | { kind: "create"; anchorUs: number; endUs: number }
-  | { kind: "move"; eventIdx: number; grabUs: number; origin: AnnotationEvent }
+  | {
+    kind: "move";
+    eventIdx: number;
+    grabUs: number;
+    origin: AnnotationEvent;
+    // 按下时的 clientX 与"是否拖动过阈值"：用来区分"单击已选中"与"拖动平移"。
+    nStartX: number;
+    bMoved: boolean;
+    // 按下时该事件是否已选中：只有"已选中 + 没拖动"才就地打开文字编辑。
+    bWasSelected: boolean;
+  }
   | { kind: "resize"; eventIdx: number; edge: "start" | "end"; origin: AnnotationEvent };
 
 // 拖动超过该像素阈值才算创建手势，否则按单击处理（避免误建区间）。
 const kDragThresholdPx = 4;
+
+// 项目标签 ID 的形状（服务端分配）：没有合法 label_id 的事件尚未绑定项目标签，
+// 只能靠框内自由文本，正式提交会被拒绝。时间轴据此把事件条标成"未提升"。
+const kProjectLabelId = /^[0-9a-f]{32}$/;
+
+// 行内文字编辑的最小宽度（px）：窄事件条里也要能看清并改完整句标注词。靠右边界时
+// 改为右对齐，避免被轨道容器的 overflow-x 裁掉。
+const kEditorMinPx = 200;
+/** 瞬时事件字幕的最大宽度（px）：菱形旁一行显示，超出用省略号。 */
+const kPointLabelMaxPx = 180;
+
+// 字节计数只在接近上限时出现：剩这么少字节时开始提示（上限的 80%）。
+const kNoteCounterNearBytes = Math.round(kMaxNoteBytes * 0.8);
 
 // 拖动选区时更新画面的最小间隔（毫秒）：视频 seek 是解码器操作，按帧率(60Hz)
 // 连续设置 currentTime 会让三路解码排队、画面卡顿。拖动期间只定位焦点画面，
@@ -57,9 +84,10 @@ const kScrubIntervalMs = 60;
 const kTrackHeightPx = 52;
 const kTrackPadPx = 4;
 
-// 事件条颜色按轨道（事件顺序）取色，同屏内相邻事件范围颜色不同；标签色仍由标签预设
-// 维护（用于标签列表），事件条不复用标签色。色值取 tokens.css 的 --ev-1 .. --ev-10
-// 与 -bg/-bg-alt 底纹变量（明暗双主题 + reduced-transparency 接管），JS 只引用变量名。
+// 事件条颜色按轨道（事件顺序）取色，同屏内相邻事件范围颜色不同；标签色仍由项目的
+// 标签数据维护（用于标签列表与事件条描边），事件条默认不复用标签色。色值取 tokens.css
+// 的 --ev-1 .. --ev-10 与 -bg/-bg-alt 底纹变量（明暗双主题 + reduced-transparency
+// 接管），JS 只引用变量名。
 const kEventPaletteCount = 10;
 
 /**
@@ -114,13 +142,15 @@ const cancelFrame = (nId: number): void => {
  * - editable：为假时不响应创建、平移与改标签。
  * - selectedId / draftKind：选中项与当前新建手势类型（区间或瞬时）。
  * - onEventsChange：第二个参数为 true 表示同一手势内的连续变更，调用方应合并成
- *   一条撤销记录，而不是每个 pointermove 入栈一次。
+ *   一条撤销记录，而不是每个 pointermove 入栈一次。行内文字编辑也走这里提交。
  * - onGestureStart：pointerdown 时调用，调用方据此重置撤销合并状态。
- * - onPendingSelection：没有可用标签时把选区交给调用方保留，null 表示清除。
+ * - onPendingSelection：保留以兼容透传契约（PlaybackViews 原样转发）；新建不再依赖
+ *   预设标签，时间轴只在创建后用它清掉调用方可能残留的选区，不再交出待定选区。
  * - onSeek：定位播放头，拖动时全部相机跟随。
- * - onLabelChange：事件条菜单里直接改标签，不必去右侧检查器。
+ * - onLabelChange：事件条菜单里直接改标签（多个启用标签时仍是必要的入口）。
  * - onRevealEvent：选中事件时把画面定位到它的起点。
- * - armedLabelId：已装填的标签，为 null 时新选区走待定路径。
+ * - armedLabelId：新建事件绑定的项目标签；为 null 时事件仍然创建，只是不绑定标签
+ *   （事件条标为"未提升"，由调用方提供提升为项目标签的入口）。
  */
 export function EventTimeline({
   events,
@@ -159,7 +189,7 @@ export function EventTimeline({
   ) => void;
   onLabelChange: (strEventId: string, strLabelId: string) => void;
   onRevealEvent?: (us: number) => void;
-  // 装填标签；null 表示未装填，新选区走待定路径。装填入口在右侧与 1–9 快捷键。
+  // 新建事件绑定的项目标签；null 表示不绑定（事件条标为"未提升"），创建照常进行。
   armedLabelId: string | null;
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
@@ -168,6 +198,9 @@ export function EventTimeline({
   // React 可能尚未提交因 pointerdown 触发的重渲染，此时从 state 闭包读到的仍是
   // 旧值（kind==="none"），单击会被静默丢弃。ref 在同一事件序列内立即可见。
   const dragRef = useRef<DragMode>({ kind: "none" });
+  // 本次手势是否真的改动了事件几何（吸附后起止变了才算）。与像素阈值一起把
+  // "单击已选中的事件条"与"拖动平移"分开：后者绝不打开文字编辑。
+  const bGeometryChangedRef = useRef(false);
   // 预览带是纯视觉状态，允许滞后一帧。
   const [preview, setPreview] = useState<{ anchorUs: number; endUs: number } | null>(null);
   // 点击事件条弹出的标签菜单（fixed 定位到事件条下方），直接改标签。
@@ -175,6 +208,18 @@ export function EventTimeline({
     { strEventId: string; nX: number; nY: number; bAbove: boolean } | null
   >(null);
   const refMenu = useRef<HTMLDivElement>(null);
+  // 行内文字编辑：同一时刻只编辑一个事件条。strDraft 是未提交的输入，提交时才经
+  // onEventsChange 写回（自动保存与 AI 草稿链路都不受影响）。
+  const [editing, setEditing] = useState<{ strEventId: string; strDraft: string } | null>(null);
+  // 镜像到 ref：blur 与"卸载"可能同时发生，用 ref 判定"这次提交还有效吗"，
+  // 避免取消后又被迟到的 blur 写回旧文本。
+  const refEditingId = useRef<string | null>(null);
+  const refEditor = useRef<HTMLTextAreaElement | null>(null);
+  // 本次编辑是否真的改过输入：没改过就关闭，不写回（也不把 textarea 归一化过的
+  // CRLF 之类的差异当成"用户改动"）。
+  const bEditedRef = useRef(false);
+  // 上一次输入因超出字节上限被拒绝（计数提示转成警示态）。
+  const [bNoteBlocked, setBNoteBlocked] = useState(false);
 
   // 菜单打开时：Escape 关闭；点菜单外关闭（不再用盖住整页的 backdrop）。
   useEffect(() => {
@@ -196,10 +241,11 @@ export function EventTimeline({
     };
   }, [menu]);
   // 键盘创建区间或瞬时标记：[ 记起点、] 记终点并创建、瞬时模式 P 直接打点、
-  // Escape 取消起点。只在可编辑且已装填标签时生效；起终点经 makeIntervalEvent /
-  // makePointEvent 吸附源帧，与 pointer 拖拽同一创建链路，不另造吸附逻辑。
+  // Escape 取消起点。只在可编辑时生效；起终点经 makeIntervalEvent / makePointEvent
+  // 吸附源帧，与 pointer 拖拽同一创建链路，不另造吸附逻辑。没选"新建用标签"时事件
+  // 照样创建，只是不绑定项目标签（未提升）。
   const onTrackKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!editable || armedLabelId === null) return;
+    if (!editable) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Escape") {
       if (anchorKeyUs === null) return;
@@ -223,7 +269,7 @@ export function EventTimeline({
       // 与 pointer 手势的"拖动过阈值才建区间"同一口径，保留起点让用户继续移动播放头。
       if (Math.min(anchorKeyUs, endUs) === Math.max(anchorKeyUs, endUs)) return;
       onGestureStart();
-      onEventsChange([...events, makeIntervalEvent(frames, anchorKeyUs, endUs, armedLabelId)]);
+      onEventsChange([...events, makeIntervalEvent(frames, anchorKeyUs, endUs, armedLabelId ?? "")]);
       setAnchorKeyUs(null);
       onPendingSelection(null);
       return;
@@ -232,16 +278,16 @@ export function EventTimeline({
       e.preventDefault();
       e.stopPropagation();
       onGestureStart();
-      onEventsChange([...events, makePointEvent(frames, currentUs, armedLabelId)]);
+      onEventsChange([...events, makePointEvent(frames, currentUs, armedLabelId ?? "")]);
       onPendingSelection(null);
     }
   };
 
-  // 起点缓存只在"区间"模式下有意义：切到瞬时/只读/取消装填时清掉，避免陈旧起点
-  // 在恢复装填后被误当成新区间的起点。
+  // 起点缓存只在"区间"模式下有意义：切到瞬时/只读/取消时清掉，避免陈旧起点在之后的
+  // 键盘创建里被误当成新区间的起点。
   useEffect(() => {
-    if (draftKind !== "interval" || !editable || armedLabelId === null) setAnchorKeyUs(null);
-  }, [draftKind, editable, armedLabelId]);
+    if (draftKind !== "interval" || !editable) setAnchorKeyUs(null);
+  }, [draftKind, editable]);
 
   // 拖动选区时的定位节流：每个 rAF 都 seek 三路视频会让解码器排队，拖动越快越卡。
   // 10Hz 左右更新画面，松开时再精确落到终点；时间轴与选区本身不受此限制。
@@ -351,6 +397,92 @@ export function EventTimeline({
 
   const sorted = useMemo(() => sortEvents(events), [events]);
   const vSorted = sorted;
+
+  // ---- 事件条文字：显示与行内编辑 ----
+  //
+  // 显示口径：优先备注（自由文本，AI 导入也会写它），其次标签名，最后"未命名"。
+  const fnCaption = (ev: AnnotationEvent): string => {
+    const strNote = ev.note?.trim() ?? "";
+    if (strNote !== "") return strNote;
+    return labels.find((l) => l.label_id === ev.label_id)?.name ?? "未命名";
+  };
+
+  // 打开行内编辑：只读时不打开；已在编辑同一事件时不重置输入。
+  const fnOpenEditor = (ev: AnnotationEvent) => {
+    if (!editable) return;
+    if (refEditingId.current === ev.event_id) return;
+    refEditingId.current = ev.event_id;
+    // 输入框保留原文（含换行/制表符）：服务端只要求是合法 UTF-8 且 ≤512 字节，
+    // AI 导入的标注词可能带换行，不能在打开时就被改写。
+    bEditedRef.current = false;
+    setEditing({ strEventId: ev.event_id, strDraft: ev.note ?? "" });
+    setBNoteBlocked(false);
+    setMenu(null);
+  };
+
+  // 提交：走 onEventsChange（与拖动、检查器同一条自动保存 / AI 草稿链路）。
+  // 文本按原样写回（不做 trim、不删控制字符）；整段都是空白时按"没有备注"处理，
+  // 事件条回落到标签名。没改过就关闭，不产生一条无意义的撤销记录。
+  const fnCommitEditor = (strEventId: string, strText: string) => {
+    if (refEditingId.current !== strEventId) return;
+    refEditingId.current = null;
+    const bEdited = bEditedRef.current;
+    bEditedRef.current = false;
+    const ev = events.find((item) => item.event_id === strEventId);
+    if (bEdited && ev !== undefined) {
+      const bBlank = strText.trim() === "";
+      onEventsChange(events.map((item) => {
+        if (item.event_id !== strEventId) return item;
+        return bBlank ? { ...item, note: undefined } : { ...item, note: strText };
+      }));
+    }
+    setEditing(null);
+    setBNoteBlocked(false);
+  };
+
+  // 取消：丢弃输入，不写回任何内容。
+  const fnCancelEditor = (strEventId: string) => {
+    if (refEditingId.current !== strEventId) return;
+    refEditingId.current = null;
+    bEditedRef.current = false;
+    setEditing(null);
+    setBNoteBlocked(false);
+  };
+
+  // 编辑器挂载后把焦点与选区放进输入框：打开即可整段替换，也可用方向键改局部。
+  useEffect(() => {
+    if (editing === null) return;
+    const el = refEditor.current;
+    if (el === null) return;
+    el.focus({ preventScroll: true });
+    el.select();
+  }, [editing?.strEventId]);
+
+  // 被编辑的事件消失（删除 / 撤销 / 切 episode）时收起编辑器，不留下悬空输入框。
+  useEffect(() => {
+    if (editing === null) return;
+    if (sorted.some((ev) => ev.event_id === editing.strEventId)) return;
+    refEditingId.current = null;
+    bEditedRef.current = false;
+    setEditing(null);
+    setBNoteBlocked(false);
+  }, [editing, sorted]);
+
+  // 只读时不允许留着编辑器（编辑权被收回时收起，不静默提交）。
+  useEffect(() => {
+    if (editable || editing === null) return;
+    refEditingId.current = null;
+    bEditedRef.current = false;
+    setEditing(null);
+    setBNoteBlocked(false);
+  }, [editable, editing]);
+
+  // 标签菜单只在"确实有得选"时才提供入口：启用标签多于一个才需要切换。
+  const vActiveLabels = useMemo(
+    () => labels.filter((l) => l.active && l.label_id),
+    [labels],
+  );
+
   const nNextIdx = vSorted.findIndex((ev) => ev.start_us > currentUs + 1);
   const nPrevIdx = (() => {
     for (let i = vSorted.length - 1; i >= 0; i -= 1) {
@@ -422,6 +554,16 @@ export function EventTimeline({
       fnOpenMenu(sorted[nIdx], itemRefs.current[nIdx]);
       return;
     }
+    // 已选中的事件条按 Enter（或 F2）就地改文字：与"再次单击"同一入口，键盘用户
+    // 不必先去右侧检查器。未选中时 Enter 仍然是"选中"，不改变原有导航语义。
+    if (editable && !e.ctrlKey && !e.metaKey && !e.altKey
+        && (e.key === "F2" || (e.key === "Enter" && selectedId === sorted[nIdx].event_id))) {
+      e.preventDefault();
+      e.stopPropagation();
+      onSelect(sorted[nIdx].event_id);
+      fnOpenEditor(sorted[nIdx]);
+      return;
+    }
     const strKey = resolveTimelineNavKey(e.key);
     if (strKey === "") return;
     e.preventDefault();
@@ -487,17 +629,14 @@ export function EventTimeline({
     // 松开时强制定位到终点：节流可能吞掉了最后一次移动，不能让画面停在上一帧。
     scrubTo(endUs, true);
     const nSpanPx = Math.abs(toPx(endUs) - toPx(drag.anchorUs));
-    const labelId = armedLabelId;
+    // 没选"新建用标签"时事件照常创建，只是不绑定项目标签（事件条标为"未提升"）。
+    const strLabelId = armedLabelId ?? "";
     if (nSpanPx < kDragThresholdPx) {
       // 单击空白 = 定位播放头（逐帧查看）。瞬时标记只在"瞬时"模式下创建，
       // 避免"只是点一下看画面"却被塞进一个事件。
       if (draftKind === "point") {
-        if (labelId !== null) {
-          onEventsChange([...events, makePointEvent(frames, endUs, labelId)]);
-          onPendingSelection(null);
-        } else {
-          onPendingSelection({ kind: "point", startUs: endUs, endUs });
-        }
+        onEventsChange([...events, makePointEvent(frames, endUs, strLabelId)]);
+        onPendingSelection(null);
       } else {
         onSeek(endUs);
         onSelect(null);
@@ -506,21 +645,11 @@ export function EventTimeline({
       return;
     }
     if (draftKind !== "interval") return;
-    if (labelId !== null) {
-      onEventsChange([...events, makeIntervalEvent(frames, drag.anchorUs, endUs, labelId)]);
-      onPendingSelection(null);
-    } else {
-      // 还没有标签：先保留选区，由调用方提示"选择标签创建事件"，
-      // 不静默丢弃用户刚拖出来的时间范围。
-      onPendingSelection({
-        kind: "interval",
-        startUs: Math.min(drag.anchorUs, endUs),
-        endUs: Math.max(drag.anchorUs, endUs),
-      });
-    }
+    onEventsChange([...events, makeIntervalEvent(frames, drag.anchorUs, endUs, strLabelId)]);
+    onPendingSelection(null);
   };
 
-  // 打开标签菜单：只由显式动作触发（双击、右键、条上 caret），单击不再弹菜单。
+  // 打开标签菜单：只由显式动作触发（右键、条上 caret、Shift+Enter），单击不再弹菜单。
   const fnOpenMenu = (ev: AnnotationEvent, el: HTMLElement | null) => {
     if (el === null) return;
     const rect = el.getBoundingClientRect();
@@ -533,11 +662,16 @@ export function EventTimeline({
     });
   };
 
-  // 事件实体单击 = 选中 + 把画面带到起点；读操作不再附带一个写菜单。
+  // 事件实体按下 = 选中 + 把画面带到起点；读操作不再附带一个写菜单。
   const onEventDown = (e: React.PointerEvent<HTMLElement>, nIdx: number) => {
     // 阻止冒泡，否则画布会把这次按下当成"新建区间"的起点。
     e.stopPropagation();
+    // A long event can extend beyond the visible timeline. Keep the option focused
+    // without letting the browser scroll the clipped track to reveal its far edge.
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
     const ev = sorted[nIdx];
+    const bWasSelected = selectedId === ev.event_id;
     onSelect(ev.event_id);
     onRevealEvent?.(ev.start_us);
     if (!editable) return;
@@ -548,42 +682,61 @@ export function EventTimeline({
     el.setPointerCapture(e.pointerId);
     const rect = el.getBoundingClientRect();
     gestureLeftRef.current = rect.left;
+    bGeometryChangedRef.current = false;
     dragRef.current = {
       kind: "move",
       eventIdx: nIdx,
       grabUs: pxToUs(e.clientX - rect.left) - ev.start_us,
       origin: ev,
+      nStartX: e.clientX,
+      bMoved: false,
+      bWasSelected,
     };
   };
 
   const onEventMove = (e: React.PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (drag.kind !== "move" && drag.kind !== "resize") return;
+    // 指针确实离开按下点才算拖动：单击时浏览器仍会送来零位移的 pointermove。
+    if (drag.kind === "move" && !drag.bMoved
+        && Math.abs(e.clientX - drag.nStartX) >= kDragThresholdPx) {
+      dragRef.current = { ...drag, bMoved: true };
+    }
     const us = pxToUs(e.clientX - gestureLeftRef.current);
     // 合并到下一帧执行：一次拖动只按帧提交，pointermove 再密集也不会放大提交次数。
     scheduleMove(() => {
       // 手势在此期间可能已结束（pointerup 已冲刷并把 drag 置 none）。
       const current = dragRef.current;
-      if (current.kind !== "move" && current.kind !== "resize") return;
+      if ((current.kind !== "move" && current.kind !== "resize")
+          || (current.kind === "move" && !current.bMoved)) return;
       const next = [...sorted];
       const nIdx = next.findIndex((ev) => ev.event_id === drag.origin.event_id);
       if (nIdx < 0) return;
-      if (drag.kind === "move") {
-        next[nIdx] = moveEventTo(frames, drag.origin, us - drag.grabUs, totalUs);
-      } else {
-        next[nIdx] = resizeEventTo(frames, drag.origin, drag.edge, us, totalUs);
+      const moved = drag.kind === "move"
+        ? moveEventTo(frames, drag.origin, us - drag.grabUs, totalUs)
+        : resizeEventTo(frames, drag.origin, drag.edge, us, totalUs);
+      if (moved.start_us !== drag.origin.start_us || moved.end_us !== drag.origin.end_us) {
+        bGeometryChangedRef.current = true;
       }
+      next[nIdx] = moved;
       // 一次拖动产生大量 pointermove：标记为合并变更，只留一条撤销记录。
       onEventsChange(next, true);
     });
   };
 
   const onEventUp = () => {
-    if (dragRef.current.kind === "move" || dragRef.current.kind === "resize") {
-      // 先把最后一帧的移动提交掉，再结束手势（否则终点少一帧）。
-      flushMove();
-      dragRef.current = { kind: "none" };
-    }
+    const drag = dragRef.current;
+    if (drag.kind !== "move" && drag.kind !== "resize") return;
+    // 先把最后一帧的移动提交掉，再结束手势（否则终点少一帧）。
+    flushMove();
+    dragRef.current = { kind: "none" };
+    // 单击"已选中"的事件条 = 就地改文字。拖动过、几何变过、只读、手柄手势一律不开
+    // 编辑器：这些是拖动/调边界的手势，不能被文字编辑截走。
+    if (drag.kind !== "move" || !editable) return;
+    if (!drag.bWasSelected || drag.bMoved || bGeometryChangedRef.current) return;
+    const ev = sorted.find((item) => item.event_id === drag.origin.event_id);
+    if (ev === undefined) return;
+    fnOpenEditor(ev);
   };
 
   // 指针捕获统一挂在轨道上，move/up 都先落到这里再按手势类型分发。
@@ -659,8 +812,8 @@ export function EventTimeline({
 
   return (
     <div className="timeline-wrap">
-      {/* 标签不在时间轴上方重复展示（标签清单与装填在右侧「标签预设」+ 1–9 快捷键，
-          见 Annotation 的装填胶囊）；时间轴只留手势工具与轨道。 */}
+      {/* 标签不在时间轴上方重复展示（新建用哪个标签由工具栏的选择器决定）；时间轴只留
+          手势工具与轨道。事件条上的文字是备注（自由文本），就地可改。 */}
       <div className="timeline-toolbar">
         <span className="muted">时间轴</span>
         <label className="zoom">
@@ -949,21 +1102,47 @@ export function EventTimeline({
           const right = bPoint ? left : toPx(ev.end_us);
           const nWidth = Math.max(bPoint ? 18 : 2, right - left);
           const strLabelName = label?.name ?? "未命名";
+          // 事件条上显示的文字：备注（自由文本）优先，其次标签名，最后"未命名"。
+          const strCaption = fnCaption(ev);
+          // 尚未绑定项目标签的事件：只能靠框内自由文本，正式提交会被拒绝。视觉上用虚线
+          // 描边 + 「未提升」角标表达（不只靠颜色），读屏文本里也明说。
+          const bUnpromoted = !kProjectLabelId.test(ev.label_id ?? "");
+          const bEditing = editing !== null && editing.strEventId === ev.event_id;
+          // 编辑态对象（非 null 时才渲染输入框）：const 收窄后闭包里也能安全取用。
+          const jsEdit = bEditing ? editing : null;
+          const bSelected = selectedId === ev.event_id;
+          // 只有"确实有得选"（启用标签多于一个）才给标签菜单入口；单标签项目里
+          // 菜单只有一个选项，不该占据事件条的主要交互。
+          const bShowCaret = editable && !bPoint && bSelected && !bEditing
+            && vActiveLabels.length > 1;
           // 读屏文本（§9）：事件类型、起止时间与选中状态都必须可读，不能只靠视觉/指针。
+          // 备注里的换行折叠成空格，读屏不会把多行标注词念成断句。
+          const strAriaCaption = strCaption.replace(/\s+/g, " ");
           const strAria =
-            `${strLabelName}，${bPoint ? "瞬时" : "区间"}，` +
+            `${strAriaCaption}，${bPoint ? "瞬时" : "区间"}，` +
             `${formatUs(ev.start_us)}${bPoint ? "" : `–${formatUs(ev.end_us)}`}` +
-            `${selectedId === ev.event_id ? "，已选中" : ""}`;
+            `${bUnpromoted ? "，尚未提升为项目标签" : ""}` +
+            `${bSelected ? "，已选中" : ""}` +
+            `${editable ? "，按 Enter 编辑文字" : ""}`;
+          // 编辑器靠右边界时改为右对齐，否则会被轨道容器的 overflow-x 裁掉。
+          const bAnchorRight = right > width - kEditorMinPx;
+          // 瞬时事件的字幕放在菱形旁；靠右边界时翻到左侧，避免被轨道容器的 overflow-x 裁掉。
+          const bPointLabelLeft = bPoint && left > width - kPointLabelMaxPx;
+          // 输入框里的字节数（服务端按 UTF-8 字节限 512，字符数不等于字节数）。
+          const nDraftBytes = jsEdit === null ? 0 : noteBytes(jsEdit.strDraft);
           return (
             <div
               key={ev.event_id}
               ref={(el) => { itemRefs.current[nIdx] = el; }}
               role="option"
-              aria-selected={selectedId === ev.event_id}
+              aria-selected={bSelected}
               aria-label={strAria}
               tabIndex={nIdx === rovingIdx ? 0 : -1}
               className={
-                "event" + (bPoint ? " point" : "") + (selectedId === ev.event_id ? " selected" : "")
+                "event" + (bPoint ? " point" : "") + (bSelected ? " selected" : "")
+                + (bShowCaret ? " has-caret" : "") + (bEditing ? " editing" : "")
+                + (bUnpromoted ? " unpromoted" : "")
+                + (bPointLabelLeft ? " point-label-left" : "")
               }
               style={{
                 // 位置只走 transform：合成层更新，不触发布局与重排。
@@ -979,17 +1158,19 @@ export function EventTimeline({
                 "--ev-color": color,
                 "--ev-bg": strBg,
               } as React.CSSProperties}
-              title={`${label?.name ?? ev.label_id} · ${formatUs(ev.start_us)}${
+              title={bEditing ? undefined : `${strLabelName} · ${formatUs(ev.start_us)}${
                 bPoint ? "" : `–${formatUs(ev.end_us)}`
-              }${ev.note ? ` · ${ev.note}` : ""}`}
+              }${ev.note ? ` · ${ev.note}` : ""}${
+                editable ? " · 再次单击可改文字" : ""
+              }`}
               onKeyDown={(e) => onItemKeyDown(e, nIdx)}
               onFocus={() => setRovingIdx(nIdx)}
               onPointerDown={(e) => onEventDown(e, nIdx)}
               onDoubleClick={(e) => {
+                // 双击不再弹标签菜单：两次单击里第二次已落在"已选中"上，语义就是改文字。
                 e.stopPropagation();
                 onSelect(ev.event_id);
-                onRevealEvent?.(ev.start_us);
-                fnOpenMenu(ev, e.currentTarget);
+                fnOpenEditor(ev);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -999,13 +1180,84 @@ export function EventTimeline({
                 fnOpenMenu(ev, e.currentTarget);
               }}
             >
-              <span className="event-text" aria-hidden="true">{label?.name ?? "未命名"}</span>
-              {editable && !bPoint && selectedId === ev.event_id && (
+              {jsEdit !== null ? (
+                <span className={"event-editor-wrap" + (bAnchorRight ? " anchor-right" : "")}>
+                  {/* textarea 而不是 input：input 会按规范丢掉换行，AI 导入的标注词
+                      可能带换行/制表符，必须能原样打开、原样保存。 */}
+                  <textarea
+                    ref={refEditor}
+                    rows={2}
+                    className={"event-editor" + (nDraftBytes >= kNoteCounterNearBytes ? " has-count" : "")}
+                    value={jsEdit.strDraft}
+                    aria-label={`编辑“${strCaption}”的文字`}
+                    aria-invalid={bNoteBlocked}
+                    aria-describedby={nDraftBytes >= kNoteCounterNearBytes
+                      ? "wb-event-note-counter" : undefined}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      // 输入法组合中（中文候选尚未上屏）：Enter/Escape 属于候选确认/取消，
+                      // 不能提交或关闭编辑器，否则标注词会在选字时被截断。
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        e.stopPropagation();
+                        return;
+                      }
+                      // Enter 提交；Shift+Enter 插入换行（标注词允许换行）。
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        fnCommitEditor(ev.event_id, jsEdit.strDraft);
+                        // 焦点回到事件条：键盘用户接着用方向键导航，不会掉到页面上。
+                        itemRefs.current[nIdx]?.focus();
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        fnCancelEditor(ev.event_id);
+                        itemRefs.current[nIdx]?.focus();
+                        return;
+                      }
+                      // 打字期间不让时间轴与工作台的全局键位（删除/播放/步进）介入。
+                      e.stopPropagation();
+                    }}
+                    onChange={(e) => {
+                      const strNext = e.currentTarget.value;
+                      // 超限输入直接拒绝：不做"截到刚好够"的处理，避免把多字节字符
+                      // 从中间切断，也避免粘贴长文本时被静默改写。控制字符一律放行，
+                      // 上限只看 UTF-8 字节数。
+                      if (noteBytes(strNext) > kMaxNoteBytes) {
+                        e.currentTarget.value = jsEdit.strDraft;
+                        setBNoteBlocked(true);
+                        return;
+                      }
+                      bEditedRef.current = true;
+                      setEditing({ strEventId: ev.event_id, strDraft: strNext });
+                      setBNoteBlocked(false);
+                    }}
+                    onBlur={() => fnCommitEditor(ev.event_id, jsEdit.strDraft)}
+                  />
+                  {nDraftBytes >= kNoteCounterNearBytes && (
+                    <span
+                      id="wb-event-note-counter"
+                      className={"event-editor-count"
+                        + (bNoteBlocked || nDraftBytes >= kMaxNoteBytes ? " at-limit" : "")}
+                      aria-live="polite"
+                    >
+                      {nDraftBytes}/{kMaxNoteBytes} 字节
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="event-text" aria-hidden="true">{strCaption}</span>
+              )}
+              {bShowCaret && (
                 <button
                   type="button"
                   className="event-caret"
                   aria-label={`更改“${strLabelName}”的标签`}
-                  title="更改标签（双击事件条也可打开）"
+                  title="更改标签（右键或 Shift+Enter 也可打开）"
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     onSelect(ev.event_id);
@@ -1016,7 +1268,7 @@ export function EventTimeline({
                   ▾
                 </button>
               )}
-              {editable && !bPoint && selectedId === ev.event_id && (
+              {editable && !bPoint && bSelected && !bEditing && (
                 <>
                   <span
                     className="handle start"

@@ -301,6 +301,8 @@ struct MetaState::Impl {
     // 测试缝（引用判定）：令下一条 scanGenericWithKeysChecked 读取失败一次，用于断言读取
     // 错误不得被当成没有引用，也就不得据此回收数据。生产恒为 false。
     bool m_bFailNextScan = false;
+    // 测试缝：下一次 readRaw 键匹配该前缀时抛出存储读取异常一次（非空生效，命中后清空）。
+    std::string m_strFailNextReadPrefix;
     // 测试缝（引用点查判定）：令第 N 次 hasKeyWithPrefixChecked 读取失败一次（0=关闭）。
     // 用于断言"已累计了前一条块删除计划后，第二条读取失败"必须整条命令不落盘。
     // 生产恒为 0。

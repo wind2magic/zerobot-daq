@@ -238,6 +238,61 @@ def _validate_definition(str_definition: str, js_value) -> None:
     ).validate(js_value)
 
 
+def test_atomic_outbox_schema_fields_are_optional():
+    """新旧服务端/客户端兼容：可选全局标记缺失与出现都必须合法。"""
+
+    _validate_definition("feature_write", {"expected_revision": 0, "enabled": True})
+    _validate_definition(
+        "feature_write",
+        {"expected_revision": 1, "enabled": True, "atomic_outbox": True},
+    )
+    _validate_definition(
+        "feature_record",
+        {
+            "revision": 1,
+            "enabled": True,
+            "updated_at": k_created_at,
+            "updated_by": "a" * 32,
+        },
+    )
+    _validate_definition(
+        "feature_record",
+        {
+            "revision": 2,
+            "enabled": True,
+            "atomic_outbox": True,
+            "updated_at": k_created_at,
+            "updated_by": "a" * 32,
+        },
+    )
+    js_limits = {
+        "max_depth_default": 16,
+        "max_depth": 32,
+        "max_nodes_default": 1000,
+        "max_nodes": 5000,
+        "max_edges_default": 5000,
+        "max_edges": 20000,
+        "max_scan_edges": 100000,
+        "query_timeout_ms": 2000,
+        "max_report_bytes": 16777216,
+        "max_index_bytes": 8388608,
+        "max_records_per_import": 10000,
+    }
+    js_capability = {
+        "enabled": True,
+        "command_version": 11,
+        "automatic_registration": True,
+        "external_import": True,
+        "supported_kinds": ["episode"],
+        "limits": js_limits,
+        "registration_seq": 0,
+        "index_watermark": 0,
+        "backfill_state": "NOT_STARTED",
+    }
+    _validate_definition("capability", js_capability)
+    _validate_definition("capability", {**js_capability, "atomic_outbox": True})
+
+
 def _run_json(capsys, v_argv: list):
     """执行 CLI，返回 (退出码, 解析后的 tool_report)；报告必须符合 Schema。"""
 

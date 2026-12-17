@@ -492,6 +492,107 @@ ChunkIoResult ChunkStore::writeChunk(const std::string &strRequestId,
     return writeChunkFileLocked(strRequestId, strChunkId, pData, u64Length, u64Generation);
 }
 
+StageChunkWriteResult ChunkStore::writeStageChunk(const std::string &strRequestId,
+                                                   const std::string &strChunkId,
+                                                   const char *pData, uint64_t u64Length,
+                                                   uint64_t u64Generation) {
+    StageChunkWriteResult result;
+    result.m_strChunkId = strChunkId;
+    result.m_u64Generation = u64Generation;
+    result.m_u64Length = u64Length;
+    const auto reject = [&result](StageChunkWriteStatus eStatus,
+                                  const std::string &strDetail) {
+        result.m_eStatus = eStatus;
+        result.m_strDetail = strDetail;
+        result.m_bDurable = false;
+        result.m_bFreshCreationProven = false;
+        result.m_bFreshCreate = false;
+        result.m_bBytesVerified = false;
+        return result;
+    };
+    if (!isHexSha256(strChunkId) || !isSafeSegment(strRequestId) || pData == nullptr ||
+        u64Length == 0 || u64Generation == 0) {
+        return reject(StageChunkWriteStatus::kConflict, "invalid_stage_write_request");
+    }
+    if (sha256Hex(std::string_view(pData, static_cast<size_t>(u64Length))) != strChunkId) {
+        return reject(StageChunkWriteStatus::kConflict, "stage_bytes_digest_mismatch");
+    }
+
+    std::lock_guard<std::mutex> lkGuard(chunkLock(strChunkId));
+    if (!generationAllowedLocked(strChunkId, u64Generation)) {
+        return reject(StageChunkWriteStatus::kConflict, "generation_unavailable");
+    }
+    const fs::path pathFinal = chunkPath(strChunkId);
+    const bool bFileExists = fileExists(pathFinal);
+    const std::optional<uint64_t> optTag = readChunkTag(strChunkId);
+    if (bFileExists || optTag.has_value()) {
+        // 任何既有文件/tag 都必须精确匹配，否则不覆盖：歧义、旧代、新代一律 conflict。
+        if (!bFileExists || !optTag.has_value()) {
+            return reject(StageChunkWriteStatus::kConflict,
+                          "existing_file_or_tag_ambiguous");
+        }
+        if (*optTag != u64Generation) {
+            return reject(StageChunkWriteStatus::kConflict,
+                          *optTag > u64Generation ? "newer_tag_preserved"
+                                                  : "older_tag_preserved");
+        }
+        result.m_bObservedUnderPhysicalLock = true;
+        if (chunkLength(strChunkId) != u64Length) {
+            return reject(StageChunkWriteStatus::kConflict, "existing_length_mismatch");
+        }
+        if (!openVerifiedResult(strChunkId, u64Length).ok()) {
+            return reject(StageChunkWriteStatus::kConflict,
+                          "existing_bytes_not_verified");
+        }
+        result.m_eStatus = StageChunkWriteStatus::kDurableExisting;
+        result.m_strDetail = "durable_existing_exact_generation";
+        result.m_bDurable = true;
+        result.m_bFreshCreationProven = false;
+        result.m_bNoExistingFileOrTagBeforeCreate = false;
+        result.m_bFreshCreate = false;
+        result.m_bBytesVerified = true;
+        return result;
+    }
+
+    // 无既有文件且无 tag：锁内观察成立，开始 fresh create。
+    result.m_bObservedUnderPhysicalLock = true;
+    result.m_bNoExistingFileOrTagBeforeCreate = true;
+    try {
+        // 与普通副本写一致：实际新增字节前检查空间并计入在途预算，容量不足保持 507。
+        ChunkStore::WriteReserve reserve = reserveForWrite(u64Length);
+        const ChunkIoResult resWrite =
+            writeChunkFileLocked(strRequestId, strChunkId, pData, u64Length, u64Generation);
+        if (!resWrite.m_bOk) {
+            if (resWrite.m_strCode == sp::errcode::kInsufficientStorage) {
+                return reject(StageChunkWriteStatus::kInsufficientStorage,
+                              resWrite.m_strError.empty() ? "insufficient_storage"
+                                                          : resWrite.m_strError);
+            }
+            return reject(StageChunkWriteStatus::kIoError,
+                          resWrite.m_strError.empty() ? "stage_write_failed"
+                                                      : resWrite.m_strError);
+        }
+    } catch (const std::exception &errorException) {
+        if (chunkIoErrorCode(errorException) == sp::errcode::kInsufficientStorage) {
+            return reject(StageChunkWriteStatus::kInsufficientStorage,
+                          "insufficient_storage");
+        }
+        return reject(StageChunkWriteStatus::kIoError, "stage_write_exception");
+    }
+    if (readChunkTag(strChunkId) != std::optional<uint64_t>(u64Generation) ||
+        chunkLength(strChunkId) != u64Length ||
+        !openVerifiedResult(strChunkId, u64Length).ok()) {
+        return reject(StageChunkWriteStatus::kIoError, "post_create_verify_failed");
+    }
+    result.m_eStatus = StageChunkWriteStatus::kDurableFresh;
+    result.m_strDetail = "durable_fresh_lock_scoped";
+    result.m_bDurable = true;
+    result.m_bFreshCreationProven = true;
+    result.m_bFreshCreate = true;
+    result.m_bBytesVerified = true;
+    return result;
+}
+
 ChunkIoResult ChunkStore::overwriteChunk(const std::string &strRequestId,
                                         const std::string &strChunkId, const char *pData,
                                         uint64_t u64Length, uint64_t u64Generation) {

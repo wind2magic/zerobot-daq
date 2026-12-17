@@ -79,10 +79,12 @@ export function PackageDetailPage({
   api,
   project,
   packageId,
+  initialVersion,
 }: {
   api: ApiClient;
   project: string;
   packageId: string;
+  initialVersion?: number;
 }) {
   // 只取“提交下载”的能力，不订阅作业快照：传输进度每 200ms 发布一次，
   // 而本页不展示任何进度数字（提示文案已写明“进度见‘传输’页”）。
@@ -94,7 +96,7 @@ export function PackageDetailPage({
   const [cursor, setCursor] = useState<string | null>(null);
   const [more, setMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [openVersion, setOpenVersion] = useState<number | null>(null);
+  const [openVersion, setOpenVersion] = useState<number | null>(initialVersion ?? null);
   const [hDestDir, setDestDir] = useState<LocalDirectory | null>(null);
   const [jobNote, setJobNote] = useState<string | null>(null);
   // 删除版本（墓碑）：入口只在数据包界面；上传页对已归属文件没有任何操作入口。
@@ -119,10 +121,32 @@ export function PackageDetailPage({
     try {
       const page = await api.listVersions(packageId, { limit: 50 });
       if (nSeq !== seqRef.current) return;
-      setVersions(page.items);
+      let vItems = page.items;
+      if (initialVersion !== undefined && !vItems.some((item) => item.version === initialVersion)) {
+        try {
+          const exact = await api.getVersion(packageId, initialVersion);
+          if (nSeq !== seqRef.current) return;
+          if (exact.state === "PUBLISHED") {
+            const summary: VersionSummary = {
+              package_id: exact.package_id, version: exact.version, state: exact.state,
+              expected_parent_version: exact.expected_parent_version,
+              latest_version: exact.latest_version, note: exact.note, source: exact.source,
+              created_at: exact.created_at, published_at: exact.published_at,
+              manifest_digest: exact.manifest_digest,
+            };
+            vItems = [...vItems, summary].sort((a, b) => b.version - a.version);
+          }
+        } catch (err) {
+          if (nSeq !== seqRef.current) return;
+          if (!(err instanceof SpApiError && err.status === 404)) throw err;
+        }
+      }
+      setVersions(vItems);
       setCursor(page.next_cursor);
       setMore(Boolean(page.next_cursor));
-      setOpenVersion((cur) => cur ?? page.items[0]?.version ?? null);
+      setOpenVersion(initialVersion !== undefined &&
+        vItems.some((item) => item.version === initialVersion)
+        ? initialVersion : vItems[0]?.version ?? null);
     } catch (e) {
       if (nSeq !== seqRef.current) return;
       setError(
@@ -133,7 +157,7 @@ export function PackageDetailPage({
           : String(e),
       );
     }
-  }, [api, packageId]);
+  }, [api, packageId, initialVersion]);
 
   useEffect(() => {
     void loadVersions();
@@ -277,14 +301,14 @@ export function PackageDetailPage({
     setVersions([]);
     setCursor(null);
     setMore(false);
-    setOpenVersion(null);
+    setOpenVersion(initialVersion ?? null);
     setManifests({});
     setManifestPages({});
     setAnnotationStatus({});
     setAnnotationError({});
     setAnnotationLoading({});
     annotationSeqRef.current = {};
-  }, [api, packageId, project]);
+  }, [api, packageId, project, initialVersion]);
 
   const openAnnotation = async (nVersion: number) => {
     const nSeq = (annotationSeqRef.current[nVersion] ?? 0) + 1;

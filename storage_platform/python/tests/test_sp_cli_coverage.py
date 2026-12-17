@@ -41,6 +41,7 @@ k_worker_routes = {
     ("POST", "/v1/ai-tasks/{id}/windows/{window}/begin-call"): "worker ai",
     ("POST", "/v1/ai-tasks/{id}/windows/{window}/result"): "worker ai",
     ("GET", "/v1/ai-tasks/next-qc"): "worker ai",
+    ("POST", "/v1/quality/worker-heartbeat"): "worker quality",
 }
 
 k_groups = {
@@ -123,7 +124,7 @@ def _by_command() -> dict[tuple[str, ...], Operation]:
 
 def test_router_parse_handles_wrapped_registrations() -> None:
     routes = _parse_router()
-    assert len(routes) == 190
+    assert len(routes) == 198
     # These registrations are deliberately wrapped over multiple lines.
     assert ("GET", "/v1/collection-tasks/{id}/closures/{closure_id}/"
                    "plan-feedback/template") in routes
@@ -139,9 +140,9 @@ def test_registry_covers_every_operator_route() -> None:
     registered_routes = {(operation.method, operation.path) for operation in ROUTES}
 
     assert registered_routes == operator_routes
-    assert len(source) == 190
-    assert len(operator_routes) == 182
-    assert len(ROUTES) == 182
+    assert len(source) == 198
+    assert len(operator_routes) == 189
+    assert len(ROUTES) == 189
     assert len(registered_routes) == len(ROUTES)
     assert {operation.command for operation in ROUTES} == set(_by_command())
     assert len({operation.command for operation in ROUTES}) == len(ROUTES)

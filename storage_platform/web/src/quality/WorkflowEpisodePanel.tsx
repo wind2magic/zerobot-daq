@@ -38,6 +38,7 @@ interface QcReportView {
 interface EventRow {
   event_id?: string;
   label_id?: string;
+  label_name?: string;
   kind?: string;
   start_us?: number;
   end_us?: number;
@@ -208,6 +209,21 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
   }
   const arrMust = [...mapMust.values()];
   const arrIssues = jsDecl.legacy ? [...arrMust, ...arrPrevious] : arrMust;
+  const fnIssueRule = (issue: QualityIssue) => issue.rule_id ?? issue.rule ?? "";
+  const setUnboundEventIds = new Set(arrMust
+    .filter((issue) => fnIssueRule(issue) === "R20" && typeof issue.event_id === "string")
+    .map((issue) => issue.event_id as string));
+  const bLegacyEventsAllUnbound = !bMm && vEvents.length > 0 &&
+    vEvents.every((event) => typeof event.event_id === "string" &&
+      setUnboundEventIds.has(event.event_id));
+  const fnIsLegacyHint = (issue: QualityIssue) => !bMm &&
+    (fnIssueRule(issue) === "R20" ||
+      (bLegacyEventsAllUnbound && fnIssueRule(issue) === "R14"));
+  const arrReviewIssues = jsDecl.legacy
+    ? [...arrPrevious, ...arrMust.filter((issue) => !fnIsLegacyHint(issue))]
+    : arrIssues;
+  const setReviewIssueIds = new Set(arrReviewIssues.map((issue) => issue.issue_id));
+  const nLegacyHintCount = arrMust.filter(fnIsLegacyHint).length;
   const vRules = Object.entries(flow.issue_summary?.by_rule ?? {});
   // 流转只内联前 200 条 must_handle；被截断时按问题分页接口补齐，审核不能靠"看不见"通过。
   // - 每页带当前 qc_ref（report_sha256）；缺摘要时客户端直接拒绝，不退回全量对象。
@@ -366,7 +382,7 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
 
   // 逐项核实结论与依据先在前端校验（服务端仍是最终边界）：把往返提前到操作前，
   // 并让确认单展示真正将被提交的决定。
-  const fnIssueGaps = (): QualityIssue[] => arrIssues.filter((jsIssue) =>
+  const fnIssueGaps = (): QualityIssue[] => arrReviewIssues.filter((jsIssue) =>
     !mapStatuses[jsIssue.issue_id] || !(mapReasons[jsIssue.issue_id] ?? "").trim());
 
   async function fnReview(strDecision: "ACCEPT" | "RETURN_FOR_EDIT" | "ESCALATE" | "REJECT_DATA") {
@@ -426,21 +442,21 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
         setStrError(`还有 ${vGaps.length} 项问题未填写"已核实/误报"与依据，不能确认合格。`);
         return;
       }
+      if (vEvents.length === 0 && !strEmptyBasis.trim()) {
+        setStrError("空事件集必须填写“确认其为空”的依据。");
+        return;
+      }
+      const vMissing = vEvents.filter((jsEvent) => {
+        const jsConf = fnEventConf(String(jsEvent.event_id ?? ""));
+        return !jsConf.semantic.trim() || !jsConf.start.trim() || !jsConf.end.trim()
+          || !jsConf.arm.trim() || !jsConf.reason.trim();
+      });
+      if (vMissing.length > 0) {
+        setStrError(`还有 ${vMissing.length} 个事件未完成语义/起止/手臂确认或缺少依据。`);
+        return;
+      }
       if (bMm) {
-        if (vEvents.length === 0 && !strEmptyBasis.trim()) {
-          setStrError("空事件集必须填写“确认其为空”的依据。");
-          return;
-        }
-        const vMissing = vEvents.filter((jsEvent) => {
-          const jsConf = fnEventConf(String(jsEvent.event_id ?? ""));
-          return !jsConf.semantic.trim() || !jsConf.start.trim() || !jsConf.end.trim()
-            || !jsConf.arm.trim() || !jsConf.reason.trim();
-        });
-        if (vMissing.length > 0) {
-          setStrError(`还有 ${vMissing.length} 个事件未完成语义/起止/手臂确认或缺少依据。`);
-          return;
-        }
-        const vLimitGaps = arrIssues.filter(fnLimitMissing);
+        const vLimitGaps = arrReviewIssues.filter(fnLimitMissing);
         if (vLimitGaps.length > 0) {
           setStrError(`还有 ${vLimitGaps.length} 项"接受限制"缺少区间/事实/证据/训练影响。`);
           return;
@@ -471,7 +487,7 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
         { strLabel: "数据", strValue: `${flow.package_id.slice(0, 8)} · 第 ${flow.episode_index} 集` },
         { strLabel: "轮次", strValue: `第 ${flow.round} 轮` },
         { strLabel: "机器意见", strValue: flow.machine_decision === "PASS" ? "通过" : flow.machine_decision === "REJECT" ? "原始数据可能不可用" : "需人工核实" },
-        { strLabel: "待处理问题", strValue: `${arrIssues.length} 项` },
+        { strLabel: "待人工处理提示", strValue: `${arrReviewIssues.length} 项` },
         { strLabel: "处理原因", strValue: strReason.trim() || "（未填写）" },
       ],
     });
@@ -484,7 +500,7 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
                arm_status: jsConf.arm, evidence_ids: jsConf.evidence,
                reason: jsConf.reason.trim() };
     });
-    const vResolutions = arrIssues.map((jsIssue) => {
+    const vResolutions = arrReviewIssues.map((jsIssue) => {
       const strStatus = mapStatuses[jsIssue.issue_id];
       const jsBase: Record<string, unknown> = {
         issue_id: jsIssue.issue_id, status: strStatus,
@@ -510,14 +526,17 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
       status: mapRuleRes[strRule]?.status,
       reason: (mapRuleRes[strRule]?.reason ?? "").trim(),
     }));
+    const jsReviewInput = {
+      decision: strDecision,
+      event_confirmations: vConfirmations,
+      empty_event_basis: vEvents.length === 0 ? strEmptyBasis.trim() : "",
+    };
     const jsBody = strDecision === "ACCEPT"
-      ? { decision: strDecision, issue_resolutions: vResolutions,
-          ...(bMm && vRuleResolutions.length > 0 ? { rule_resolutions: vRuleResolutions } : {}),
-        ...(bMm ? { event_confirmations: vConfirmations,
-                    empty_event_basis: vEvents.length === 0 ? strEmptyBasis.trim() : "" } : {}) }
+      ? { ...jsReviewInput, issue_resolutions: vResolutions,
+          ...(bMm && vRuleResolutions.length > 0 ? { rule_resolutions: vRuleResolutions } : {}) }
       : strDecision === "RETURN_FOR_EDIT"
-        ? { decision: strDecision, return_issues: vReturnIssues }
-        : { decision: strDecision };
+        ? { ...jsReviewInput, return_issues: vReturnIssues }
+        : jsReviewInput;
     // 确认期间流转可能已换轮次/代次/报告：act 用发起时的身份比对，不一致就不提交。
     await act("review", jsBody, strReviewScope);
   }
@@ -647,14 +666,19 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
     {flow.machine_decision && <p>机器意见：{flow.machine_decision === "PASS" ? "检查通过，仍需人工确认" : flow.machine_decision === "REJECT" ? "原始数据可能不可用，不能直接批准" : "需要人工核实"}</p>}
     {(flow.review || flow.previous_review) && <div className="banner"><strong>{flow.state === "RETURNED" ? "退回说明" : "最近处理"}</strong><span> · 被检标注 v{flow.previous_annotation_version && flow.state !== "RETURNED" ? flow.previous_annotation_version : flow.annotation_version}</span><p>{(flow.review ?? flow.previous_review)?.reason}</p><small>处理人 {(flow.review ?? flow.previous_review)?.reviewer_id} · {(flow.review ?? flow.previous_review)?.created_at} · 第{(flow.review ?? flow.previous_review)?.round}轮</small></div>}
     {flow.state === "QUARANTINED" && <p className="error">源数据已隔离，不能继续普通返工或训练选数。解除后必须重新检查和人工确认。</p>}
-    <h3>问题与视频位置</h3>
-    {arrIssues.length === 0 && strIssuePageState !== "loading" && strIssuePageError === null
-      && <p className="muted">本轮没有待逐项处理的问题；人工仍需核实标注内容。</p>}
+    <details className="quality-auto-findings">
+      <summary>查看自动检查提示（{arrIssues.length} 条；{nLegacyHintCount} 条仅提示；{arrReviewIssues.length} 条需处置）</summary>
+      <p className="muted">以下内容由自动检查生成，不是人工审核结论。先按上面的逐段标注审核核对事件，再决定是否需要处置其它提示。</p>
+      {!bMm && bLegacyEventsAllUnbound && arrIssues.some((issue) => fnIssueRule(issue) === "R14") && (
+        <p className="banner" role="note">所有已提交事件都未绑定 event_type，因此旧规则无法识别阶段类型。随之产生的六阶段缺失提示没有判定依据；请按逐段审核结果判断，不要将它当成标注不合格结论。</p>
+      )}
+    {arrReviewIssues.length === 0 && strIssuePageState !== "loading" && strIssuePageError === null
+      && <p className="muted">当前没有需要单独处置的自动提示；请先逐段核实标注内容。</p>}
     {arrIssues.map((jsIssue, nIndex) => <div className="quality-issue" key={jsIssue.issue_id}>
-      <p>{nIndex + 1}. {jsIssue.reason ?? jsIssue.message ?? jsIssue.rule_id ?? "需要核实的问题"} {jsIssue.event_id && `· 事件 ${jsIssue.event_id}`}</p>
+      <p>{nIndex + 1}. {fnIsLegacyHint(jsIssue) && <strong>自动提示 · </strong>}{jsIssue.reason ?? jsIssue.message ?? jsIssue.rule_id ?? "需要核实的问题"} {(jsIssue.rule_id ?? jsIssue.rule) && <code> · {jsIssue.rule_id ?? jsIssue.rule}</code>} {jsIssue.event_id && `· 事件 ${jsIssue.event_id}`}</p>
       <button onClick={() => onJump(Number(jsIssue.t_us ?? jsIssue.jump_to_us ?? jsIssue.start_us ?? 0))}>定位视频</button>
-      {bCanReview && <div className="row">
-        <select aria-label={`问题${nIndex + 1}处理结论`}
+      {bCanReview && setReviewIssueIds.has(jsIssue.issue_id) && <div className="row">
+        <select disabled={!bCanAct} aria-label={`问题${nIndex + 1}处理结论`}
                 value={mapStatuses[jsIssue.issue_id] ?? ""}
                 onChange={(e) => setMapStatuses({ ...mapStatuses, [jsIssue.issue_id]: e.target.value })}>
           <option value="">请选择</option>
@@ -663,32 +687,32 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
           {jsIssue.acceptable_limitation === true && jsIssue.hard_reject !== true
             ? <option value="accepted_limitation">接受限制</option> : null}
         </select>
-        <input aria-label={`问题${nIndex + 1}处理依据`} placeholder="填写确认依据"
+        <input disabled={!bCanAct} aria-label={`问题${nIndex + 1}处理依据`} placeholder="填写确认依据"
                value={mapReasons[jsIssue.issue_id] ?? ""}
                onChange={(e) => setMapReasons({ ...mapReasons, [jsIssue.issue_id]: e.target.value })} />
       </div>}
-      {bCanReview && mapStatuses[jsIssue.issue_id] === "accepted_limitation" && <div className="quality-limitation">
+      {bCanReview && bCanAct && setReviewIssueIds.has(jsIssue.issue_id) && mapStatuses[jsIssue.issue_id] === "accepted_limitation" && <div className="quality-limitation">
         <p className="muted">接受限制必须记录区间、已确认事实、仍未知事实、证据与训练影响；它不会解除报告给出的训练阻断。</p>
         <div className="row">
-          <label>起（秒）<input aria-label={`问题${nIndex + 1}限制起`} type="number" min="0" step="0.001"
+          <label>起（秒）<input disabled={!bCanAct} aria-label={`问题${nIndex + 1}限制起`} type="number" min="0" step="0.001"
                 value={fnLimit(jsIssue.issue_id).start}
                 onChange={(e) => fnSetLimit(jsIssue.issue_id, { start: e.target.value })} /></label>
-          <label>止（秒）<input aria-label={`问题${nIndex + 1}限制止`} type="number" min="0" step="0.001"
+          <label>止（秒）<input disabled={!bCanAct} aria-label={`问题${nIndex + 1}限制止`} type="number" min="0" step="0.001"
                 value={fnLimit(jsIssue.issue_id).end}
                 onChange={(e) => fnSetLimit(jsIssue.issue_id, { end: e.target.value })} /></label>
         </div>
         <label className="field"><span>已确认事实（每行一条）</span>
-          <textarea aria-label={`问题${nIndex + 1}已确认事实`} value={fnLimit(jsIssue.issue_id).confirmed}
+          <textarea disabled={!bCanAct} aria-label={`问题${nIndex + 1}已确认事实`} value={fnLimit(jsIssue.issue_id).confirmed}
                     onChange={(e) => fnSetLimit(jsIssue.issue_id, { confirmed: e.target.value })} /></label>
         <label className="field"><span>仍未知事实（每行一条）</span>
-          <textarea aria-label={`问题${nIndex + 1}未知事实`} value={fnLimit(jsIssue.issue_id).unknown}
+          <textarea disabled={!bCanAct} aria-label={`问题${nIndex + 1}未知事实`} value={fnLimit(jsIssue.issue_id).unknown}
                     onChange={(e) => fnSetLimit(jsIssue.issue_id, { unknown: e.target.value })} /></label>
         <label className="field"><span>对训练用途的影响</span>
-          <input aria-label={`问题${nIndex + 1}训练影响`} value={fnLimit(jsIssue.issue_id).impact}
+          <input disabled={!bCanAct} aria-label={`问题${nIndex + 1}训练影响`} value={fnLimit(jsIssue.issue_id).impact}
                  onChange={(e) => fnSetLimit(jsIssue.issue_id, { impact: e.target.value })} /></label>
         {(jsQcReport?.evidence_index?.length ?? 0) > 0 && <div className="row">
           {jsQcReport!.evidence_index!.map((jsEntry) => <label key={jsEntry.evidence_id}>
-            <input type="checkbox" aria-label={`问题${nIndex + 1}证据${jsEntry.evidence_id}`}
+            <input type="checkbox" disabled={!bCanAct} aria-label={`问题${nIndex + 1}证据${jsEntry.evidence_id}`}
                    checked={fnLimit(jsIssue.issue_id).evidence.includes(jsEntry.evidence_id)}
                    onChange={(e) => {
                      const vNow = fnLimit(jsIssue.issue_id).evidence;
@@ -701,36 +725,38 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
         </div>}
       </div>}
     </div>)}
-    {flow.issue_summary && <p className="muted">本轮共 {flow.issue_summary.count} 条问题，需逐条处理 {flow.issue_summary.must_handle_count} 条；其余按规则批量处置。
+    {flow.issue_summary && <p className="muted">本轮共 {flow.issue_summary.count} 条自动提示，{flow.issue_summary.must_handle_count} 条需人工处置。
       {flow.issues_truncated && " 当前仅内联前一批，其余按分页读取。"}</p>}
-    {strIssuePageError !== null && <p className="error" role="alert">
-      待处理问题集合未校验通过：{strIssuePageError}
-      此时不能确认合格；可退回修改、转交或隔离，并请反馈服务端问题。
-    </p>}
     {bCanReview && vRules.length > 0 && <div className="quality-rule-resolutions">
       <h3>其余问题按规则批量处置</h3>
       {vRules.map(([strRule, nCount]) => <div className="row" key={strRule}>
         <span><code>{strRule}</code> · {nCount} 条</span>
-        <select aria-label={`规则${strRule}处置结论`}
+        <select aria-label={`规则${strRule}处置结论`} disabled={!bCanAct}
                 value={mapRuleRes[strRule]?.status ?? ""}
                 onChange={(e) => setMapRuleRes({ ...mapRuleRes,
                   [strRule]: { status: e.target.value, reason: mapRuleRes[strRule]?.reason ?? "" } })}>
           <option value="">请选择</option>
-          <option value="verified">已核实解决</option>
+          <option value="verified">已核实或不适用</option>
           <option value="false_positive">检查误报</option>
         </select>
-        <input aria-label={`规则${strRule}处置依据`} placeholder="批量处置依据"
+        <input disabled={!bCanAct} aria-label={`规则${strRule}处置依据`} placeholder="人工核对依据"
                value={mapRuleRes[strRule]?.reason ?? ""}
                onChange={(e) => setMapRuleRes({ ...mapRuleRes,
                  [strRule]: { status: mapRuleRes[strRule]?.status ?? "", reason: e.target.value } })} />
       </div>)}
       <p className="muted">批量处置只允许已核实或误报；需要接受限制时必须逐条处理。</p>
     </div>}
+    </details>
+    {strIssuePageError !== null && <p className="error" role="alert">
+      待处理问题集合未校验通过：{strIssuePageError}
+      此时不能确认合格；可退回修改、转交或隔离，并请反馈服务端问题。
+    </p>}
     {(flow.return_issues?.length ?? 0) > 0 && <><h3>上一轮要求修改</h3>{flow.return_issues?.map((jsIssue, nIndex) => <label className="field" key={jsIssue.issue_id}><span>{nIndex + 1}. {jsIssue.reason} {jsIssue.event_id && `· ${jsIssue.event_id}`} <button type="button" onClick={() => onJump(Number(jsIssue.t_us ?? 0))}>定位</button></span><textarea value={mapResponses[jsIssue.issue_id] ?? ""} disabled={!bCanEdit || flow.state !== "RETURNED" || !bCanAct} onChange={(e) => setMapResponses({ ...mapResponses, [jsIssue.issue_id]: e.target.value })} placeholder="本项如何修改；提交后仍需审核人复核" /></label>)}</>}
     {flow.state === "RETURNED" && bCanEdit && <><label className="field"><span>本次修改说明</span><textarea value={strSummary} onChange={(e) => setStrSummary(e.target.value)} disabled={!bCanAct} /></label><button disabled={!bCanAct} onClick={() => void act("rework", { rework: { summary: strSummary, responses: (flow.return_issues ?? []).map((jsIssue) => ({ issue_id: jsIssue.issue_id, response: mapResponses[jsIssue.issue_id] ?? "" })) } })}>保存草稿及修改回应</button><p className="muted">保存草稿及修改回应后，点击“提交质检”，会建立下一轮复检。认为退回有误时填写理由，申请进一步确认。</p></>}
     {(flow.submitted_rework?.responses?.length ?? 0) > 0 && <div className="banner"><h3>已提交修改，等待复核</h3><p>{flow.submitted_rework?.summary}</p>{flow.submitted_rework?.responses?.map((jsResponse) => <p key={jsResponse.issue_id}>{flow.previous_issues?.find((jsIssue) => jsIssue.issue_id === jsResponse.issue_id)?.reason ?? "上一轮问题"}：{jsResponse.response} · {flow.review?.decision === "ACCEPT" ? "本轮人工已确认" : "尚未人工确认解决"}</p>)}</div>}
     {(flow.affected_snapshots?.length ?? 0) > 0 && <p className="error">引用本集的交付清单：{flow.affected_snapshots?.map((jsSnapshot) => `${jsSnapshot.snapshot_id}（${jsSnapshot.delivery_status === "WITHDRAWN" ? "已停用" : "有效"}）`).join("；")}</p>}
-    {bMm && <section className="quality-evidence" aria-label="证据与事件语义确认">
+    {(bMm || vEvents.length > 0 || bCanReview) && <section className="quality-evidence" aria-label="证据与事件语义确认">
+      {bMm && <>
       <h3>证据与候选</h3>
       {strQcError && <p className="error">读取质检报告失败：{strQcError}</p>}
       <p className="muted">运行第 {flow.generation ?? "—"} 代次 · 配置摘要 {(flow.quality_config_digest ?? "").slice(0, 8) || "—"}</p>
@@ -748,10 +774,12 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
         <summary>证据 {jsEvidencePreview.path}</summary>
         <pre className="quality-evidence-json">{jsEvidencePreview.text}</pre>
       </details>}
-      <h3>事件语义确认</h3>
+      </>}
+      <h3>逐段标注审核</h3>
+      <p className="muted">逐条确认事件语义、起止位置与手臂归属。机器提示只用于定位核查，不能代替这些人工确认。</p>
       {vEvents.length === 0
         ? <label className="field"><span>空事件集依据（确认其为空）</span>
-            <textarea value={strEmptyBasis} maxLength={4096}
+            <textarea disabled={!bCanAct || !bCanReview} value={strEmptyBasis} maxLength={4096}
                       onChange={(e) => setStrEmptyBasis(e.target.value)}
                       placeholder="例如：本集没有抓放动作，已核对整段视频" /></label>
         : vEvents.map((jsEvent) => {
@@ -759,29 +787,29 @@ export function WorkflowEpisodePanel({ api, flow, leaseToken, onChanged, onRelea
           const jsConf = fnEventConf(strId);
           const vEv = (jsQcReport?.evidence_index ?? []).filter((jsEntry) => jsEntry.event_id === strId);
           return <div className="quality-event-confirm" key={strId || `${jsEvent.start_us}-${jsEvent.end_us}`}>
-            <p><code>{strId || "（无事件 ID）"}</code> · {jsEvent.label_id ?? "未命名标签"} · {jsEvent.start_us ?? 0}–{jsEvent.end_us ?? 0} µs</p>
+            <p><code>{strId || "（无事件 ID）"}</code> · {jsEvent.label_name ?? jsEvent.label_id ?? "未命名标签"} · {jsEvent.start_us ?? 0}–{jsEvent.end_us ?? 0} µs</p>
             <div className="row">
-              <label>语义<select aria-label={`${strId}语义确认`} value={jsConf.semantic} onChange={(e) => fnSetEventConf(strId, { semantic: e.target.value })}>
+              <label>语义<select disabled={!bCanAct || !bCanReview} aria-label={`${strId}语义确认`} value={jsConf.semantic} onChange={(e) => fnSetEventConf(strId, { semantic: e.target.value })}>
                 <option value="">未确认</option><option value="confirmed">已确认</option><option value="rejected">不成立</option><option value="unsure">不确定</option>
               </select></label>
-              <label>开始<select aria-label={`${strId}开始确认`} value={jsConf.start} onChange={(e) => fnSetEventConf(strId, { start: e.target.value })}>
+              <label>开始<select disabled={!bCanAct || !bCanReview} aria-label={`${strId}开始确认`} value={jsConf.start} onChange={(e) => fnSetEventConf(strId, { start: e.target.value })}>
                 <option value="">未确认</option><option value="confirmed">已确认</option><option value="rejected">不成立</option><option value="unknown">未知</option>
               </select></label>
-              <label>结束<select aria-label={`${strId}结束确认`} value={jsConf.end} onChange={(e) => fnSetEventConf(strId, { end: e.target.value })}>
+              <label>结束<select disabled={!bCanAct || !bCanReview} aria-label={`${strId}结束确认`} value={jsConf.end} onChange={(e) => fnSetEventConf(strId, { end: e.target.value })}>
                 <option value="">未确认</option><option value="confirmed">已确认</option><option value="rejected">不成立</option><option value="unknown">未知</option>
               </select></label>
-              <label>手臂<select aria-label={`${strId}手臂确认`} value={jsConf.arm} onChange={(e) => fnSetEventConf(strId, { arm: e.target.value })}>
+              <label>手臂<select disabled={!bCanAct || !bCanReview} aria-label={`${strId}手臂确认`} value={jsConf.arm} onChange={(e) => fnSetEventConf(strId, { arm: e.target.value })}>
                 <option value="">未确认</option><option value="confirmed">已确认</option><option value="rejected">不成立</option><option value="not_applicable">不适用</option><option value="unknown">未知</option>
               </select></label>
             </div>
             {vEv.length > 0 && <div className="row">
               {vEv.map((jsEntry) => <label key={jsEntry.evidence_id}>
-                <input type="checkbox" checked={jsConf.evidence.includes(jsEntry.evidence_id)}
+                <input type="checkbox" disabled={!bCanAct || !bCanReview} checked={jsConf.evidence.includes(jsEntry.evidence_id)}
                        onChange={(e) => fnSetEventConf(strId, { evidence: e.target.checked ? [...jsConf.evidence, jsEntry.evidence_id] : jsConf.evidence.filter((strItem) => strItem !== jsEntry.evidence_id) })} />
                 {jsEntry.evidence_id}
               </label>)}
             </div>}
-            <input aria-label={`${strId}确认依据`} placeholder="确认依据（必填）" value={jsConf.reason}
+            <input disabled={!bCanAct || !bCanReview} aria-label={`${strId}确认依据`} placeholder="人工核对依据（必填）" value={jsConf.reason}
                    onChange={(e) => fnSetEventConf(strId, { reason: e.target.value })} />
           </div>;
         })}

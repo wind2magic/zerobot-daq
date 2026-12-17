@@ -4,6 +4,7 @@
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
 
+#include "engine/lineage_auth.h"
 #include "engine/lineage_store.h"
 
 
@@ -1193,6 +1194,123 @@ void testConversionLineageOutboxCv26(const fs::path &pathRoot) {
         "gap transition");
     check(jsGapApplied.value("ok", false),
           "cv26 转换血缘：确认来源不可用时显式 gap 允许成功");
+
+    // 7.1) 成功转换的同批写在 applyBatch 注入失败时：任务与 outbox 都不得半写；
+    //      同一日志索引重试完全相同的命令后，两者一起提交且 outbox 身份只产生一次。
+    {
+        const std::string strRetryTask = "task-cv26-retry";
+        const std::string strRetryResultId(32, '8');
+        const std::string strRetryResultDigest(64, '9');
+        seedPackage(strRetryResultId, strRetryResultDigest, true);
+        seedTask(strRetryTask);
+        const Json jsRetrySubject = {{"kind", "package"},
+                                     {"id", strRetryResultId},
+                                     {"version", uint64_t{1}},
+                                     {"digest", strRetryResultDigest}};
+        Json jsRetryFact = jsFact;
+        jsRetryFact["native_id"] =
+            "platform_conversion/" + strRetryResultId + "/v1/completed";
+        jsRetryFact["subject"] = jsRetrySubject;
+        jsRetryFact["source_ref"] = Json{{"package_id", strRetryResultId},
+                                         {"version", uint64_t{1}},
+                                         {"manifest_digest", strRetryResultDigest}};
+        jsRetryFact["links"] = Json::array(
+            {Json{{"type", "converted_to"},
+                  {"from",
+                   {{"kind", "package"},
+                    {"id", strSourceId},
+                    {"version", uint64_t{1}},
+                    {"digest", strSourceDigest}}},
+                  {"to", jsRetrySubject},
+                  {"scope", "RECORD"},
+                  {"input_roles", Json::array()}}});
+        const Json jsRetryNext = {
+            {"task_id", strRetryTask},
+            {"project_id", strProject},
+            {"state", "SUCCEEDED"},
+            {"worker_id", strWorker},
+            {"progress", uint64_t{100}},
+            {"result_package_id", strRetryResultId},
+            {"result_version", uint64_t{1}},
+            {"completed_at", strCompleted}};
+        const std::string strRetryCmd =
+            cmd::encodeTransitionConversion(
+                strProject, strRetryTask, sp::dumpJson(jsRetryNext), false, -1,
+                std::string(), -1, false, false, Json::array({jsRetryFact}),
+                cmd::kStateConsistencyCommandVersion);
+        const std::string strRetryOutboxId =
+            sp::sha256Hex(sp::canonicalJson(jsRetryFact)).substr(0, 32);
+        const std::string strRetryOutboxKey = "lineage/outbox/" +
+                                              encodeSegment(strProject) + "/" +
+                                              strRetryOutboxId;
+        const std::string strOutboxPrefix =
+            "lineage/outbox/" + encodeSegment(strProject) + "/";
+        auto outboxCount = [&]() {
+            return metaStateForTest(engine)
+                ->scanGenericWithKeys(MetaState::cfMeta(), strOutboxPrefix)
+                .size();
+        };
+        const size_t nOutboxBefore = outboxCount();
+        const uint64_t u64RetryIndex = ++g_u64ApplyTestIndex;
+
+        metaStateForTest(engine)->failNextBatchForTest();
+        const Json jsRetryFailed = sp::parseJsonStrict(
+            applyCommandForTest(engine, strRetryCmd, u64RetryIndex), "retry failure");
+        check(!jsRetryFailed.value("ok", true) &&
+                  jsRetryFailed.value("storage_failure", false),
+              "cv26 转换血缘：注入批写失败按 storage_failure 拒绝");
+        check(sp::parseJsonStrict(
+                  conversionRawForTest(engine, strRetryTask).value_or("{}"), "task")
+                      .value("state", std::string()) == "RUNNING",
+              "cv26 转换血缘：批写失败后任务仍为 RUNNING（无半写终态）");
+        check(!engine.metaForTest().getGeneric(MetaState::cfMeta(), strRetryOutboxKey)
+                   .has_value(),
+              "cv26 转换血缘：批写失败后原生 outbox 不存在");
+        check(outboxCount() == nOutboxBefore,
+              "cv26 转换血缘：批写失败不新增 outbox 条目");
+
+        const Json jsRetryOk = sp::parseJsonStrict(
+            applyCommandForTest(engine, strRetryCmd, u64RetryIndex), "retry success");
+        check(jsRetryOk.value("ok", false),
+              "cv26 转换血缘：同一日志索引重试相同命令成功");
+        check(sp::parseJsonStrict(
+                  conversionRawForTest(engine, strRetryTask).value_or("{}"), "task")
+                      .value("state", std::string()) == "SUCCEEDED",
+              "cv26 转换血缘：重试后任务与 outbox 同批提交");
+        const auto optRetryOutbox =
+            engine.metaForTest().getGeneric(MetaState::cfMeta(), strRetryOutboxKey);
+        check(optRetryOutbox.has_value() &&
+                  sp::parseJsonStrict(*optRetryOutbox, "retry outbox")
+                          .value("outbox_id", std::string()) == strRetryOutboxId,
+              "cv26 转换血缘：重试后 outbox 身份稳定");
+        check(outboxCount() == nOutboxBefore + 1,
+              "cv26 转换血缘：重试只产生一个 outbox 条目（身份仅一次）");
+
+        // outbox ACK 幂等：同一 outbox_id 重复确认不新增键、也不改写已有确认形状。
+        const Json jsAck = sp::parseJsonStrict(
+            cmd::encodeLineageOutboxAck(strProject, Json::array({strRetryOutboxId})),
+            "outbox ack");
+        Json jsAckCmd = jsAck;
+        jsAckCmd[lineage::kAuthField] = lineage::makeAuth(
+            strProject, lineage::kActorInternal, std::string(), std::string(),
+            std::string(), uint64_t{0}, int64_t{0});
+        const std::string strAckCmd = sp::dumpJson(jsAckCmd);
+        const Json jsAckFirst = applied(applyCommandForTest(engine, strAckCmd));
+        const auto optAckFirst =
+            engine.metaForTest().getGeneric(MetaState::cfMeta(), strRetryOutboxKey);
+        const Json jsAckSecond = applied(applyCommandForTest(engine, strAckCmd));
+        const auto optAckSecond =
+            engine.metaForTest().getGeneric(MetaState::cfMeta(), strRetryOutboxKey);
+        check(jsAckFirst.value("ok", false) && jsAckSecond.value("ok", false) &&
+                  jsAckFirst.value("response", Json::object()).value("acked", 0) == 1 &&
+                  jsAckSecond.value("response", Json::object()).value("acked", 0) == 1,
+              "cv26 转换血缘：重复 ACK 同一 outbox_id 均成功且计数为 1");
+        check(optAckFirst.has_value() && optAckSecond.has_value() &&
+                  *optAckFirst == *optAckSecond,
+              "cv26 转换血缘：重复 ACK 后 outbox 条目逐字节相同（ACK 幂等）");
+        check(outboxCount() == nOutboxBefore + 1,
+              "cv26 转换血缘：ACK 不新增 outbox 键");
+    }
 
     // 8) 本地 feature 记录损坏：readFeature=false 必须按未施加的 storage failure 处理。
     (void)engine.metaForTest().putGeneric(MetaState::cfMeta(),

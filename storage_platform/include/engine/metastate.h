@@ -567,6 +567,9 @@ public:
     // 一次，用于断言引用判定与保留期回收把「读不到」当作「不能判定」：保留数据、推迟回收、
     // 指标输出 NaN 而不是 0。生产不调用。
     void failNextScanForTest();
+    // 测试缝：令下一条键匹配前缀的点读（readRaw）抛出存储读取失败异常一次，
+    // 用于单副本读故障注入测试，验证 applyStorageFailureResult 阻止 lastApplied 推进。
+    void failNextReadForTest(const std::string &strKeyPrefix);
     // 测试缝：令第 u64Call 次 hasKeyWithPrefixChecked（从 1 起）读取失败一次，用于断言
     // 点查引用判定在累计了前一条删除计划之后遇到读取失败时，整条命令不落盘、不推进水位。
     // 0 表示关闭；生产不调用。

@@ -5,6 +5,8 @@ Worker 使用独立账号，经用户名密码登录取得程序会话后选择�
 
 - 配置来自环境变量：`SP_USERNAME` 与 `SP_PASSWORD_FILE`（文件权限必须 0600）、
   `SP_PROJECT_ID`；旧 `SP_TOKEN` 仅在 AUTH_LEGACY_TOKEN_MODE=shadow 切换窗口内可用。
+- `SP_QC_READINESS_HEARTBEAT=1` 仅在用户名/密码程序登录可用时启用独立就绪心跳；
+  默认关闭，不改变任务领取与租约语义。
 - 密码只从文件读取并留在进程内存，不作为命令行参数或环境变量明文（§6.5）。
 - 沙箱启动顺序固定：先保护父进程，再探测隔离能力，最后才接触凭据。
 """
@@ -126,7 +128,17 @@ def main(v_argv=None) -> int:
               file=sys.stderr)
         return 2
 
-    from .runner import WorkerRunner
+    from .runner import WorkerRunner, is_qc_readiness_heartbeat_enabled
+
+    # 就绪心跳是显式 opt-in：只有用户名/密码程序登录与续期回调都具备时才允许启用。
+    # 旧项目 Token、专用 AI 凭据或静态令牌不满足前提，保持关闭。
+    b_qc_readiness_heartbeat = is_qc_readiness_heartbeat_enabled(
+        os.environ.get("SP_QC_READINESS_HEARTBEAT", ""),
+        bool(args.username and str_account_password))
+    if (os.environ.get("SP_QC_READINESS_HEARTBEAT", "") == "1" and
+            not b_qc_readiness_heartbeat):
+        logging.getLogger("sp_worker").warning(
+            "SP_QC_READINESS_HEARTBEAT=1 需要用户名/密码程序登录；本进程不启用就绪心跳")
 
     # 会话续期：程序会话 1 小时过期，长期运行的 Worker 需在过期后重新登录。
     # 密码保存在内存闭包中，仅用于续期；进程退出即随内存释放。
@@ -160,7 +172,8 @@ def main(v_argv=None) -> int:
                           n_lease_seconds_hint=n_lease_seconds_hint,
                           n_convert_timeout_seconds=args.convert_timeout_seconds,
                           n_preview_timeout_seconds=args.preview_timeout_seconds,
-                          fn_refresh_session=fn_refresh_session)
+                          fn_refresh_session=fn_refresh_session,
+                          b_qc_readiness_heartbeat=b_qc_readiness_heartbeat)
     signal.signal(signal.SIGTERM, lambda *_: runner.stop())
     signal.signal(signal.SIGINT, lambda *_: runner.stop())
     try:

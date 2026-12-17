@@ -27,7 +27,11 @@ check(/candidates_ref/.test(strSource) && /fnLoadCandidates/.test(strSource),
       "候选索引读取入口");
 check(/event_confirmations: vConfirmations/.test(strSource)
       && /empty_event_basis/.test(strSource),
-      "ACCEPT 提交 event_confirmations 与 empty_event_basis");
+      "人工审核决定提交逐事件确认与空集依据");
+check(/查看自动检查提示/.test(strSource)
+      && /不是人工审核结论/.test(strSource)
+      && /逐段标注审核/.test(strSource),
+      "界面区分自动 findings，并提供逐段人工审核");
 check(/vEvents\.length === 0 && !strEmptyBasis\.trim\(\)/.test(strSource),
       "空事件集必须填写依据");
 check(/semantic_status: jsConf\.semantic/.test(strSource)

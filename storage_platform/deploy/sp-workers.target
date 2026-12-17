@@ -1,0 +1,18 @@
+# Storage Platform worker group (deployment sample).
+#
+# One lifecycle boundary for every worker that belongs to the project.  The
+# conversion worker is long-lived; the AI units are resident dispatch workers
+# that start idle and only claim after their Python service sees a provisioned
+# credential.  They do not scan a task queue for old work and never use
+# --serve-qc or --task-id.
+
+[Unit]
+Description=Storage Platform Worker Group
+Documentation=file:/opt/storage-platform/deploy/README.md
+After=network-online.target storage-server.service
+PartOf=storage-platform.target
+Wants=network-online.target
+Wants=sp-worker.service sp-worker-ai-qc.service sp-worker-ai-annotation.service
+
+[Install]
+WantedBy=multi-user.target

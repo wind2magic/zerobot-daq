@@ -87,7 +87,8 @@ public:
     WebAuthLogin login(const std::string &strUsername, const std::string &strPassword,
                        const std::string &strClient, const std::string &strClientIp) override;
     std::optional<WebSessionInfo> resolveSession(const std::string &strSessionPlaintext,
-                                                  const std::string &strProjectId = "") override;
+                                                  const std::string &strProjectId = "",
+                                                  bool bTouch = true) override;
     void touchSession(const std::string &strSessionPlaintext) override;
     void renewCsrf(const WebSessionInfo &session, const std::string &strNewCsrfPlain) override;
     Json selectProject(const WebSessionInfo &session, const std::string &strProjectId) override;
@@ -129,6 +130,7 @@ private:
      * @return true 表示已处理。
      */
     bool handleAdmin(RequestContext &ctxRequest);
+    bool handleQcWorkerReadiness(RequestContext &ctxRequest);
     /** @brief 按资源分组的协议翻译；返回 true 表示该组已处理（handle() 只做分派）。 */
     bool handleUploads(RequestContext &ctxRequest);
     bool handleBlobs(RequestContext &ctxRequest);

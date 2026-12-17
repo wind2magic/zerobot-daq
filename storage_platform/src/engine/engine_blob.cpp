@@ -1107,7 +1107,9 @@ DistributedEngine::ChunkWriteResult DistributedEngine::writeChunkWithReservation
         m_placement->groupForPg(request.m_u32PgId).m_vReplicaNodes;
     std::sort(vRequestReplicas.begin(), vRequestReplicas.end());
     std::sort(vPlacementReplicas.begin(), vPlacementReplicas.end());
-    if (jsPlacement.value("state", "IDLE") == "RUNNING" ||
+    // PLANNING 是自动 Placement 的权威写暂停；与 apply 侧的拒绝同义，避免先写文件再被拒。
+    const std::string strPlacementState = jsPlacement.value("state", "IDLE");
+    if (strPlacementState == "RUNNING" || strPlacementState == "PLANNING" ||
         vRequestReplicas != vPlacementReplicas) {
         ChunkWriteResult result;
         result.m_eOutcome = ChunkWriteOutcome::kNotDurable;
@@ -1569,6 +1571,17 @@ EngineResult DistributedEngine::sampleStorageMetrics() {
     Metrics::instance().setGauge("sp_placement_epoch", static_cast<int64_t>(jsPlacement.value("epoch", 0ULL)));
     Metrics::instance().setGauge("sp_placement_migration_running", (jsPlacement.value("state", "IDLE") == "RUNNING" || jsPlacement.value("state", "IDLE") == "RETIRING") ? 1 : 0);
     Metrics::instance().setGauge("sp_placement_migration_processed", static_cast<int64_t>(jsPlacement.value("processed", 0ULL)));
+    // 自动 Placement 的可观测面：planning/running 是状态布尔 gauge；生效带宽来自持久化
+    // 自动标记。默认 budget=0 时不会出现 PLANNING，手动迁移只体现在既有 gauge 上。
+    const std::string strPlacementState = jsPlacement.value("state", "IDLE");
+    const bool bAuto = jsPlacement.value("auto", false);
+    Metrics::instance().setGauge("sp_placement_auto_planning",
+                                 (strPlacementState == "PLANNING" && bAuto) ? 1 : 0);
+    Metrics::instance().setGauge("sp_placement_auto_running",
+                                 (strPlacementState == "RUNNING" && bAuto) ? 1 : 0);
+    Metrics::instance().setGauge(
+        "sp_placement_auto_effective_bandwidth_bytes_per_sec",
+        static_cast<int64_t>(jsPlacement.value("auto_effective_bandwidth_bytes_per_sec", 0ULL)));
     return {200,
             {{"placement", jsPlacement},
              {"role", strRole},

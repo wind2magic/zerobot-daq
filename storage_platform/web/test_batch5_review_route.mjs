@@ -339,6 +339,26 @@ console.log("B5-6.9-08 路由：非法 packageId 的 hash 段显示无效地址�
   check(app.readHash("#/annotation/").page === "invalid",
         "空包段 #/annotation/ 仍是无效地址（落地路由只认精确路径）");
   check(app.readHash("#/home").page === "home", "普通页面路由不受影响");
+  // 应用内操作说明：独立静态页，不需要项目上下文，也不接受多余路径段。
+  check(app.readHash("#/manual").page === "manual" &&
+        app.readHash("#/manual").packageId === undefined,
+        "无参数 #/manual → 操作说明页（不要求项目上下文）");
+  check(app.readHash("#/manual/extra").page !== "manual",
+        "#/manual/extra 不误判为操作说明（只认精确路径）");
+}
+
+console.log("应用内操作说明：侧栏入口与懒加载路由");
+{
+  const strSidebar = readFileSync(join(kRoot, "src", "components", "Sidebar.tsx"), "utf8");
+  check(/\{\s*key:\s*"manual",\s*label:\s*"操作说明"/.test(strSidebar),
+        "侧栏导航项含 manual → 操作说明");
+  check(/\{\s*label:\s*"帮助",\s*keys:\s*\["manual"\]\s*\}/.test(strSidebar),
+        "操作说明归在「帮助」组（入口可达）");
+  const strApp = readFileSync(join(kRoot, "src", "App.tsx"), "utf8");
+  check(/lazy\(\s*\(\)\s*=>\s*import\("\.\/help\/OperationsManual"\)/.test(strApp),
+        "操作说明仍是按路由懒加载（不占入口 chunk）");
+  check(/page\.page === "manual"\s*\?\s*\(\s*<OperationsManual\s*\/>/.test(strApp),
+        "manual 路由渲染 OperationsManual，不依赖当前项目");
 }
 
 console.log("功能解耦：三个工作台各有独立入口页，不再回落数据包列表");

@@ -3,6 +3,8 @@
 #
 # 指标口径（勿凭直觉改写表达式）：
 #   sp_disk_available_ratio                0..1 的浮点比率，直接与 0.15/0.10 比较
+#   sp_host_cpu_busy_ratio                 主机聚合 CPU busy 比例（0..1；idle+iowait 不计入
+#                                          busy，guest 不重复计；未知/过期时为 NaN）
 #   sp_write_rejected_capacity_total       507 计数（容量拒绝新增写入）
 #   sp_blobs_unavailable_total             Blob 读取在本地与远端都无法满足（缺失/损坏）
 #   sp_blobs_inconsistent_total            巡检/读路径发现元数据与磁盘不一致（摘要不符）
@@ -50,6 +52,24 @@ groups:
             最近 10 分钟出现 {{ $value | humanize }} 次 insufficient_storage。
             读取仍可用，但采集端会持续失败，需立即扩容或清理无引用 Blob。
           runbook: docs/distributed-operations.md#容量与回收
+
+  - name: storage-platform-host
+    rules:
+      # 主机聚合 CPU busy 比例来自 /proc/stat 的聚合 `cpu` 行，只作 advisory-only 观测：
+      # idle+iowait 不计 busy，guest 不重复计。样本缺失/损坏/过期时该指标为 NaN，
+      # 比较不成立，因此不会把"未知"误报成"空闲"或触发告警。
+      - alert: StorageHostCpuBusyHigh
+        expr: sp_host_cpu_busy_ratio > 0.70
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "主机 CPU 聚合 busy 比例超过 70%"
+          description: >-
+            当前主机聚合 CPU busy 比例 {{ $value | humanizePercentage }}，已持续 5 分钟。
+            这是按主机（非容器/租户）归因的咨询性观测，不会自动触发限流或迁移；
+            请结合进程 CPU 与磁盘 I/O 排查过载来源。
+          runbook: docs/distributed-operations.md
 
   - name: storage-platform-integrity
     rules:

@@ -134,6 +134,13 @@ gauge、`sp_client` 不可用、victim 侧读不到证据等，一律**非零**�
   参数：`--ready-timeout`(120) `--install-timeout`(120) `--fill-timeout`(180)
   `--catchup-timeout`(120)。
 
+可选 `--atomic-outbox`（默认关闭，仍走原 cv11 启用请求体）：阶段B 显式携带
+`atomic_outbox:true`，保存原激活响应与同一幂等键；阶段D 停 victim 后**仅在命令门控允许
+时**尝试关闭 lineage 并推进 revision；阶段G 安装/追平后先确认 marker 已存在（缺失时
+拒绝用重放补激活），再原键/原体重放、核对原响应，并用当前 revision 的 CAS 证明其未变。
+此项只增加 feature marker/replay/revision 的安装后状态断言，不改变既有“事实/报告可能
+来自日志补齐、不能证明来自快照”的结论。
+
 清理：**只**通过本脚本自己 Popen 的句柄终止（`Cluster` 记录的 Popen，逐个 SIGTERM
 并在超时后 SIGKILL，等待退出）。不扫描 `/proc`、不按命令行/环境变量匹配、不 kill 他人
 进程。清理失败（进程在 SIGKILL 后仍存活 / 退出码非预期）→ 显式 FAIL、非零退出、
@@ -486,14 +493,40 @@ def login(cluster, str_node: str) -> dict:
     return {"Authorization": "Bearer " + js["session_token"], "X-Project-ID": cm.k_project}
 
 
-def enable_lineage(cluster, str_node: str) -> None:
-    """血缘功能只启用一次（重复 POST 会因 revision 冲突 409）。"""
-    st, js = http("POST", cluster.http_url(str_node, "/v1/admin/features/lineage"),
-                  {"enabled": True, "expected_revision": 0},
-                  {**k_headers, "Idempotency-Key": f"snap-enable-{uuid.uuid4().hex}"},
-                  timeout=20)
+def select_project(cluster, str_node: str) -> None:
+    """为按会话当前项目收窄的 lineage 路由显式选项目；失败即失败，不伪造项目视图。"""
+    st, js = http("POST", cluster.http_url(str_node, "/v1/auth/project"),
+                  {"project_id": cm.k_project}, map_headers=k_headers, timeout=15)
+    if (st != 200 or not isinstance(js, dict) or
+            js.get("current_project_id") != cm.k_project):
+        raise SmokeFailure(f"选择项目失败 {st}: {_brief_err(js)}")
+
+
+def feature_write(cluster, str_node: str, js_body: dict, str_key: str,
+                  n_timeout: float = 20.0) -> tuple[int, object]:
+    """管理端 feature CAS 写；调用方必须自己处理状态码/错误码。"""
+    return http("POST", cluster.http_url(str_node, "/v1/admin/features/lineage"),
+                js_body, {**k_headers, "Idempotency-Key": str_key},
+                timeout=n_timeout)
+
+
+def enable_lineage(cluster, str_node: str, b_atomic_outbox: bool = False) -> dict:
+    """血缘功能只启用一次（重复 POST 会因 revision 冲突 409）。
+
+    ``b_atomic_outbox`` 为真时显式携带 ``atomic_outbox:true``，并返回原请求/响应/幂等键，
+    供后续安装/追平阶段原样重放；默认路径的请求体与旧行为逐字节一致。
+    """
+    js_body = {"enabled": True, "expected_revision": 0}
+    if b_atomic_outbox:
+        js_body["atomic_outbox"] = True
+    str_key = f"snap-enable-{uuid.uuid4().hex}"
+    st, js = feature_write(cluster, str_node, js_body, str_key)
     if st != 200:
-        raise SmokeFailure(f"启用血缘失败 {st}: {js!r}")
+        raise SmokeFailure(f"启用血缘失败 {st}: {_brief_err(js)}")
+    if (not isinstance(js, dict) or js.get("enabled") is not True or
+            not is_uint(js.get("revision"))):
+        raise SmokeFailure(f"启用血缘响应形状非法: {js!r}")
+    return {"key": str_key, "body": js_body, "response": js}
 
 
 def leader_of(cluster, v_nodes: list[str]) -> str:
@@ -747,6 +780,22 @@ def capability_seq(cluster, str_node: str) -> int:
     return int(js["registration_seq"])
 
 
+def capability_state(cluster, str_node: str, str_label: str) -> dict:
+    """读取 optional atomic-outbox 所需的开关/标记/水位；标记缺失保留 None。"""
+    st, js = http("GET", cluster.http_url(str_node, "/v1/lineage/capability"),
+                  map_headers=k_headers, timeout=10)
+    if st != 200 or not isinstance(js, dict):
+        raise SmokeFailure(f"{str_label}: capability 读取失败 {st}: {_brief_err(js)}")
+    if not isinstance(js.get("enabled"), bool):
+        raise SmokeFailure(f"{str_label}: capability.enabled 非布尔: {js!r}")
+    if not is_uint(js.get("registration_seq")):
+        raise SmokeFailure(f"{str_label}: capability.registration_seq 非非负整数: {js!r}")
+    js_out = dict(js)
+    if "atomic_outbox" in js and not isinstance(js["atomic_outbox"], bool):
+        raise SmokeFailure(f"{str_label}: capability.atomic_outbox 非布尔: {js!r}")
+    return js_out
+
+
 def wait_seq_floor_all(cluster, v_nodes: list[str], n_floor: int,
                        n_timeout: float = 120.0) -> dict:
     """等**全部**线程（voter+learner）水位一致且 >= n_floor。"""
@@ -881,6 +930,16 @@ def _brief_err(js_err) -> str:
     if isinstance(js_error, str):
         return f"error={js_error!r}"
     return f"keys={sorted(js_err)[:6]}"
+
+
+def _error_code(js_err) -> str:
+    if not isinstance(js_err, dict):
+        return ""
+    js_error = js_err.get("error")
+    if not isinstance(js_error, dict):
+        return ""
+    str_code = js_error.get("code")
+    return str_code if isinstance(str_code, str) else ""
 
 
 def fetch_export(cluster, str_node: str, str_query_id: str, str_format: str) -> str:
@@ -1029,9 +1088,124 @@ def verify_report_edges(js_view: dict, js_fixture: dict, str_evidence: str) -> s
 # ---------------------------------------------------------------------------
 
 
+def try_offline_feature_disable(cluster, str_node: str, js_activation: dict) -> dict:
+    """victim 离线时尝试关闭 lineage 并推进 feature revision。
+
+    只在命令门控允许时使用；拒绝时诚实回退到“原状态未变”的较弱断言，不伪造离线写入。
+    """
+    js_cap = capability_state(cluster, str_node, "阶段D+ Leader")
+    if js_cap.get("atomic_outbox") is not True:
+        raise SmokeFailure("阶段D+ Leader capability 缺少 atomic_outbox=true；"
+                           "拒绝在可选模式下继续")
+    if js_cap.get("enabled") is not True:
+        raise SmokeFailure(f"阶段D+ 预期激活后 enabled=true，实际 {js_cap.get('enabled')!r}")
+    n_original = int(js_activation["response"]["revision"])
+    js_body = {"enabled": False, "expected_revision": n_original}
+    str_key = f"snap-offline-disable-{uuid.uuid4().hex}"
+    st, js = feature_write(cluster, str_node, js_body, str_key)
+    if st == 200:
+        if (not isinstance(js, dict) or js.get("enabled") is not False or
+                js.get("revision") != n_original + 1):
+            raise SmokeFailure(f"阶段D+ 离线关闭响应形状非法: {js!r}")
+        check(True, f"阶段D+ atomic-outbox：victim 离线期间命令门控允许，"
+                    f"关闭 lineage 并推进 revision {n_original}→{n_original + 1}")
+        return {"allowed": True, "revision": n_original + 1, "enabled": False}
+    str_code = _error_code(js)
+    if st == 503 and str_code in ("cluster_version_too_old", "node_not_member"):
+        say(f"阶段D+ atomic-outbox：victim 离线期间关闭被命令门控拒绝"
+            f"（{st}/{str_code}），保留原状态；后续只做原激活重放/revision 保持断言")
+        return {"allowed": False, "revision": n_original, "enabled": True}
+    raise SmokeFailure(f"阶段D+ 离线 feature 写失败 {st}/{str_code or '<no-code>'}："
+                       f"{_brief_err(js)}")
+
+
+def assert_atomic_outbox_after_install(cluster, str_leader: str, str_victim: str,
+                                       js_activation: dict, js_offline: dict) -> None:
+    """安装/追平后：marker + 原激活键重放 + 当前 revision 未变。
+
+    不在 marker 缺失时用重放去“补激活”；重放失败绝不回退成新激活。
+    """
+    js_resp = js_activation["response"]
+    n_original = int(js_resp["revision"])
+    js_cap_leader = capability_state(cluster, str_leader, "阶段G+ Leader")
+    js_cap_victim = capability_state(cluster, str_victim, "阶段G+ victim")
+    if (js_cap_leader.get("atomic_outbox") is not True or
+            js_cap_victim.get("atomic_outbox") is not True):
+        raise SmokeFailure(
+            "阶段G+ 安装/追平后 atomic_outbox 标记缺失或非 true；"
+            "按契约拒绝通过幂等重放补做激活")
+    check(True, "阶段G+ 安装/追平后 Leader 与 victim 均暴露 atomic_outbox=true")
+
+    if js_offline.get("allowed"):
+        n_current = int(js_offline["revision"])
+        b_enabled = False
+        str_scope = "victim 离线期间写入了 enabled=false 与新 revision"
+    else:
+        n_current = n_original
+        b_enabled = True
+        str_scope = "离线写入未被命令门控允许，保留激活后原状态"
+    if (js_cap_leader.get("enabled") is not b_enabled or
+            js_cap_victim.get("enabled") is not b_enabled):
+        raise SmokeFailure(
+            f"阶段G+ 当前 enabled 与现场预期不符（Leader={js_cap_leader.get('enabled')!r} "
+            f"victim={js_cap_victim.get('enabled')!r}，预期 {b_enabled}；{str_scope}）")
+    check(True, f"阶段G+ 当前 enabled={b_enabled} 与 {str_scope} 一致")
+
+    st, js_replay = feature_write(cluster, str_leader, js_activation["body"],
+                                  js_activation["key"])
+    if st != 200 or js_replay != js_resp:
+        raise SmokeFailure(
+            f"阶段G+ 原激活键/体重放未返回原响应：{st} {_brief_err(js_replay)}；"
+            f"原响应={js_resp!r}")
+    check(True, f"阶段G+ 原激活键/体重放返回原响应 {js_resp!r}；"
+                f"当前 enabled 仍为 {b_enabled}")
+
+    n_cas = n_current + 1
+    st, js_cas = feature_write(
+        cluster, str_leader,
+        {"enabled": b_enabled, "expected_revision": n_current},
+        f"snap-atomic-after-install-{uuid.uuid4().hex}")
+    if (st != 200 or not isinstance(js_cas, dict) or
+            js_cas.get("revision") != n_cas or
+            js_cas.get("enabled") is not b_enabled):
+        raise SmokeFailure(
+            f"阶段G+ 当前 revision 不是 {n_current}（CAS 未成功）："
+            f"{st} {_brief_err(js_cas)}")
+    check(True, f"阶段G+ 当前 revision 保持 {n_current}（CAS {n_current}→{n_cas} 成功）")
+
+    js_cap_leader_after = capability_state(cluster, str_leader, "阶段G+ CAS 后 Leader")
+    js_cap_victim_after = capability_state(cluster, str_victim, "阶段G+ CAS 后 victim")
+    if (js_cap_leader_after.get("atomic_outbox") is not True or
+            js_cap_victim_after.get("atomic_outbox") is not True):
+        raise SmokeFailure("阶段G+ CAS 后 atomic_outbox 标记不再为 true")
+    if not b_enabled:
+        n_reenable = n_cas + 1
+        st, js_reenable = feature_write(
+            cluster, str_leader,
+            {"enabled": True, "expected_revision": n_cas},
+            f"snap-atomic-reenable-{uuid.uuid4().hex}")
+        if (st != 200 or not isinstance(js_reenable, dict) or
+                js_reenable.get("enabled") is not True or
+                js_reenable.get("revision") != n_reenable):
+            raise SmokeFailure(
+                f"阶段G+ 为后续报告读取重新启用失败：{st} {_brief_err(js_reenable)}")
+        js_cap_leader_reenabled = capability_state(cluster, str_leader, "阶段G+ 重启用后 Leader")
+        js_cap_victim_reenabled = capability_state(cluster, str_victim, "阶段G+ 重启用后 victim")
+        if (js_cap_leader_reenabled.get("atomic_outbox") is not True or
+                js_cap_victim_reenabled.get("atomic_outbox") is not True):
+            raise SmokeFailure("阶段G+ 重新启用后 atomic_outbox 标记不再为 true")
+        check(True, f"阶段G+ 为后续报告读取重新启用 lineage，"
+                    f"revision {n_cas}→{n_reenable}，标记保持 true")
+    fact("阶段G+ 只断言安装/追平后的 feature marker/原键重放/revision 状态；"
+         "不把本段当作图/报告字节来自快照的证明，原 disk-kept 限制不变")
+
+
 def run(cluster, args) -> None:
     global k_headers
     str_root = str(cluster.m_path_root)
+    b_atomic_outbox = bool(getattr(args, "atomic_outbox", False))
+    js_activation = None
+    js_offline = {"allowed": False, "revision": 0, "enabled": True}
 
     # ---- A：三节点就绪 + 唯一 Leader ------------------------------------
     cluster.start_all()
@@ -1056,7 +1230,17 @@ def run(cluster, args) -> None:
 
     # ---- B：全员在线创建目标血缘事实 -------------------------------------
     k_headers = login(cluster, str_leader)
-    enable_lineage(cluster, str_leader)
+    if b_atomic_outbox:
+        # optional 模式的激活后 capability 读发生在 fixture SDK 选项目之前；显式选项目，
+        # 避免会话 current_project_id=null 导致 lineage 路由 404。默认基线路径不变。
+        select_project(cluster, str_leader)
+    js_activation = enable_lineage(cluster, str_leader, b_atomic_outbox)
+    if b_atomic_outbox:
+        js_cap = capability_state(cluster, str_leader, "阶段B 激活后 Leader")
+        if js_cap.get("atomic_outbox") is not True:
+            raise SmokeFailure("阶段B 显式 atomic_outbox:true 激活后 capability 未暴露 true")
+        check(True, "阶段B atomic-outbox 模式：显式激活成功，Leader 暴露 atomic_outbox=true；"
+                    f"已保存原激活响应 {js_activation['response']!r} 与同作用域幂等键")
     str_tag = "snapsmoke" + secrets.token_hex(4)
     js_fixture = seed_fixture_import(cluster, str_leader, k_headers["Authorization"].split()[1],
                                     str_tag)
@@ -1117,6 +1301,12 @@ def run(cluster, args) -> None:
     str_leader2 = wait_single_leader(cluster, v_majority, 60)
     check_or_raise(bool(str_leader2), f"阶段D 多数派仍有唯一 Leader（{str_leader2}）",
                    "阶段D 多数派失去 Leader")
+    if b_atomic_outbox:
+        js_offline = try_offline_feature_disable(cluster, str_leader2, js_activation)
+    else:
+        js_offline = {"allowed": False,
+                      "revision": int(js_activation["response"]["revision"]),
+                      "enabled": True}
 
     # ---- E：既有无血缘副作用命令制造缺口 → 压缩覆盖下界 ------------------
     # 下界 = max(捕获的 Leader applied, 冻结历史报告时的 commit 水位)，须 > 0。
@@ -1273,6 +1463,12 @@ def run(cluster, args) -> None:
     check_or_raise(n_commit_now is not None and n_applied >= n_commit_now,
                    f"阶段G victim applied_index={n_applied} >= Leader 当前 commit_index="
                    f"{n_commit_now}", "阶段G victim 未追上 Leader 当前 commit")
+    if b_atomic_outbox:
+        str_leader_after_install = wait_single_leader(cluster, cm.k_nodes, 60)
+        if not str_leader_after_install:
+            raise SmokeFailure("阶段G+ 安装/追平后未识别唯一 Leader；无法安全重放原激活键")
+        assert_atomic_outbox_after_install(cluster, str_leader_after_install, str_victim,
+                                          js_activation, js_offline)
 
     # ---- H：victim **本地**核对既有事实与报告 ----------------------------
     assert_evidence_readable(cluster, str_victim, str_evidence, str_evidence_sha,
@@ -1314,12 +1510,12 @@ def run(cluster, args) -> None:
                                 f"（异常计数={map_bad}）", "阶段I victim 侧出现失败事件")
 
 
-def print_limitations() -> None:
+def print_limitations(b_atomic_outbox: bool = False) -> None:
     say("")
     say("=== 本脚本显式**未验收**（不得据 PASS 视为通过）===")
     for str_item in (
-        "离线期间的血缘新写（cv11 voter+learner 门控在一员离线时不支持可靠新血缘写；"
-        "属后续激活协议验收）",
+        "离线期间的图/事实新写（cv11 voter+learner 门控在一员离线时不做可靠新图事实写；"
+        "--atomic-outbox 只尝试 feature 开关/revision，不是图事实新写）",
         "冲突决定（CONFLICT 决定 / 历史投影）",
         "generation（代际/发布代次）",
         "配额（quota）与 pin（记录保留）",
@@ -1328,6 +1524,10 @@ def print_limitations() -> None:
         "victim 为 Leader、victim 磁盘被清空的替换路径（本脚本只验原路 disk-kept 重启）",
     ):
         say("  - 未验收：" + str_item)
+    if b_atomic_outbox:
+        say("  - 可选 --atomic-outbox 模式只增加安装/追平后的 feature marker、原激活键重放与"
+            "当前 revision 状态断言；")
+        say("    它不证明图/报告字节来自快照，也不改变上面的 disk-kept 限制。")
 
 
 def dump_context(cluster) -> None:
@@ -1398,6 +1598,9 @@ def main(argv=None) -> int:
     parser.add_argument("--install-timeout", type=float, default=120.0)
     parser.add_argument("--fill-timeout", type=float, default=180.0)
     parser.add_argument("--catchup-timeout", type=float, default=120.0)
+    parser.add_argument("--atomic-outbox", action="store_true",
+                        help="可选 CV45 模式：显式 atomic_outbox 激活；安装/追平后"
+                             "重放原激活键并核验 marker/当前 revision")
     parser.add_argument("--keep", action="store_true",
                         help="保留临时目录（等价 SP_LINEAGE_SNAPSHOT_KEEP=1）")
     args = parser.parse_args(argv)
@@ -1445,7 +1648,7 @@ def main(argv=None) -> int:
         if v_problems:
             n_result = n_result or 1
             say("FAIL 清理失败（自有进程未按预期退出；现场已保留）：" + "；".join(v_problems))
-        print_limitations()
+        print_limitations(getattr(args, "atomic_outbox", False))
         if n_result == 0 and not b_keep and b_own_tmp:
             shutil.rmtree(str_root, ignore_errors=True)
             say(f"已删除临时目录 {str_root}")

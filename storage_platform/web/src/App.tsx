@@ -117,6 +117,7 @@ const OperationsManual = lazy(() =>
   import("./help/OperationsManual").then((m) => ({ default: m.OperationsManual })),
 );
 
+const FeedbackReceiptsPage = lazy(() => import("./pages/FeedbackReceipts").then((m) => ({ default: m.FeedbackReceiptsPage })));
 export type Page =
   | "home"
   | "packages"
@@ -130,6 +131,7 @@ export type Page =
   | "training"
   | "active-learning"
   | "collection-tasks"
+  | "feedback-receipts"
   | "users"
   | "ai-openai-settings"
   | "lineage"
@@ -218,8 +220,10 @@ export function readHash(strHash: string): {
     return { page: "invalid" };
   }
   if (hash.startsWith("package/")) {
-    const strId = hash.slice("package/".length);
-    if (isContractId(strId)) return { page: "packages", packageId: strId };
+    const vParts = hash.slice("package/".length).split("/");
+    if (isContractId(vParts[0]) && (vParts[1] === undefined || isValidVersion(vParts[1]))) {
+      return { page: "packages", packageId: vParts[0], version: parseOptionalVersion(vParts[1]) };
+    }
     return { page: "invalid" };
   }
   // 无参数落地路由：侧栏的标注 / 审核 / 抽样入口没有数据包上下文，先落到引导页，
@@ -246,6 +250,7 @@ export function readHash(strHash: string): {
   if (hash === "collection-tasks") return { page: "collection-tasks" };
   if (hash === "users") return { page: "users" };
   if (hash === "ai-openai-settings") return { page: "ai-openai-settings" };
+  if (hash === "feedback-receipts") return { page: "feedback-receipts" };
   if (hash === "status") return { page: "status" };
   // 操作说明：纯静态说明页，不需要项目上下文。
   if (hash === "manual") return { page: "manual" };
@@ -664,7 +669,7 @@ function Shell({
         跳到主要内容
       </a>
       <Sidebar
-        allowed={(strPage) => strPage === "collection-tasks" ? bHasProject && bCollectionTasks && canDo(api, "data.read") : strPage === "active-learning" ? bHasProject && canDo(api, "data.read") : strPage === "users" ? api.isAdmin : strPage === "ai-openai-settings" ? api.isAdmin : strPage === "training" ? canDo(api, "training.deliver") : strPage === "annotation" ? canDo(api, "annotation.edit") : strPage === "review" || strPage === "sampling" ? canDo(api, "quality.review") : strPage === "conversions" ? canDo(api, "data.convert") : true}
+        allowed={(strPage) => strPage === "collection-tasks" ? bHasProject && bCollectionTasks && canDo(api, "data.read") : strPage === "active-learning" || strPage === "feedback-receipts" || strPage === "lineage" ? bHasProject && canDo(api, "data.read") : strPage === "users" ? api.isAdmin : strPage === "ai-openai-settings" ? api.isAdmin : strPage === "training" ? canDo(api, "training.deliver") : strPage === "annotation" ? canDo(api, "annotation.edit") : strPage === "review" || strPage === "sampling" ? canDo(api, "quality.review") : strPage === "conversions" ? canDo(api, "data.convert") : true}
         active={page.page}
         collapsed={navCollapsed}
         open={drawerOpen}
@@ -858,10 +863,11 @@ function Shell({
               <PackageDetailPage
                 // key 按包 + 会话身份隔离组件状态：切换包、切换项目/端点/用户时强制重挂载，
                 // 避免上一个包或上一个项目的 versions/manifests/openVersion 被复用。
-                key={`${strSessionKey}|${page.packageId}`}
+                key={`${strSessionKey}|${page.packageId}|${page.version ?? ""}`}
                 api={api}
                 project={project}
                 packageId={page.packageId}
+                initialVersion={page.version}
               />
             ) : page.page === "packages" ? (
               // key 按会话身份隔离：切换端点/用户/项目时强制重挂载数据包列表，清空
@@ -886,6 +892,10 @@ function Shell({
                   initialVersion={page.version}
                 />
               )
+            ) : page.page === "feedback-receipts" ? (
+              canDo(api, "data.read")
+                ? <FeedbackReceiptsPage key={`${strSessionKey}|feedback-receipts`} api={api} />
+                : <NoPermission strLabel="数据读取" />
             ) : page.page === "lineage" ? (
               <LineageEntryPage
                 key={`${strSessionKey}|lineage`}

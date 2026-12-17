@@ -3,6 +3,8 @@
 // support 与 fixtures）。
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
+#include "engine/placement_auto.h"
+#include <limits>
 
 
 void testKeyCodec() {
@@ -1060,9 +1062,231 @@ void testPublishConcurrentReplayPrecheck(const fs::path &pathRoot) {
     engine.stop();
 }
 
+void testAutoPlacementCapacityDecision() {
+    using namespace sp::engine;
+    check(cmd::minimumCommandVersionForOp("placement_auto_begin") ==
+              cmd::kPlacementAutoCommandVersion,
+          "自动放置：begin 登记为 cv44");
+    check(cmd::minimumCommandVersionForOp("placement_auto_start") ==
+              cmd::kPlacementAutoCommandVersion &&
+              cmd::minimumCommandVersionForOp("placement_auto_abort") ==
+                  cmd::kPlacementAutoCommandVersion,
+          "自动放置：start/abort 登记为 cv44");
+    check(cmd::withCommandVersion({{"op", "placement_auto_begin"}}).value("cv", 0ULL) == 44ULL,
+          "自动放置：编码注入 cv44");
+    check(cmd::kCurrentCommandVersion >= cmd::kPlacementAutoCommandVersion,
+          "自动放置：二进制最高版本不低于 cv44（CV45 叠加时仍为 44 的独立边界）");
+    const auto fnSample = [](const std::string &strNode, uint64_t u64Available,
+                             uint64_t u64Capacity, bool bValid = true,
+                             int64_t i64Receipt = 1'000,
+                             double dCpu = 0.0) {
+        CapacitySample sample;
+        sample.m_strNodeId = strNode;
+        sample.m_u64AvailableBytes = u64Available;
+        sample.m_u64CapacityBytes = u64Capacity;
+        sample.m_bValid = bValid;
+        sample.m_i64ReceiptMonotonicMs = i64Receipt;
+        sample.m_dCpuUtilizationAdvisory = dCpu;
+        sample.m_strFilesystemId = "fs-" + strNode;
+        return sample;
+    };
+
+    // 79.99% / 恰好 80% / >80%：严格小于 80% 才 eligible。
+    check(eligibilityUsedRatioStrictlyBelow80(
+              fnSample("n1", 200'010, 1'000'000)),
+          "自动放置：79.999% 已用通过");
+    check(!eligibilityUsedRatioStrictlyBelow80(
+              fnSample("n1", 200'000, 1'000'000)),
+          "自动放置：恰好 80% 已用不通过");
+    check(!eligibilityUsedRatioStrictlyBelow80(
+              fnSample("n1", 199'999, 1'000'000)),
+          "自动放置：>80% 已用不通过");
+    check(!eligibilityUsedRatioStrictlyBelow80(fnSample("n1", 100, 0)),
+          "自动放置：容量为 0 不通过");
+    check(!eligibilityUsedRatioStrictlyBelow80(fnSample("n1", 101, 100, true)),
+          "自动放置：available > capacity 不通过");
+    check(!eligibilityUsedRatioStrictlyBelow80(fnSample("n1", 100, 100, false)),
+          "自动放置：invalid 样本不通过");
+    // 溢出：capacity 大到 capacity*4 溢出；即便 available 比例看似合法也 fail-closed。
+    check(!eligibilityUsedRatioStrictlyBelow80(
+              fnSample("n1", 0, std::numeric_limits<uint64_t>::max())),
+          "自动放置：乘法溢出 fail-closed");
+
+    // 集合判定：缺样本、身份不符、过期、目标数不足。
+    const std::vector<std::string> vVoters = {"n3", "n1", "n2"};
+    std::vector<CapacitySample> vSamples = {
+        fnSample("n1", 800'000, 1'000'000), fnSample("n2", 700'000, 1'000'000),
+        fnSample("n3", 600'000, 1'000'000)};
+    const AutoPlacementDecision ok = evaluateAutoPlacementTargets(
+        vVoters, vSamples, 900, 2'000, static_cast<size_t>(kReplicaCount));
+    check(ok.m_bOk, "自动放置：三个合格 voter 形成计划");
+    check(ok.m_vTargets == std::vector<std::string>({"n1", "n2", "n3"}),
+          "自动放置：目标按节点 ID 升序确定");
+    std::vector<CapacitySample> vCpuChanged = vSamples;
+    for (auto &sample : vCpuChanged) sample.m_dCpuUtilizationAdvisory = 0.99;
+    check(evaluateAutoPlacementTargets(vVoters, vCpuChanged, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_vTargets == ok.m_vTargets,
+          "自动放置：CPU 咨询值变化不影响目标（不是放置判据）");
+
+    std::vector<CapacitySample> vMissing = {vSamples[0], vSamples[1]};
+    check(evaluateAutoPlacementTargets(vVoters, vMissing, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "missing_or_identity_mismatch_sample",
+          "自动放置：缺样本 fail-closed");
+    std::vector<CapacitySample> vMismatch = {vSamples[0], vSamples[1],
+                                             fnSample("other", 600'000, 1'000'000)};
+    check(evaluateAutoPlacementTargets(vVoters, vMismatch, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "missing_or_identity_mismatch_sample",
+          "自动放置：响应节点身份不符 fail-closed");
+    std::vector<CapacitySample> vStale = vSamples;
+    vStale[0].m_i64ReceiptMonotonicMs = 899;
+    check(evaluateAutoPlacementTargets(vVoters, vStale, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "stale_sample",
+          "自动放置：过期样本 fail-closed");
+    std::vector<CapacitySample> vTwoEligible = {
+        fnSample("n1", 800'000, 1'000'000), fnSample("n2", 800'000, 1'000'000),
+        fnSample("n3", 100'000, 1'000'000)};
+    check(evaluateAutoPlacementTargets(vVoters, vTwoEligible, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "insufficient_eligible_targets",
+          "自动放置：合格目标少于副本数不启动");
+    std::vector<CapacitySample> vInvalid = vSamples;
+    vInvalid[0].m_u64CapacityBytes = 0;
+    check(evaluateAutoPlacementTargets(vVoters, vInvalid, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "invalid_capacity_sample",
+          "自动放置：容量为零/非法样本 fail-closed");
+    std::vector<CapacitySample> vOverflow = vSamples;
+    vOverflow[0].m_u64AvailableBytes = 0;
+    vOverflow[0].m_u64CapacityBytes = std::numeric_limits<uint64_t>::max();
+    check(evaluateAutoPlacementTargets(vVoters, vOverflow, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "capacity_overflow",
+          "自动放置：容量算术溢出 fail-closed");
+    // 4 个 voter 中 1 个已用 >=80%：只排除该节点，其余 3 个仍可形成合法目标集合。
+    const std::vector<std::string> vFourVoters = {"n1", "n2", "n3", "n4"};
+    std::vector<CapacitySample> vFourSamples = {
+        fnSample("n1", 800'000, 1'000'000), fnSample("n2", 800'000, 1'000'000),
+        fnSample("n3", 800'000, 1'000'000), fnSample("n4", 100'000, 1'000'000)};
+    const AutoPlacementDecision four = evaluateAutoPlacementTargets(
+        vFourVoters, vFourSamples, 900, 2'000, static_cast<size_t>(kReplicaCount));
+    check(four.m_bOk && four.m_vTargets == std::vector<std::string>({"n1", "n2", "n3"}),
+          "自动放置：只排除已用 >=80% 的 voter，不整单失败");
+    std::vector<CapacitySample> vSharedFs = vFourSamples;
+    vSharedFs[1].m_strFilesystemId = vSharedFs[0].m_strFilesystemId;
+    check(evaluateAutoPlacementTargets(vFourVoters, vSharedFs, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "shared_filesystem_risk",
+          "自动放置：目标共用同一文件系统 fail-closed");
+    std::vector<CapacitySample> vMissingFs = vFourSamples;
+    vMissingFs[0].m_strFilesystemId.clear();
+    check(evaluateAutoPlacementTargets(vFourVoters, vMissingFs, 900, 2'000,
+                                       static_cast<size_t>(kReplicaCount))
+                  .m_strReason == "missing_filesystem_identity",
+          "自动放置：缺文件系统身份 fail-closed");
+    check(!collectionWindowWithinFiveSeconds(0, 5001),
+          "自动放置：采集阶段超过 5s fail-closed");
+
+    // 有效带宽：floor(预算*30/100)，仅当修复上限 >0 时取 min。
+    check(effectiveAutoBandwidthBytesPerSec(1000, 0) == 300,
+          "自动放置：生效带宽 floor(预算*30/100)");
+    check(effectiveAutoBandwidthBytesPerSec(1000, 100) == 100,
+          "自动放置：修复上限更小时取较小值");
+    check(effectiveAutoBandwidthBytesPerSec(1000, 500) == 300,
+          "自动放置：修复上限更大时不抬高生效带宽");
+    check(effectiveAutoBandwidthBytesPerSec(3, 0) == 0,
+          "自动放置：极低预算按 floor 得到 0");
+    check(autoBandwidthPolicyValid(1000, 300) &&
+              !autoBandwidthPolicyValid(1000, 0) &&
+              !autoBandwidthPolicyValid(1000, 301) &&
+              !autoBandwidthPolicyValid(3, 1) &&
+              !autoBandwidthPolicyValid(0, 1),
+          "自动放置：生效带宽必须 >0 且不超过 30% 预算（0 不得视为不限速）");
+    // 从冻结预算重算：本地 0 表示不额外限速，不能沿用前任 repair 派生出的更严格 cap。
+    check(effectiveAutoLocalCap(1000, 0) == 300 &&
+              effectiveAutoLocalCap(1000, 100) == 100 &&
+              effectiveAutoLocalCap(1000, 5000) == 300 &&
+              effectiveAutoLocalCap(3, 0) == 0 &&
+              effectiveAutoLocalCap(0, 100) == 0,
+          "自动放置：本地自动上限 = floor(冻结预算*30%) 再与当前非零 repair cap 取 min");
+
+    // 投影：严格 <80% 且 free >= 10%。capacity=1000, available=260（74% used）。
+    CapacitySample target = fnSample("t1", 260, 1000);
+    check(projectedTargetCapacityOk(target, 59, 0.10),
+          "自动放置：投影后 79.9% 已用通过");
+    check(!projectedTargetCapacityOk(target, 60, 0.10),
+          "自动放置：投影恰好 80% 已用不通过");
+    check(!projectedTargetCapacityOk(target, 61, 0.10),
+          "自动放置：投影超过 80% 已用不通过");
+    check(!projectedTargetCapacityOk(target, 261, 0.10),
+          "自动放置：incoming 超过 available 不通过");
+    // 10% free 边界：投影后可用恰好 100/1000。此时 80% 规则已先失败，但函数必须
+    // 同时拒绝，避免任何一条判据被绕过。
+    check(!projectedTargetCapacityOk(fnSample("t1", 210, 1000), 110, 0.10),
+          "自动放置：投影后可用降至 10% 边界不通过");
+    check(!projectedTargetCapacityOk(fnSample("t1", 200, 1000), 0, 0.10),
+          "自动放置：恰好 20% 可用但已用 80% 不通过");
+
+    // 峰值投影：worker 会重写目标 PG 的每个副本，所以每个目标各计一次块长。已记录副本
+    // 只作为"临时覆盖峰值"，绝不能被当成免费。
+    Placement placement;
+    placement.setNodes({"n1", "n2", "n3"});
+    const PlacementGroup group = placement.groupForPg(7);
+    std::map<std::string, uint64_t> mapPeak;
+    std::string strReason;
+    ChunkPlacementInput partial;
+    partial.m_u32PgId = 7;
+    partial.m_u64Length = 100;
+    partial.m_vReplicaNodes = {group.m_vReplicaNodes[0], group.m_vReplicaNodes[1]};
+    check(addChunkPeakBytes(placement, partial, mapPeak, strReason),
+          "自动放置：峰值投影输入可解析");
+    check(mapPeak.size() == 3 && mapPeak[group.m_vReplicaNodes[0]] == 100 &&
+              mapPeak[group.m_vReplicaNodes[1]] == 100 &&
+              mapPeak[group.m_vReplicaNodes[2]] == 100,
+          "自动放置：每个目标都计临时覆盖峰值，不把已有副本当免费");
+    ChunkPlacementInput present;
+    present.m_u32PgId = 7;
+    present.m_u64Length = 100;
+    present.m_vReplicaNodes = group.m_vReplicaNodes;
+    check(addChunkPeakBytes(placement, present, mapPeak, strReason) &&
+              mapPeak[group.m_vReplicaNodes[0]] == 200,
+          "自动放置：已存在副本仍计入覆盖峰值");
+    std::map<std::string, uint64_t> mapOverflow;
+    mapOverflow[group.m_vReplicaNodes[0]] = std::numeric_limits<uint64_t>::max() - 1;
+    ChunkPlacementInput overflowChunk;
+    overflowChunk.m_u32PgId = 7;
+    overflowChunk.m_u64Length = 2;
+    overflowChunk.m_vReplicaNodes = group.m_vReplicaNodes;
+    check(!addChunkPeakBytes(placement, overflowChunk, mapOverflow, strReason) &&
+              strReason == "peak_bytes_overflow",
+          "自动放置：峰值投影溢出 fail-closed");
+    ChunkPlacementInput emptyReplicas;
+    emptyReplicas.m_u32PgId = 7;
+    emptyReplicas.m_u64Length = 1;
+    check(!addChunkPeakBytes(placement, emptyReplicas, mapPeak, strReason) &&
+              strReason == "missing_replica_nodes",
+          "自动放置：缺 replica_nodes 的块 fail-closed");
+    ChunkPlacementInput malformed;
+    malformed.m_u32PgId = 7;
+    malformed.m_u64Length = 1;
+    malformed.m_vReplicaNodes = {"n1", "n1"};
+    check(!addChunkPeakBytes(placement, malformed, mapPeak, strReason) &&
+              strReason == "invalid_replica_nodes",
+          "自动放置：replica_nodes 重复 fail-closed");
+    ChunkPlacementInput badPg;
+    badPg.m_u32PgId = kPlacementGroupCount;
+    check(!addChunkPeakBytes(placement, badPg, mapPeak, strReason) &&
+              strReason == "invalid_pg_id",
+          "自动放置：非法 PG fail-closed");
+}
+
 int runEngineCoreUnitTests(const fs::path &pathRoot) {
     testKeyCodec();
     testPlacement();
+    testAutoPlacementCapacityDecision();
     testChunkStore(pathRoot);
     testChunkStoreGenerationTag(pathRoot);
     testChunkStoreWriteDeleteRace(pathRoot);

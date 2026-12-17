@@ -1213,6 +1213,22 @@ QC Worker，并确认没有待执行或已获模型外发许可的任务。成�
 新草稿由最新已发布内容初始化）；事件可另带可选 `attrs`，**未知键须在草稿阶段即返回 422 `invalid_annotation`**
 （现状草稿保留未知键、提交序列化时静默丢弃）。
 
+**片段标签（clip label，2026-12-09）**：事件的 `label_id` 可省略；缺省表示该事件的片段标签尚未提升为
+项目标签，标签文本由该事件的 `note` 承载（≤512 UTF-8 字节）。提供 `label_id` 时仍须是 32 位小写十六进制。
+正式提交要求每个事件都已提升为项目标签，未提升的事件返回 409 `label_not_promoted`；因此已发布 JSONL 的
+`label_id` 与 `label_name` 始终非空，质检基线、训练交付与血缘配方不受影响。
+提升由客户端编排（没有新增端点）：先 `GET /v1/annotation-labels` 取当前列表与修订号，再用**完整**期望列表 +
+`expected_revision` 发 `PUT /v1/annotation-labels`（请求里省略的旧标签会被停用），随后把受影响事件的
+`label_id` 改绑并保存草稿；草稿含 AI 来源时走 AI 草稿保存并附 `ai_edit_reasons`。标签已创建但改绑保存失败时
+草稿仍不可提交，客户端必须如实显示该部分完成状态并可安全重试（同名启用标签会被复用，不会重复创建）。
+
+**提升与 AI 溯源基准（2026-12-10）**：提升会让项目标签 revision 前进，而 AI 来源在导入时冻结了
+`baseline_target.label_revision`。AI 草稿保存时，仅当某来源的基准**只**因标签 revision 落后而失配、
+且本次保存为**该来源事件**提供了非空编辑理由、并且该事件引用的标签仍然启用时，才把该来源冻结的标签
+revision 重新对齐到当前值；提交/标注摘要基准的失配、缺少逐来源理由的漂移、以及使来源自身标签失效的
+变更仍然以 `ai_stale` 拒绝。逐事件的编辑理由要求不变（`ai_edit_reasons`），提交路径不做同样放宽：
+保存之后再改标签集，提交仍会拒绝陈旧基准。
+
 响应 200 `{"draft_revision":4,"saved_at":"..."}`。原子比较修订号后递增；令牌失效、租约过期
 或尚未领取 409 `lease_conflict`，修订号不符 409 `draft_conflict`，非法事件 422
 `invalid_annotation`。区间采用 `[start_us,end_us)`（起点<终点）；瞬时标记两者相等；
@@ -1256,6 +1272,7 @@ QC Worker，并确认没有待执行或已获模型外发许可的任务。成�
   不符。响应体顶层附 `current`：`{"package_id":"<32hex>","latest_version":6,
   "episode_published_version":5}`，不丢草稿；
 - 409 `label_conflict`：草稿引用的标签已停用或不存在；
+- 409 `label_not_promoted`：草稿事件没有项目标签（片段标签尚未提升为项目标签），须先提升再提交；
 - 413 `manifest_capacity_exceeded`：Manifest 条目超限。准备接口与标注提交都返回结构化字段
   `current_entries`/`required_entries`/`limit`（与 `error` 同级）；
 - 422 `invalid_annotation`：草稿事件非法；
@@ -1496,6 +1513,7 @@ apply 内复核通过，标记/对象才真正改变。因此 CLI 的输出措�
 | 409 | `idempotency_conflict` | 同一幂等键、请求业务内容不同（业务端点或 `/v1/admin/*` 管理端点） |
 | 409 | `invalid_state` | 状态不允许该操作：分片缺失、版本非草稿/缺少 Manifest、转换任务状态或归属不符、输入/结果版本不可用、标注工作区未就绪等 |
 | 409 | `label_conflict` | 标签修订号冲突；草稿引用已停用/不存在的标签 |
+| 409 | `label_not_promoted` | 草稿事件没有项目标签：片段标签尚未提升为项目标签 |
 | 409 | `lease_conflict` | 标注 episode 被他人领取；令牌不符、尚未领取或（draft）已过期 |
 | 409 | `draft_conflict` | 草稿修订号不一致 |
 | 409 | `episode_conflict` | 同 episode 自领取时的基准发布版本已变化（体内附 `current`） |
@@ -1546,12 +1564,19 @@ expected_revision、round、qc_ref、lease_token，决定支持 ACCEPT/RETURN_FO
 GET /v1/training/snapshots/{id}/export 对有效冻结清单返回固定文件集合；前端打包为 ZIP 暂存目录，
 大文件按既有停机 export-training 导出。已停用清单不能继续在线正式交付。
 
-### 命令版本与升级门控（2026-11-11 更新，2026-11-28 核对 command.h）
+### 命令版本与升级门控（2026-11-11 更新，2026-12-07 核对 command.h）
 
-- 当前二进制最高可理解版本为 **cv=25**（`kCurrentCommandVersion`）。最高版本只表示本节点可
-  理解的命令版本上限，不改变已落盘命令的固定字面版本：**QC=10**、**血缘=11** 保持不变；
-  AI 仅预留 **12**，血缘 cv13 协议草案仅 **13**，两者都未登记 op、无 apply 分支，仍保持
-  **休眠/未注册**（见文末 AI 节与 cv13 草案）。
+- 当前**共享工作树** `include/engine/command.h` 的二进制最高可理解版本为 **cv=48**
+  （`kCurrentCommandVersion` = `kQcWorkerReadinessCommandVersion`，2026-12-07 核对）。
+  CV46 读投影、CV47 报告 Blob Phase A/B 与 CV48 QC Worker readiness 均已应用。最高版本
+  只表示本节点可理解的命令版本上限，不改变已落盘命令的固定字面版本。当前关键固定字面量
+  包括：**QC=9/10**（安全阈值 9；配置/提交/领取/复检/限制审核写入 10）、**血缘=11**、
+  **血缘维护=24**、**正常标注/状态一致性=26**、**会话项目切换=39**、**训练快照冻结=40**、
+  **主动学习复采提案=41/复采结算=42/待标注提案=43/自动 Placement=44/原子 outbox 激活=45/
+  投影重建=46/报告 Blob=47/QC Worker readiness=48**，均不得回改。
+- 历史预留：AI **cv=12** 与血缘 **cv=13** 协议草案仍未登记 op、无 apply 分支，属早期预留，
+  不计入当前节点能力，也不得据此放行对应写入；当前 AI 命令已另以 cv=27–37 等独立字面量
+  登记。旧文"当前最高版本 25"（以及更早的 11）只是当时快照，已过期。
 - 采集批次为独立固定字面量：**cv=17**（基础任务/执行单/Episode）、**18**（修订模型）、
   **19**（计划来源与反馈）、**20**（归属差异审计）、**21**（归属纠正 resolve/credit）、
   **22**（执行方 `reported_done` 汇总）、**23**（完成生命周期与观察导出）；最高版本漂移
@@ -1633,8 +1658,10 @@ qc_rule_versions/extractor_versions/config_contract_versions），供能力领�
 `GET /v1/quality/capability` 在原 `{enabled, command_version}` 上增加：
 `quality_mode`（未启用新版为 `null`，否则 `annotated_multimodal_v1`）、
 `report_schema_version`（`"1"`/`"2"`）、`activation`（`enabled`、`revision`、`config_id`、
-`submission_paused`）。`command_version` 改为服务端当前最高命令版本（与项目无关）；
-Worker 就绪数暂无注册表可查。`worker_readiness.known` 为 `false`，`compatible_workers` 为 `null`。
+`submission_paused`）。`command_version` 改为服务端当前最高命令版本（与项目无关）。
+Worker 就绪数由 CV48 的项目级 opt-in 登记/心跳提供。未启用登记的项目返回
+`worker_readiness.known=false`，不能据此推断没有 Worker。字段与原因码见下文
+“能力查询的 Worker 就绪语义”。
 
 ### POST /v1/admin/quality/project-configs
 
@@ -1712,6 +1739,7 @@ schema=2 报告的 `evidence_index` 条目可引用 QC 结果版本内文件（�
 end_status/arm_status/evidence_ids/reason`）与空事件集的 `empty_event_basis`。
 ACCEPT 必须完整覆盖事件；`evidence_ids` 必须存在于当前报告 `evidence_index`；审核记录
 保存 annotation digest、qc_ref、generation 与服务端时间。依据变化后旧确认不得沿用。
+旧 schema=1 / cv=7 兼容流转没有报告证据索引，但人工 `ACCEPT` 同样必须提交 `event_confirmations`，逐条覆盖已提交事件，并提供语义、起止、手臂结论与理由。该清单由服务端从本轮冻结标注读取并随审核命令记录；无法读取事件集时拒绝确认。旧规则 issues 仍是机器提示，不能替代这份逐段人工审核。
 契约见 [证据与候选](ai-annotation-qc-evidence-contract.md)。
 
 ### 清单身份保护与幂等 TTL（2026-11-10）
@@ -1765,7 +1793,7 @@ ACCEPT 必须完整覆盖事件；`evidence_ids` 必须存在于当前报告 `ev
 先经现有包 API 保存并发布外部报告，再通过下列接口检查固定文件。两条路由使用当前项目的
 `data.read` 会话权限；支持 Cookie 或程序会话 Bearer，不接受旧项目令牌。
 
-- `GET /v1/active-learning/capability`：返回主工作流 `enabled`、独立的 `feedback_inspection_enabled` 和检查上限。客户端仅在工作流启用且有项目写权限时显示写入操作。
+- `GET /v1/active-learning/capability`：返回主工作流 `enabled`、独立的 `feedback_inspection_enabled` 和检查上限，以及 `recollection_proposal_enabled`（cv=41）、`recollection_annotation_proposal_enabled`（cv=43）、`recollection_settlement_enabled`（cv=42）三个独立能力位。客户端仅在工作流启用且有项目写权限时显示写入操作，并按对应能力位区分复采提案、待标注提案与结算入口。
 - `GET /v1/active-learning/feedback/inspect`：用 `package_id`、`version`、`manifest_digest`、`path`、`sha256` 固定一个已发布版本文件；验证实际字节摘要，分任务×场景返回报告声明的计数、指标和缺口。
 
 检查不会登记反馈或生成计划。成功读取不代表证据权威、可比或可规划；独立测试报告仅供审计。
@@ -1779,16 +1807,20 @@ ACCEPT 必须完整覆盖事件；`evidence_ids` 必须存在于当前报告 `ev
 - `POST /v1/active-learning/feedback`：登记固定反馈文件和复核理由。
 - `GET /v1/active-learning/inventories`：分页查看已冻结库存。
 - `POST /v1/active-learning/inventories`：冻结固定库存文件，保留复核依据。
+- `POST /v1/active-learning/recollection-preview`：只读计算接口，使用当前项目的 `data.manage` 与 `training.deliver` 会话权限。请求体包含 `feedback_ref`（`feedback_id` 与 `revision`）、`input_artifact`、`inventory_id`、`policy_ref`；文件引用固定包版本、Manifest 和文件摘要。预览读取已登记反馈、训练冻结证据、逐案例评估、已确认策略和库存，返回逐组决策、数量、依据与诊断原因。计算不创建计划或占用采集额度。[回传和策略设计](active-learning-recollection-design.md)
 - `GET /v1/active-learning/plans`：分页查看计划。
-- `POST /v1/active-learning/plans`：从固定库存和人工分组要求创建计划草稿。
-- `GET /v1/active-learning/plans/{plan_id}`：查看计划及所选版本；已确认版本提供绑定正文摘要的 `plan_ref`。
-- `GET /v1/active-learning/plans/{plan_id}/export`：导出一个明确指定的确认版本。
+- `POST /v1/active-learning/plans`：从固定库存和人工分组要求创建计划草稿。承接建议时额外提交 `proposal_ref: {preview, proposal_digest}`，分别取原四字段预览请求和选中分组的 `groups[].proposal_digest`。服务端重跑预览决定 `recollect_demo`（复采）还是 `annotate_existing`（待标注），客户端不能自选；类别与请求额度不符返回 `422 invalid_evidence`。一次承接一个薄弱分组。复采提案使用 cv=41 的历史 8 字段绑定：`annotation_quota` 为零、`recollection_target` 为建议范围内的正数并带 `instruction`；待标注提案使用 cv=43 的扩展绑定：`recollection_target` 为零、`annotation_quota` 为 `1..suggested_annotation_count` 且无 `instruction`，确认只预留精确候选、不承诺采集。两类提案操作都额外需要 `training.deliver`，详情与导出保留服务端核验的 `proposal_binding`。
+- `GET /v1/active-learning/plans/{plan_id}`：查看计划及所选版本；已确认版本提供绑定正文摘要的 `plan_ref`，已确认且带 `proposal_ref` 的版本还返回 `recollection_work_items`。
+- `GET /v1/active-learning/plans/{plan_id}/export`：导出一个明确指定的确认版本，受同样的 `recollection_work_items` 语义约束。
 - `POST /v1/active-learning/plans/{plan_id}/revisions`：追加新的草稿版本，不重写已确认版本。
-- `POST /v1/active-learning/plans/{plan_id}/confirm`：人工确认并冻结名单。
-- `POST /v1/active-learning/plans/{plan_id}/cancel`：人工取消，保留历史。
+- `POST /v1/active-learning/plans/{plan_id}/confirm`：人工确认并冻结名单。复采提案确认时重跑预览，按项目、任务和场景原子登记承诺。证据变化或范围冲突返回 `409`。复采提案对应 `recollection_proposal_enabled`（`cv=41`）；待标注提案对应 `recollection_annotation_proposal_enabled`（`cv=43`），确认沿用原计划流程冻结候选，不创建采集任务或复采承诺。
+- `POST /v1/active-learning/plans/{plan_id}/cancel`：人工取消，保留历史。提案承接计划须先处置全部绑定采集任务：执行单安全结束（已报告完成或已确认取消）、待处理回流/交付已处置、每个合格批次已通过固定结项反馈入账（credited/receipted）并完成额度结算；仍有未结清任务或扫描不可读时返回 `409 recollection_conflict`。待标注提案没有采集任务或复采承诺，取消不释放采集额度。此路径由 `recollection_settlement_enabled`（`cv=42`）启用。
 - `POST /v1/active-learning/plans/{plan_id}/records`：登记交接、复采及标注、质量复核、训练消费和后续验证等固定记录；类型化结果使用 `cv=15`，已登记复采的当前证据复核使用 `cv=16`。接收外部报告不改写标注、质量、实际训练或验证状态。
 
+`recollection_work_items` 只读投影该 `plan_ref` 绑定的采集任务：`status` 为 `available` 或 `unavailable`，并给出 `task_count`、`settled_task_count`、`unsettled_task_count`、`items`、`truncated` 和 `max_items`。`items` 最多 128 条；超过时只截断明细并置 `truncated=true`，计数仍覆盖全部匹配任务，每条含 `collection_task_id`、`task_id`/`scene_id`、状态、`target_count`、`allocation`、`settlement`、`unsettled` 及结项摘要。项目内扫描超过 4096 个任务、分页失败、任一记录不可解析或引用不一致时整体返回 `{"status":"unavailable","items":[]}` 并失败关闭，不按零任务、已结清或空列表推断。
+
 已确认版本的详情与 JSON 导出保留原始引用及类型化结果。
+计划分组仍拒绝 `condition_id`、`condition_ref`、`condition_target`；当前额度与提案范围只到 `task_id`×`scene_id`，不提供条件级配额。
 端点和升级边界见[主动学习人工工作流契约](active-learning-workflow-contract.md)，外部文件见
 [主动学习固定证据格式](active-learning-evidence-artifacts.md)。
 
@@ -1862,6 +1894,10 @@ Cookie 写另要求 CSRF。每次用户操作使用一个新幂等键；原请�
 
 依据 `plan_source_enabled` 和 `plan_feedback_enabled` 显示相应入口。创建时可额外提交 `source: {kind: "active_learning", plan_ref: {plan_id, revision, sha256}}`。
 `plan_ref` 取自已确认计划详情，其 `sha256` 是不可变计划正文的摘要，不是 `selection_digest`；`task_id` 和 `scene_id` 须匹配有复采目标的同项目分组。创建和确认不会自动派单或增加计划额度。
+
+只有复采提案（cv=41）产生采集承诺；待标注提案（cv=43）没有采集来源或复采额度。承接复采提案的采集任务须使用承诺中的精确 `plan_ref` 和 `instruction`。创建草稿时校验剩余额度，确认时原子分配 `target_count`，在详情中返回 `recollection_allocation`。同一承诺下任务的累计分配量受计划目标约束。超额返回 `409 recollection_quota_exceeded`，来源、指令或已占用范围冲突返回 `409 recollection_conflict`。
+
+**复采结算（`recollection_settlement_enabled`，cv=42）。** 已确认但未派单的提案任务可直接取消，释放未使用额度；已派单任务必须先处置全部执行单。若不能完成目标，可在 `/close` 正文中加 `accept_shortfall: true`，由平台重验已交付证据并固定实际合格数量和缺额。合格交付通过原结项反馈回写；只有可证明未填补的额度可释放。取消、缺额结项与额度更新同批提交，保留原分配和历史回执。提案计划级取消另要求全部绑定任务的执行单、回执和结项反馈已结清；现有人工计划和普通采集任务沿用原生命周期规则。
 
 - `GET /v1/collection-tasks/{id}/closures/{closure_id}/plan-feedback/template`：用 `batch_id` 查询一个真实结项批次，返回包含 `.artifact` 的固定反馈模板。`.artifact` 是供发布的 JSON 正文，不是固定平台文件引用。
 - `POST /v1/collection-tasks/{id}/closures/{closure_id}/plan-feedback`：`batch_id`、已发布反馈文件的固定 `artifact` 引用和 `reason`。在同一事务提交采集回执及主动学习入账结果，返回 `record_seq` 等追溯字段；只由既有主动学习账本裁决新入账。
@@ -2044,10 +2080,13 @@ sp-admin collection verify \
 首位须为字母或数字；在项目内按出站和回流方向分别唯一。
 
 - `POST /v1/collection-tasks/{id}/handovers`：`{execution_order_id, transfer_id, expected_state_version}`。仅为进行中的任务和未处置的执行单签发。响应的 `files` 将相对路径映射为精确 UTF-8 文本，含 `tasks/task.json`、`orders/order.json`、`manifest.json` 与 `checksums.sha256`；不含凭据。相同任务和执行单用同一 ID 重试时返回首次信封。
+- `GET /v1/collection-tasks/{id}/handovers`：当前任务的签发摘要，每项含 `transfer_id`、`manifest_sha256`、`execution_order_id`、`created_at`。
+- `GET /v1/collection-tasks/{id}/returns`：当前任务的回执摘要，每项含 `transfer_id`、`manifest_sha256`、`status`、`received_at`。最终回执先于仍待补引用的记录，同一笔的最终回执覆盖暂存列表项。
+- 两个列表均要求项目会话与 `data.read`，接受 `limit`（默认 50，范围 1–200）和 `cursor`，返回 `{items, next_cursor}`。每个阶段按存储键顺序扫描。即使当前页无匹配项，只要 `next_cursor` 非空就可以继续。游标绑定项目、任务和列表类型，各页分别捕获快照。
 - `GET /v1/collection-tasks/{id}/handovers/{transfer_id}`：读取原签发信封，供重新下载和核验。
 - `POST /v1/collection-tasks/{id}/returns`：`{artifact: {package_id, version, manifest_digest, path, sha256}}`，只接受当前项目已发布的 `manifest.json` 固定引用，不传 `expected_state_version`。签发记录存在时按其固定任务/执行单引用接收，首次登记会核验已发布包的文件集合和实际字节，最多 16 集、64 个声明文件及 256 条执行事件。`reported_done` 可携带上述 cv=22 汇总声明。已签发出站被证明不存在且 cv23 可用时，按 `pending_reference` 暂存（见[完成生命周期与观察导出](#完成生命周期与观察导出cv23)）；pending 只保存完整五字段 artifact pin，不计数，最终提升必须使用同一 artifact 和新的 `Idempotency-Key`。相同任务和 ID 重传相同清单返回首次回执；同 ID 异清单或异任务返回 `409 transfer_conflict`。
 - `GET /v1/collection-tasks/{id}/returns/{transfer_id}`：读取首次持久化回执；`pending_reference` 阶段返回 pending 回执，最终提升后返回最终首张回执。`items` 和 `execution_events` 分列 `accepted` / `already_received` / `conflict` / `rejected` 及原因；接收不等于验收合格。`received`、`started`、`reported_done`、`cancel_received` 是执行方报告，不改变执行单状态，也不证明设备已停止；携带汇总的 `reported_done` 仍标记 `report_only=true`。已登记取消处置或任务已结项时，迟到条目保留在回执中、但不计数。已签发交接不存在且未进入 cv23 pending 时按 `reference_mismatch` 拒绝；暂态证据不可复核时整批重试，不生成最终回执。
-
+- 回流接收最多 16 集、64 个声明文件及 256 条执行事件；任务 capability 返回服务端 episode/event 上限，`collection_capture` 打包器按同一上限拒绝超限输入。大批数据需拆分为多个 transfer。
 命令与人工交接步骤见[采集任务交接与联合验收](collection-task-acceptance-plan.md#首版交接步骤)。
 
 ## 线上反馈批次接收
@@ -2085,7 +2124,9 @@ sp-admin collection verify \
   并执行已有补登记流程。
 - 工具不调用主动学习接口；成功摘要/验证报告登记到主动学习仍由独立人工流程完成。
 
-`sp-admin feedback receipts` 只读本地 state-dir，不联系服务端。
+Web 的「线上反馈」页从 `GET /v1/packages?tags.kind=online_feedback_receipt` 分页发现已发布回执，并读取各包当前命中的固定发布版本的 `receipt.json`；可查看批次状态、待补全和冲突计数及关联 raw 包。该视图依赖已发布证据包，不是 transfer 台账：发布失败、未发布冲突与本地恢复日志不会出现；服务端暂无按 `transfer_id` 的 receipt 详情 API。
+
+`sp-admin feedback receipts` 只读本地 `--state-dir`。
 
 | 退出码 | 含义 |
 | ---: | --- |
@@ -2146,6 +2187,11 @@ sp-admin collection verify \
 ### PUT /v1/admin/projects/{id}/ai-activation
 
 使用管理员会话和幂等键保存项目标注授权；绑定模型配置摘要、Worker、相机、标签、预算和批准材料。
+
+标注授权的标签白名单可以为空（2026-12-09）：此时模型只输出自由文本 `note`，不再引用项目标签；
+`labels[]` 仍受 64 项上限与逐项 `label_id`/`kind` 校验约束。AI 标注结果项的 `label_id` 可省略，
+省略时 `note` 必须非空；携带 `label_id` 的旧结果可以省略 `note`，导入时用该标签的名称补齐。
+既无 `label_id` 又无非空 `note` 的候选被拒绝。窗口与输出预算按授权记录执行（标注上限 60 秒、输出 4096）。
 
 ### POST /v1/admin/projects/{id}/ai-activation/disable
 
@@ -2209,7 +2255,8 @@ AI Worker为项目绑定、受任务lease约束的程序会话。Cookie非安全
   `{"base_url":"https://api.r4.codes/v1","api_key":"…"}`。只查询 OpenAI 官方或 R4 的 `/models`，不执行推理。
   返回 `{"models":[{"id":"deepseek-v4.1-flash"}]}`（最多 128 项），不推断容量。目录不证明模型支持平台任务所需的模态或输出协议。
   浏览器须通过 HTTPS 或使用本机回环访问平台；目录服务需要构建时检测到 libcurl 7.85 或更新版本。
-  密钥只为本次查询使用，不保存、不返回，不代替 Worker 的本地密钥。
+  设置页的 API Key 输入只供本次目录请求使用；客户端以敏感请求模式发送并在发起请求后清空输入。
+  服务端不保存、不返回密钥，也不代替 Worker 的本地密钥。
 ### GET /v1/admin/ai/openai-config
 
 读取全局模型连接参数及当前修订；不返回供应商密钥。
@@ -2265,7 +2312,11 @@ AI Worker为项目绑定、受任务lease约束的程序会话。Cookie非安全
 `qc_max_items`。创建任务仍使用同一接口和审核租约，仅接受从 0 到权威集时长的一个整集窗口，包含
 所有已发布标注段。任何一段不在授权内时不创建部分任务，不自动切回分窗。单次确认最多发送一个模型请求，
 不发送视频原文件：输入是指定相机的采样帧以及这些段落的标签、时间和已冻结的标注属性。
-旧质检授权（cv=35）的 5 秒/3 段上限不变，AI 标注也不变。
+旧质检授权（cv=35）的 5 秒/3 段上限不变。独立标注授权（cv=33）的窗口上限为 60 秒、
+单次输出预算为 4096 token；标注任务窗口只需满足 `0 ≤ start < end ≤ 集时长`、跨度不超过
+已批准授权窗口，不要求等于整集。标注的整集能力不改变 QC 的 5 秒/20 秒分类与 opt-in 阈值。
+宽标注记录要求整套节点已升级后再写入：不支持混合版本滚动，也不要在提交此类记录后仅回退
+二进制；旧二进制可能在 apply 阶段拒绝已提交的 cv33 记录。
 
 #### 三路同步整集模式（cv=37）
 
@@ -2306,7 +2357,7 @@ Worker，再签发新的项目授权；撤销授权可阻止未获许可的外�
 | 采集闭环 | `GET /v1/lineage/collection-trace?plan_id=…&revision=N`；项目会话 `data.read`；查询固定计划修订、任务修订、执行单和结项 |
 | 证据/矛盾 | `GET /v1/lineage/evidence/{id}`、`GET /v1/lineage/conflicts[/{id}]`、`POST /v1/lineage/conflicts/{id}/resolve`；处理外部声明，保留决定历史 |
 | 历史补登记 | `POST /v1/lineage/backfills`、`GET /v1/lineage/backfills/{id}`；恢复可读取的内部历史，显式报告不可恢复空档 |
-| 管理员 | `POST /v1/admin/features/lineage`、`POST /v1/admin/lineage/rebuilds`、`GET /v1/admin/lineage/rebuilds/{id}`；默认关闭、cv=11成员门控、分代重建 |
+| 管理员 | `POST /v1/admin/features/lineage`、`POST /v1/admin/lineage/rebuilds`、`GET /v1/admin/lineage/rebuilds/{id}`；默认关闭、cv=11 成员门控；重建公开任务固定 `kind=REBUILD`（CV46 投影代重建已应用） |
 
 data.read可查询、导出及读取任务；data.manage可导入、取消/重试、补登记、处理矛盾和清理报告。
 管理员配置不替代项目隔离。写入及trace/impact POST要求Idempotency-Key，Cookie非安全方法核验CSRF，
@@ -2357,14 +2408,75 @@ edges只返回有效关联，pending/conflict用gaps表达；单条关系矛盾�
 
 ### 能力查询的 Worker 就绪语义
 
-`GET /v1/quality/capability` 返回 `worker_readiness`：
-`{"known": false, "reason": "worker_registry_unavailable", "compatible_workers": null}`。
-集群就绪状态由 `worker_readiness` 表示。另有 `worker_presence`，用于观测当前 Leader 最近 300 秒收到的领取轮询，包含返回 204 的请求。
-该字段的 `scope` 为 `leader_local`，`source` 为 `claim_poll`，`self_reported` 为 `true`，`authoritative` 为 `false`。
-`observed_workers` 按项目内的领取 ID 去重。请求省略 ID 时，领取接口分配的临时 ID 也会参与计数。
-`compatible_workers` 比较各 ID 最近一次声明与当前激活配置的 QC 能力要求。没有有效激活配置或提交已暂停时，该计数为 `null`。
-副本返回两个 `null` 计数。Leader 更换任期后重新收集，普通到期的观察从窗口移除。容量和字段大小上限在节点内共享，触发丢弃后该窗口内各项目均返回 `null`。该字段统计自报的转换任务领取轮询，供运维查看。提交和调度仍由任务条件裁决。每个计数只统计所选项目。
-激活与领取接口按各自的配置、权限及任务状态裁决。
+`GET /v1/quality/capability` 返回 `worker_readiness`。CV48 把原先固定的
+`known=false` 升级为项目级 opt-in 登记/心跳计数；路由与命令已注册在本工作树。不能把
+未知当成 0。
+
+- 已知结果：`{"known": true, "compatible_workers": N}`，`N` 为 0..16 的整数，按已登记
+  账户去重；只统计当前 Leader 任期、90s 内、凭据未到期、项目授权仍有效且能力与当前激活
+  配置兼容的心跳。`known=true` 且 `N=0` 只表示“没有最近上报的已登记兼容账户”，不表示
+  集群没有 Worker，也不改变领取/调度/激活判定。
+- 未知结果：`{"known": false, "reason": "<稳定码>", "compatible_workers": null}`。原因码
+  包括 `worker_readiness_disabled`（未 opt-in/已停用，不是已知 0）、`worker_readiness_paused`、
+  `worker_readiness_config_invalid`、`worker_readiness_config_mismatch`、
+  `worker_readiness_enrollment_invalid`、`worker_readiness_leader_unresolved`、
+  `worker_readiness_clock_unresolved`、`worker_readiness_state_unresolved`、
+  `worker_readiness_term_transition`、`worker_readiness_auth_unresolved`、
+  `worker_readiness_capability_unresolved`。Follower、读屏障/快照失败、任期未定或换主期间
+  不返回旧缓存 known。
+- `worker_presence` 保持独立：仍只观测当前 Leader 最近 300 秒收到的领取轮询（含 204），
+  `scope=leader_local`、`source=claim_poll`、`self_reported=true`、`authoritative=false`；
+  `observed_workers` 按领取 ID 去重，省略 ID 时使用领取分配的临时 ID。它与
+  `worker_readiness` 不能互相推导。
+
+**CV48 状态**：登记/心跳的 op、路由与字段契约已注册在本工作树；CV48 三节点换主、真实
+限流、Follower 与 native 统一 gate 验收仍 pending，本文不宣称最终运行通过。
+
+### GET /v1/admin/projects/{id}/qc-worker-readiness
+
+管理员会话读取项目级 QC Worker 就绪登记（CV48，已注册）。成功 200 返回
+`{project_id, enabled, generation, account_ids}`；未登记返回 `enabled=false`、
+`generation=0`、空数组。登记损坏或读取失败返回 503 `state_unresolved`，不返回旧缓存。
+管理员身份/会话在引擎内复核；非管理员 403、无效会话 401。
+
+### PUT /v1/admin/projects/{id}/qc-worker-readiness
+
+管理员会话更新登记；Cookie 写请求仍过 CSRF，必带 `Idempotency-Key`。请求体必须精确为
+`{expected_generation, enabled, account_ids}`；服务端固定新代次为
+`expected_generation+1`，不接受客户端自报新代次。`enabled=false` 必须带空
+`account_ids`；`enabled=true` 的空列表表示“已启用、当前 0 个在册账户”。账户最多
+16 个唯一项，且必须已存在、未禁用、非管理员并在 apply 时仍有该项目 `data.convert`；
+任一不合格整批拒绝。成功返回同一登记形状；过期代次 409 `conflict`，非 Leader
+409 `not_leader`，字段/账户非法 400，存储/状态不可读 503 `state_unresolved`。相同目标
+的幂等重放不二次前进代次。
+
+### POST /v1/quality/worker-heartbeat
+
+CV48 心跳入口：只接受恰好一个原始 `Authorization` 头且值为 `Bearer <program 会话>`。
+parse/尺寸/字段白名单与原始头计数发生在**任何会话读取之前**：
+
+- 原始头严格性：`headerCount("Authorization") == 1`；任何 `Cookie`、`X-Project-ID`、
+  `X-User-ID` 头（即使为空）一律拒绝；非空查询串一律拒绝。项目与账户只取服务端会话绑定，
+  不接受客户端覆盖。`Authorization` 含逗号/多值或非 `Bearer` 形状返回 401。
+- 正文：整个请求体最多 16 KiB；JSON 必须精确为 `{"capabilities": {...}}`，
+  能力对象序列化后也须 ≤16 KiB；多余字段、非对象、超限
+  在认证前即 400。该入口使用**不续期 `last_seen` 的会话读取**，准入前不产生会话 touch
+  或 Raft 追加。
+- 顺序固定为：正文解析/尺寸/白名单 + 原始头计数 → 唯一 Bearer 无 touch 认证 → Leader
+  判定 → 登记/账户/30s 节奏检查 → 本地准入/限流 → 提交。拒绝路径零追加；提议结果未知时
+  保留记账到 30s 自然过期。
+- 同一 Leader 任期、同一登记代次内，两次被接受心跳至少间隔 30s（含 30s）；不足返回
+  429 `rate_limited`。准入限流初始为 burst 8、refill 4/s，并维护 ≤256 个最近账户的
+  有界表；表满无法回收过期行时 429 失败关闭。跨任期/跨代次的单调时刻不可比，允许覆盖
+  旧行，由读路径按任期/代次过滤。
+- 成功或相同内容重放返回 **204**，无正文、不设置 JSON Content-Type。未启用/不在册/
+  代次不符/内容冲突等 4xx，非 Leader 409 `not_leader`，存储/状态不可读 503
+  `state_unresolved`；401/403 分别表示会话无效/账户无项目 `data.convert` 或未在册。
+- 90s 是心跳计数上限，凭据绝对到期是更短的 wall-clock 上限；两者都按“恰好到期即失效”。
+  心跳只覆盖“每账户最后一条已接受心跳”，不写 claim 路径，不改变 `worker_presence`。
+
+CV48 路由/命令已注册，最终 native 三节点换主、真实限流与统一 gate 验收仍 pending；
+不得据此宣称最终运行通过。
 
 ### 评审后 A/B/C 增量（2026-11-17）
 
@@ -2456,9 +2568,91 @@ edges只返回有效关联，pending/conflict用gaps表达；单条关系矛盾�
 
 ### 管理员（`admin`）
 
-- `POST /v1/admin/features/lineage` — 功能开关；默认关闭，启用受命令版本门控。
-- `POST /v1/admin/lineage/rebuilds` — 指定 `project_id` 发起索引重建；202 维护任务。
-- `GET /v1/admin/lineage/rebuilds/{id}` — 读取重建任务状态。
+- `POST /v1/admin/features/lineage` — 功能开关；默认关闭，启用受命令版本门控。可选
+  `atomic_outbox: true` 是 cv45 的一次性单调激活（见下）。
+- `POST /v1/admin/lineage/rebuilds` — 指定 `project_id` 发起索引重建；成功返回 **202**，
+  正文是严格的 `maintenance_task`：`kind` 只能为 `REBUILD`，字段集合为
+  `maintenance_id`、`project_id`、`kind`、`state`、`revision`、`scan_watermark`、
+  `covered_watermark`、`processed`、`gap_count`、`created_at`、`completed_at`、
+  `error_code`，不返回 projection/job/cursor 等内部字段。同一 `Idempotency-Key`
+  重放原任务，不同键可发起后续重建。
+- `GET /v1/admin/lineage/rebuilds/{id}` — 读取同一严格 `REBUILD` 任务（CV46 已应用）。
+  缺行或 `BACKFILL` 等其它 kind 按 404 处理；读失败、非 JSON、字段缺失/类型非法或身份
+  不符返回 503；不把内部投影字段透出。
+
+**CV45 原子 outbox 激活与只读语义**：`atomic_outbox: true` 要求非空
+`Idempotency-Key`，只在当前 Leader 提交，并要求全部已提交 voter 与 learner 当前明确支持
+cv45；Follower、旧成员或不满足条件的请求返回 503 `cluster_version_too_old`，且不写
+marker、不推进 revision。标记单调：请求省略 `atomic_outbox` 或显式传 `false` **永不**
+清除已置位标记；`enabled=false` 只把血缘置为只读/停用，marker 仍为 `true`，停用期间发布
+的事实不会在重新启用后回填。激活成功返回 200，正文含 `enabled`、`revision` 与
+`atomic_outbox: true`。
+
+**该精确路由整体 no-touch**：CV45 seam 对 `POST /v1/admin/features/lineage`（包括普通的
+`enabled` 变更，不只是显式 `atomic_outbox: true`）不续期会话 `last_seen`；角色、CSRF、
+凭据解析顺序与错误优先级保持不变。CV48 心跳的“先有界解析/白名单、再 no-touch Bearer
+认证”是另一条路由的独立契约，不能据此扩大为所有管理路由都不 touch。
+
+**CV46 读投影重建（已应用）**：公开重建后端为 `lineage_projection_v1`
+（begin/page/finish/retire），公开 `kind=REBUILD`、202 与 12 字段形状不变；严格 selector
+永久拒绝旧 cv11 分阶段重建与 cv24 `reclaim_generation`，并在同一快照读 selector、登记
+水位与投影行。内部 `PROJECTION_REBUILD`/retire 记录使用独立命名空间。CV46 已在 CV47
+pin 上完成两轮公开 rebuild、closed `valid_to_seq=6` 与稳定导出；新 Leader 后以绑定
+Bearer 重跑通过，旧 Leader 回归后旧 report/export 仍可读
+（`cv46-retest/three-node-bound-auth.log`）。最终 frozen gate 与 failover 复跑仍是
+pending，不把该本地 pin 证据写成最终统一验收。
+
+**CV47 报告 Blob Phase A/B（已应用）**：
+
+- Phase A gate：`POST /v1/admin/lineage/report-blob-gate/enable`（管理员会话，
+  必带 `Idempotency-Key`；当前 Leader；全部已提交 voter/learner 明确支持 cv47）。请求体
+  为 `{}` 或有界 `{"expected":{"mode":"absent"|"exact","value":"..."}}`；`exact` 需要
+  非空 `value`（≤512），`absent` 不接受 `value`。成功 200 返回
+  `{gate:{schema,enabled,activated_at_ms,activation_id,fingerprint},activated_at_ms,replayed}`；
+  已用其它身份激活返回 409 `lineage_report_blob_gate_conflict`，`exact` 期望不存在同样
+  409；Follower/旧成员/ Leader 配置在途返回 503 `cluster_version_too_old`。门控缺失时
+  trace/impact/purge 保持 cv11/24 旧路径；启用后 trace/impact 走 report Blob
+  stage/chunk-commit/publish，purge 只做逻辑清理。
+- Phase A publish 以**实际物理 durable quorum** 为准：只登记可用且证明 durable 的冻结目标，
+  达到 `min(kMinDurableReplicas=2, target_count)` 即可发布；不足 quorum 时按“任一目标
+  存储不足 → 507、否则冲突、否则不可用”拒绝。只有 `kDurableFresh` 携带 fresh 证明位；
+  `kDurableExisting` 计入 quorum，但不产生 fresh/gc 资格。stage/publish 的
+  scoped Idempotency-Key 绑定同一 query/report；同键重放不新开 query_id/blob_id/report_sha。
+- Phase B gate：`POST /v1/admin/lineage/report-blob-retire-gate/enable`，同管理员/CSRF/
+  `Idempotency-Key` 与同形 `expected` 请求体；**额外前置**是 Phase A gate 已启用且
+  `chunk_gc_v2` 已启用（否则 409 `lineage_report_blob_gate_disabled` / `invalid_state`）。
+  成功响应形状与 Phase A 同构；冲突码为 `lineage_report_blob_retire_gate_conflict`。
+  Phase B 没有公开 retire 端点：维护扫描在 gate 打开后提交
+  `lineage_report_blob_retire_scan`，按精确 `(blob, chunk generation, replica)` 退役。
+- Phase B 删除要求**每个冻结目标**都有物理锁内的 affirmative fresh-creation 证明
+  （创建前无既有文件/侧车 tag、按 stage reservation 精确创建、逐字节核验）；缺任一目标
+  证明即保留对象与全部 hold，**不能按 Phase A 的 quorum 降级删除**。同一 applyBatch 交换
+  `chunkgc`/`max_gc`/`chunkgc_pending` 并删报告 object/holds/refs，owner 先置 `RETIRING`；
+  只有逐目标 `ChunkRetireOutcome` 确认且 pending 清空后才置 `RETIRED`。
+- **Legacy adoption 只保护**：Phase A 维护扫描只在报告记录、`report_blob_id`、对象
+  tenant/COMMITTED/摘要/大小全部精确一致时写 `adopted=true`、`gc_eligible=false`、
+  `state=HELD`；不改记录、revision 或配额，且永不授权 GC。v1 内联、已清理、损坏、缺对象、
+  异项目或多报告共享同一 blob 等歧义只记 gap、保留对象。
+
+Phase A/B 已进入当前树，但 native 三节点 stage/publish/purge、Phase B 逐副本 retirement、
+容量 quorum/507 与换主仍未做验证性运行；不得据此宣称运行通过。
+
+### POST /v1/admin/lineage/report-blob-gate/enable
+
+CV47 Phase A gate 激活；管理员会话 + `Idempotency-Key`，请求体 `{}` 或
+`{"expected":{"mode":"absent"|"exact","value":"..."}}`；当前 Leader 且全部已提交
+voter/learner 支持 cv47。成功 200 返回 `gate`/`activated_at_ms`/`replayed`；冲突
+409 `lineage_report_blob_gate_conflict`，Follower/旧成员/配置在途 503
+`cluster_version_too_old`。门控缺失时 trace/impact/purge 保持 cv11/24 旧路径。
+
+### POST /v1/admin/lineage/report-blob-retire-gate/enable
+
+CV47 Phase B retire gate 激活；同管理员/CSRF/`Idempotency-Key` 与同形 `expected` 请求体，
+额外要求 Phase A gate 已启用且 `chunk_gc_v2` 已启用（否则 409
+`lineage_report_blob_gate_disabled` / `invalid_state`）。成功/冲突/版本拒绝形状与 Phase A
+同构，冲突码为 `lineage_report_blob_retire_gate_conflict`。Phase B 没有公开 retire 端点，
+退役由维护扫描按精确逐副本 fresh 证明执行；缺证明保留对象/hold。
+
 
 ### 通用读取与分页
 

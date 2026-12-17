@@ -32,13 +32,106 @@
 #include "engine/command.h"
 #include "engine/workflow.h"
 #include "engine/engine_internal.h"
+#include "engine/lineage_report_retire.h"
 #include "engine/feedback_reservation.h"
 #include "engine/keycodec.h"
+#include "engine/lineage.h"
+#include "engine/lineage_store.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
 
 namespace sp {
 namespace engine {
+namespace {
+
+/**
+ * @brief 校验 cv45 发布命令携带的 platform_package 事实。
+ *
+ * apply 不能重跑依赖在线反馈上下文的完整投影，但必须拒绝缺失、畸形或未固定到本次
+ * 包/版本的事实；否则 marker 激活后仍可能出现"发布成功但事实丢失"。
+ */
+bool validatePlatformPackageFact(const Json &jsCmd, const std::string &strPackageId,
+                                 uint64_t u64Version, const Json &jsPublishedManifest,
+                                 const std::string &strManifestDigest,
+                                 std::string &strError) {
+    const auto iterOutbox = jsCmd.find("lineage_outbox");
+    if (iterOutbox == jsCmd.end() || !iterOutbox->is_array() ||
+        iterOutbox->size() != 1) {
+        strError = "cv45 发布必须携带且仅携带一个 lineage_outbox 条目";
+        return false;
+    }
+    const Json &jsEntry = (*iterOutbox)[0];
+    if (!jsEntry.is_object()) {
+        strError = "cv45 发布 outbox 条目必须是对象";
+        return false;
+    }
+    const auto iterId = jsEntry.find("outbox_id");
+    const auto iterFact = jsEntry.find("fact");
+    if (iterId == jsEntry.end() || !iterId->is_string() ||
+        iterId->get<std::string>().size() != 32 || iterFact == jsEntry.end() ||
+        !iterFact->is_object()) {
+        strError = "cv45 发布 outbox 条目缺少合法 outbox_id/fact";
+        return false;
+    }
+    const Json &jsFact = *iterFact;
+    if (stringOrEmpty(jsFact, "record_type") != "platform_package") {
+        strError = "cv45 发布只允许 platform_package 事实";
+        return false;
+    }
+    std::string strFactError;
+    if (!lineage::validateNativeFact(jsFact, strFactError)) {
+        strError = "platform_package 事实非法：" + strFactError;
+        return false;
+    }
+    const Json jsSubject = jsFact.value("subject", Json::object());
+    if (stringOrEmpty(jsSubject, "kind") != "package" ||
+        stringOrEmpty(jsSubject, "id") != strPackageId ||
+        jsSubject.value("version", uint64_t{0}) != u64Version ||
+        stringOrEmpty(jsSubject, "digest") != strManifestDigest) {
+        strError = "platform_package 事实未固定到本次发布包/版本/Manifest";
+        return false;
+    }
+    // native_ref/source 必须绑定不可变 Manifest 正文与发布摘要；仅匹配包/版本不足以
+    // 证明事实描述的是本次实际发布的清单。
+    const std::string strPublishedManifestSha =
+        sha256Hex(canonicalJson(jsPublishedManifest) + "\n");
+    const Json jsNativeRef = jsFact.value("native_ref", Json::object());
+    if (stringOrEmpty(jsNativeRef, "kind") != "PACKAGE_MANIFEST" ||
+        stringOrEmpty(jsNativeRef, "package_id") != strPackageId ||
+        jsNativeRef.value("version", uint64_t{0}) != u64Version ||
+        stringOrEmpty(jsNativeRef, "manifest_digest") != strManifestDigest ||
+        stringOrEmpty(jsNativeRef, "sha256") != strPublishedManifestSha) {
+        strError = "platform_package native_ref 未绑定本次发布 Manifest 摘要";
+        return false;
+    }
+    const Json jsSource = jsFact.value("source", Json::object());
+    if (stringOrEmpty(jsSource, "path") != "manifest.json" ||
+        stringOrEmpty(jsSource, "sha256") != strPublishedManifestSha) {
+        strError = "platform_package source 未绑定本次发布 Manifest 字节";
+        return false;
+    }
+    if (!jsFact.value("source_ref", Json()).is_null()) {
+        strError = "platform_package 必须使用 PACKAGE_MANIFEST native_ref 而非 source_ref";
+        return false;
+    }
+    const std::string strExpectedNativeId =
+        "platform_package/" + strPackageId + "/v" + std::to_string(u64Version) +
+        "/published";
+    if (stringOrEmpty(jsFact, "native_id") != strExpectedNativeId) {
+        strError = "platform_package native_id 未固定到本次发布身份";
+        return false;
+    }
+    // outbox_id 必须与 apply 循环实际消费的键一致，防止合法事实配伪造/重复键。
+    const std::string strExpectedId =
+        sha256Hex(canonicalJson(jsFact)).substr(0, 32);
+    if (iterId->get<std::string>() != strExpectedId) {
+        strError = "cv45 发布 outbox_id 与事实摘要不一致";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
 std::string DistributedEngine::applySetChunkRefIndexEnabled(const Json &jsCmd) {
     // 翻转反向索引功能标记（cv=2，提交经 §5.8 提交侧门控）。
     //
@@ -458,6 +551,19 @@ std::string DistributedEngine::applyCompleteChunkGcPending(const Json &jsCmd) {
                          {"reason", strReason}});
             }
         }
+    }
+    // 报告 Blob 的 pending 只能由 atomic owner RETIRED + pending CAS 完成；generic ack
+    // 不得先删 pending。存在 exact (chunk,generation) retire identity 时拒绝 generic ack。
+    try {
+        if (m_meta->getGeneric(
+                MetaState::cfMeta(),
+                lineage_report_retire::retireByChunkKey(strChunkId, u64Generation))
+                .has_value()) {
+            return applyResult(false, "report_retire_pending",
+                               "报告 Blob 待原子完成", Json::object());
+        }
+    } catch (const std::exception &) {
+        return applyStorageFailureResult("报告 retire identity 读取失败");
     }
     if (!m_meta->applyChunkGcCompletion(strChunkId, u64Generation, bDeleteTombstone)) {
         return applyStorageFailureResult("任务完成落盘失败");
@@ -1483,8 +1589,31 @@ std::string DistributedEngine::applyPublishVersionChecked(const Json &jsCmd,
         return applyResult(false, "idempotency_conflict", "同一幂等键的请求内容不同",
                            Json::object());
     }
+    // cv45：先证明 marker 再允许回放；无 marker 的 CV45 发布不能借旧回执伪装成功。
+    // 低 CV 历史回执仍先回放，随后再按 marker 决定是否拒绝。
+    lineage::AtomicOutboxGateState lineageGate;
+    std::string strLineageGateError;
+    const bool bCv45Command = commandVersionOf(jsCmd) >= cmd::kAtomicOutboxCommandVersion;
+    if (bCv45Command) {
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+            return applyStorageFailureResult(strLineageGateError);
+        }
+        if (!lineageGate.m_bMarker) {
+            return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                               "原子 outbox 尚未激活，拒绝 cv45 发布", Json::object());
+        }
+    }
     if (const auto optReplay = idempotentReplay(*m_meta, jsCmd); optReplay.has_value()) {
         return applyResult(true, "ok", "", *optReplay);
+    }
+    if (!bCv45Command) {
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+            return applyStorageFailureResult(strLineageGateError);
+        }
+        if (lineageGate.m_bMarker) {
+            return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                               "原子 outbox 已激活，发布必须使用精确 cv45", Json::object());
+        }
     }
     const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
     const std::string strPackageId = stringOrEmpty(jsCmd, "package_id");
@@ -1609,13 +1738,17 @@ std::string DistributedEngine::applyPublishVersionChecked(const Json &jsCmd,
     // published_at。旧发布请求拿陈旧摘要重放已被上面的校验拒绝，走到这里说明命令与当前
     // Manifest 一致。
     VersionStore published = version;
-    const VersionStore publishedHint = versionFromJson(jsCmd.value("version_json", "{}"));
+    const std::string strVersionJsonForApply = stringOrEmpty(jsCmd, "version_json");
+    const VersionStore publishedHint =
+        versionFromJson(strVersionJsonForApply.empty() ? "{}" : strVersionJsonForApply);
     published.m_strPublishedAt = publishedHint.m_strPublishedAt;
     published.m_strState = "PUBLISHED";
     if (published.m_strPublishedAt.has_value() != true || published.m_strPublishedAt->empty()) {
         return applyResult(false, "invalid_request", "缺少发布时间", Json::object());
     }
-    PackageStore updated = packageFromJson(jsCmd.value("package_json", "{}"));
+    const std::string strPackageJsonForApply = stringOrEmpty(jsCmd, "package_json");
+    PackageStore updated =
+        packageFromJson(strPackageJsonForApply.empty() ? "{}" : strPackageJsonForApply);
     updated.m_strPackageId = packageEntry.m_strPackageId;
     updated.m_strProjectId = packageEntry.m_strProjectId;
     updated.m_u64NextVersion = packageEntry.m_u64NextVersion;
@@ -1681,6 +1814,25 @@ std::string DistributedEngine::applyPublishVersionChecked(const Json &jsCmd,
             }
         }
     }
+    // cv45：发布是 native producer。marker 激活后只接受精确 cv45；enabled=false 时
+    // 不写 outbox（§11.1），enabled=true 时必须携带固定到本次包/版本的 platform_package。
+    // 低 CV 且 marker=false 时保持历史 outbox 行为；CV45/激活后仅在 enabled=true 时
+    // 要求事实并写 outbox。enabled=false 不累积 outbox（§11.1）。
+    const bool bWriteOutbox = !lineageGate.m_bMarker || lineageGate.m_bEnabled;
+    if (lineageGate.m_bMarker && lineageGate.m_bEnabled) {
+        if (!version.m_optManifest.has_value()) {
+            return applyResult(false, "lineage_projection_required",
+                               "cv45 发布缺少不可变 Manifest，不能证明平台包事实",
+                               Json::object());
+        }
+        std::string strFactError;
+        if (!validatePlatformPackageFact(
+                jsCmd, strPackageId, static_cast<uint64_t>(nVersion),
+                *version.m_optManifest, version.m_strManifestDigest, strFactError)) {
+            return applyResult(false, "lineage_projection_required", strFactError,
+                               Json::object());
+        }
+    }
     // 同 alloc：业务结果与幂等记录同一 WriteBatch，崩溃不分叉。
     std::vector<MetaState::RawWrite> vWrites;
     vWrites.push_back(MetaState::rawPut(MetaState::cfMeta(),
@@ -1712,17 +1864,35 @@ std::string DistributedEngine::applyPublishVersionChecked(const Json &jsCmd,
                       {"tenant", strProjectId},
                       {"key", strIdempotencyKey}})));
     }
-    const Json vOutbox = jsCmd.value("lineage_outbox", Json::array());
-    for (const Json &jsEntry : vOutbox) {
-        const std::string strOutboxId = jsEntry.value("outbox_id", "");
-        if (strOutboxId.size() != 32 || !jsEntry.contains("fact") ||
-            !jsEntry["fact"].is_object()) {
-            continue;
+    if (bWriteOutbox) {
+        const Json vOutbox = jsCmd.value("lineage_outbox", Json::array());
+        const bool bStrictOutbox = lineageGate.m_bMarker && lineageGate.m_bEnabled;
+        if (bStrictOutbox && vOutbox.size() != 1) {
+            return applyResult(false, "lineage_projection_required",
+                               "cv45 发布 outbox 数量与校验结果不一致", Json::object());
         }
-        vWrites.push_back(MetaState::rawPut(
-            MetaState::cfMeta(),
-            "lineage/outbox/" + encodeSegment(strProjectId) + "/" + strOutboxId,
-            dumpJson(jsEntry)));
+        for (const Json &jsEntry : vOutbox) {
+            const std::string strOutboxId = stringOrEmpty(jsEntry, "outbox_id");
+            const bool bValidEntry =
+                jsEntry.is_object() && strOutboxId.size() == 32 &&
+                jsEntry.contains("fact") && jsEntry["fact"].is_object() &&
+                (!bStrictOutbox ||
+                 strOutboxId ==
+                     sha256Hex(canonicalJson(jsEntry["fact"])).substr(0, 32));
+            if (!bValidEntry) {
+                if (bStrictOutbox) {
+                    return applyResult(false, "lineage_projection_required",
+                                       "cv45 发布 outbox 条目在批次前校验失败",
+                                       Json::object());
+                }
+                // 激活前的历史语义保持：畸形 outbox 条目仍按旧行为跳过。
+                continue;
+            }
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfMeta(),
+                "lineage/outbox/" + encodeSegment(strProjectId) + "/" + strOutboxId,
+                dumpJson(jsEntry)));
+        }
     }
     if (!m_meta->applyBatch(vWrites)) {
         return applyStorageFailureResult("发布落盘失败");
@@ -1943,6 +2113,26 @@ std::string DistributedEngine::applyTransitionConversion(const Json &jsCmd) {
         (strTo == "RUNNING" || strTo == "SUCCEEDED" || strTo == "FAILED") &&
         stringOrEmpty(jsNext, "worker_id") != stringOrEmpty(js, "worker_id")) {
         return applyResult(false, "invalid_state", "任务由其他 Worker 持有", Json::object());
+    }
+    // cv45：成功转换是 native producer。marker 激活后只接受精确 cv45；失败/心跳/回收
+    // 不是生产者，保持历史 cv 与语义。enabled=false 时下游不要求事实/不写 outbox。
+    if (strTo == "SUCCEEDED") {
+        lineage::AtomicOutboxGateState lineageGate;
+        std::string strLineageGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+            return applyStorageFailureResult(strLineageGateError);
+        }
+        const bool bCv45 = commandVersionOf(jsCmd) >= cmd::kAtomicOutboxCommandVersion;
+        if (lineageGate.m_bMarker && !bCv45) {
+            return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                               "原子 outbox 已激活，成功转换必须使用精确 cv45",
+                               Json::object());
+        }
+        if (!lineageGate.m_bMarker && bCv45) {
+            return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                               "原子 outbox 尚未激活，拒绝 cv45 成功转换",
+                               Json::object());
+        }
     }
     // 完成回报：结果包必须存在、属本项目、已发布且未删除（api.md）。
     //

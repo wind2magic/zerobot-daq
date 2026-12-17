@@ -172,6 +172,21 @@ def test_annotation_snapshot_normalizes() -> None:
     assert parsed.qc_annotation is None
 
 
+def test_annotation_snapshot_accepts_empty_label_set() -> None:
+    """标注计划允许没有任何预设标签：两类都为空、label_names 也空。"""
+    js = _snapshot()
+    js["labels"] = {"interval": [], "point": []}
+    js["label_names"] = {}
+
+    parsed = plan.parse_execution_snapshot(js)
+
+    assert dict(parsed.labels) == {"interval": (), "point": ()}
+    assert dict(parsed.label_names) == {}
+    assert parsed.arms == ("both", "left")
+    assert parsed.qc_segments == ()
+    assert parsed.qc_annotation is None
+
+
 def test_qc_snapshot_normalizes_and_sorts_segments() -> None:
     parsed = plan.parse_execution_snapshot(_snapshot(plan.k_task_qc))
     assert parsed.task_kind == plan.k_task_qc
@@ -384,8 +399,6 @@ def test_claim_response_parses_wrapper() -> None:
     (lambda js: js.__setitem__(
         "labels", {"interval": ["not-hex"], "point": []}),
      plan.k_err_identity),
-    (lambda js: js.__setitem__(
-        "labels", {"interval": [], "point": []}), plan.k_err_identity),
     (lambda js: js.__setitem__(
         "labels", {"interval": k_label_interval, "point": []}),
      plan.k_err_identity),

@@ -387,7 +387,17 @@ export function useAiAnnotationRun(jsOptions: AiAnnotationRunOptions): AiAnnotat
     if (!Number.isSafeInteger(context.durationUs) || context.durationUs <= 0) {
       return { kind: "not_ready", reason: "当前集时长不可用。" };
     }
-    const nEnd = Math.min(context.durationUs, capability.max_window_us);
+    // 整集标注：范围必须是权威 episode 的完整时长。能力窗口只作为授权上限，
+    // 不允许静默截短成较小窗口；窗口小于整集时明确拒绝并提示管理员扩大授权。
+    if (context.durationUs > capability.max_window_us) {
+      return {
+        kind: "not_ready",
+        reason:
+          "本集时长超过当前授权的 AI 窗口，无法按整集运行；" +
+          "请管理员扩大对本项目的 AI 授权窗口后再试。",
+      };
+    }
+    const nEnd = context.durationUs;
     if (nEnd <= 0) return { kind: "not_ready", reason: "当前窗口范围为空。" };
     return {
       kind: "ready",

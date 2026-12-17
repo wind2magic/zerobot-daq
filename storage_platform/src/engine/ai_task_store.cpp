@@ -913,8 +913,9 @@ bool validateAiFrozenDescriptor(const AiFrozenExecutionDescriptor &descriptor,
         if (!descriptor.m_vCameras.empty()) {
             return fail("descriptor: 标注任务不得使用同步相机组");
         }
-        if (setUnion.empty() || descriptor.m_vArms.empty()) {
-            return fail("descriptor: 标注任务缺少标签或 arms");
+        // 标签白名单可为空（未提升 clip 标签以 note 表达）；arms 仍必须非空。
+        if (descriptor.m_vArms.empty()) {
+            return fail("descriptor: 标注任务缺少 arms");
         }
         if (!descriptor.m_vQcSegments.empty() || descriptor.m_optQcAnnotation.has_value()) {
             return fail("descriptor: 标注任务不得携带 QC 段/工件");

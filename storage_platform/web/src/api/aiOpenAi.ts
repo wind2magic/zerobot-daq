@@ -12,8 +12,8 @@
  * - PUT  同路径，请求体
  *   `{expected_revision, base_url, protocol, model, expected_response_model}`；Chat 另带输出配置。
  *   写请求必须带 Idempotency-Key；键是否复用由页面按用户意图决定。
- * - 本适配器不接收、不转发任何供应商 API Key：浏览器不发起模型目录查询，Worker 运行时
- *   密钥由运维在部署机用 `python -m sp_worker.ai_configure_key` 本地绑定。
+ * - 模型目录查询将 API Key 作为一次性敏感请求体发给管理员接口；请求不缓存、不跟随重定向，
+ *   不保存到配置。Worker 运行时密钥仍由运维在部署机用 `python -m sp_worker.ai_configure_key` 本地绑定。
  * - PUT 的响应正文未在本切片固定为同一快照，因此调用方不依赖它；成功后重新 GET
  *   读取权威 revision，避免把未约定的响应体当成当前状态。
  */
@@ -22,6 +22,8 @@ import type { RequestOptions } from "./client";
 
 /** 管理配置端点。 */
 export const kOpenAiConfigPath = "/v1/admin/ai/openai-config";
+/** OpenAI 兼容模型目录查询路径。 */
+export const kOpenAiModelsPath = "/v1/admin/ai/openai-models";
 /** 外部协议字面量；Responses 为默认，正式项目试点使用 R4 Chat。 */
 export const kOpenAiProtocol = "openai_response";
 export const kOpenAiChatProtocol = "chat_completions";
@@ -108,6 +110,11 @@ export interface OpenAiConfigSnapshot extends OpenAiModelParameters {
   activation_sha256?: string | null;
   output_mode?: string | null;
   chat_token_field?: string | null;
+}
+
+/** 一次性模型目录查询结果。 */
+export interface OpenAiModelCatalog {
+  models: Array<{ id: string }>;
 }
 
 /** PUT 请求体。 */
@@ -266,6 +273,30 @@ export class OpenAiConfigApi {
   /** 读取当前配置；未配置时返回 revision=0 的快照。 */
   getConfig(signal?: AbortSignal): Promise<OpenAiConfigSnapshot> {
     return this.api.send("GET", kOpenAiConfigPath, { signal });
+  }
+
+  /**
+   * 查询当前端点可用的模型；API Key 只进入此敏感请求，不进入配置保存。
+   */
+  listModels(
+    strBaseUrl: string,
+    strApiKey: string,
+    signal?: AbortSignal,
+  ): Promise<OpenAiModelCatalog> {
+    let strCanonicalBaseUrl: string;
+    try {
+      strCanonicalBaseUrl = normalizeOpenAiBaseUrl(strBaseUrl);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (strApiKey.length < 1 || strApiKey.length > 512 || /[^\x21-\x7e]/.test(strApiKey)) {
+      return Promise.reject(new TypeError("API Key 必须是 1–512 个可见 ASCII 字符"));
+    }
+    return this.api.send("POST", kOpenAiModelsPath, {
+      json: { base_url: strCanonicalBaseUrl, api_key: strApiKey },
+      signal,
+      sensitive: true,
+    });
   }
 
 

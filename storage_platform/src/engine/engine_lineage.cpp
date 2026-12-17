@@ -29,13 +29,20 @@
 #include "engine/command.h"
 #include "engine/distributed_engine.h"
 #include "engine/engine_internal.h"
+#include "engine/engine_lineage_projection.h"
+#include "engine/lineage_report_adoption.h"
+#include "engine/lineage_report_retire.h"
 #include "engine/keycodec.h"
 #include "engine/lineage.h"
 #include "engine/lineage_adapters.h"
 #include "engine/lineage_auth.h"
 #include "engine/lineage_external.h"
 #include "engine/lineage_import.h"
+#include "engine/lineage_projection.h"
 #include "engine/lineage_query.h"
+#include "engine/lineage_report_blob.h"
+#include "engine/lineage_report_blob_replica.h"
+#include "engine/rpc.h"
 #include "engine/lineage_store.h"
 #include "engine/metastate.h"
 #include "engine/metastate_internal.h"
@@ -198,8 +205,40 @@ EngineResult translateLineageCommit(const std::optional<std::string> &optResult,
             nStatus = 503;
         } else if (strCode == "lineage_quota_exceeded") {
             nStatus = 429;
-        } else if (strCode == "lineage_purge_upgrade_required") {
+        } else if (strCode == "lineage_purge_upgrade_required" ||
+                   strCode == "lineage_projection_upgrade_required" ||
+                   strCode == "lineage_projection_conflict" ||
+                   strCode == "lineage_projection_legacy_job") {
             nStatus = 409;
+        } else if (strCode == "lineage_projection_invalid") {
+            nStatus = 422;
+        } else if (strCode == "lineage_report_blob_gate_disabled" ||
+                   strCode == "lineage_report_blob_retire_gate_disabled" ||
+                   strCode == "lineage_report_blob_retire_gate_conflict" ||
+                   strCode == "lineage_stage_conflict" ||
+                   strCode == "lineage_stage_missing" ||
+                   strCode == "report_retire_refused" ||
+                   strCode == "report_retire_completion_refused" ||
+                   strCode == "report_retire_pending" ||
+                   strCode == "fresh_proof_missing" ||
+                   strCode == "chunk_gc_v2_disabled") {
+            nStatus = 409;
+        } else if (strCode == "adoption_scan_failed" ||
+                   strCode == "retire_scan_failed") {
+            nStatus = 503;
+        } else if (strCode == "reservation_stale" ||
+                   strCode == "lineage_atomic_outbox_activation_not_forwardable" ||
+                   strCode == "lineage_report_blob_gate_activation_not_forwardable" ||
+                   strCode == "lineage_report_blob_retire_gate_activation_not_forwardable") {
+            // 激活命令在追加前失去本地权威/被要求转发时是"当前不可提交、稍后重试"，
+            // 不是 500；保留原错误码形状。
+            nStatus = 503;
+        } else if (strCode == "insufficient_storage") {
+            nStatus = 507;
+        } else if (strCode == "lineage_query_purged") {
+            nStatus = 410;
+        } else if (strCode == "lineage_report_blob_corrupt") {
+            nStatus = 503;
         }
         return lineageError(nStatus, strCode, jsResult.value("message", std::string()));
     } catch (const std::exception &) {
@@ -569,6 +608,259 @@ const char *kCsvHeader =
     "training_basis,runtime_basis,is_inherited,path_json,evidence_ids_json,gap_codes_json,"
     "truncated,truncation_reasons_json";
 
+/** @brief CV46 旧重建围栏判定：selector 缺失放行，存在即拒绝，损坏/读失败可重试。 */
+enum class LineageProjectionFenceState { kAllowed, kBlocked, kRetryable };
+
+LineageProjectionFenceState lineageProjectionFenceState(
+    MetaState &meta, const std::string &strProjectId, std::string &strError) {
+    MetaStateReadSnapshot snapshot = meta.beginReadSnapshot();
+    if (!snapshot.valid()) {
+        strError = "投影选择器快照不可用";
+        return LineageProjectionFenceState::kRetryable;
+    }
+    const lineage_projection::LineageProjectionSelectorRead selector =
+        lineage_projection::readLineageProjectionSelector(snapshot, strProjectId);
+    if (selector.m_eStatus == lineage_projection::LineageProjectionStatus::kAbsent) {
+        return LineageProjectionFenceState::kAllowed;
+    }
+    if (selector.m_eStatus != lineage_projection::LineageProjectionStatus::kOk) {
+        strError = selector.m_strMessage.empty() ? "投影选择器损坏或不可读"
+                                                 : selector.m_strMessage;
+        return LineageProjectionFenceState::kRetryable;
+    }
+    strError = "项目已激活 CV46 投影选择器，旧 CV11/24 重建必须拒绝";
+    return LineageProjectionFenceState::kBlocked;
+}
+
+/** @brief 内部 CV46 投影任务读取结果：缺键与读/解析失败必须区分。 */
+enum class ProjectionTaskReadStatus { kOk, kAbsent, kError };
+
+std::string lineageProjectionTaskKey(const std::string &strProjectId,
+                                     const std::string &strTaskId) {
+    if (strProjectId.empty() || strTaskId.size() != 32) {
+        return std::string();
+    }
+    return "lineage/projection_task/" + encodeSegment(strProjectId) + "/" + strTaskId;
+}
+
+ProjectionTaskReadStatus readLineageProjectionTask(
+    const MetaStateReadSnapshot &snapshot, const std::string &strProjectId,
+    const std::string &strTaskId, Json &jsTask, std::string &strError) {
+    jsTask = Json::object();
+    const std::string strKey = lineageProjectionTaskKey(strProjectId, strTaskId);
+    if (strKey.empty() || !snapshot.valid()) {
+        strError = "投影任务读取输入非法";
+        return ProjectionTaskReadStatus::kError;
+    }
+    std::string strValue;
+    const MetaStateReadSnapshot::LookupStatus lookup =
+        snapshot.get(MetaState::cfMeta(), strKey, strValue);
+    if (lookup == MetaStateReadSnapshot::LookupStatus::kAbsent) {
+        return ProjectionTaskReadStatus::kAbsent;
+    }
+    if (lookup == MetaStateReadSnapshot::LookupStatus::kError) {
+        strError = "投影任务读取失败";
+        return ProjectionTaskReadStatus::kError;
+    }
+    try {
+        jsTask = parseJsonStrict(strValue, "lineage projection task");
+    } catch (const std::exception &) {
+        strError = "投影任务记录损坏";
+        return ProjectionTaskReadStatus::kError;
+    }
+    if (!jsTask.is_object()) {
+        strError = "投影任务记录形状非法";
+        return ProjectionTaskReadStatus::kError;
+    }
+    return ProjectionTaskReadStatus::kOk;
+}
+
+/** @brief 公开 maintenance_task 读取结果；严格区分缺键、读失败、损坏与跨 kind。 */
+enum class PublicRebuildTaskReadStatus { kOk, kAbsent, kError, kMalformed, kWrongKind };
+
+struct PublicRebuildTaskRead {
+    PublicRebuildTaskReadStatus m_eStatus = PublicRebuildTaskReadStatus::kError;
+    Json m_jsTask = Json::object();
+    std::string m_strError;
+};
+
+/**
+ * @brief 读取并严格解码公开 REBUILD maintenance_task，只返回 schema 的 12 个字段。
+ *
+ * - 缺键/跨 kind（如 BACKFILL）不暴露存在性，由调用方映射 404；
+ * - 读失败、非 JSON、非对象、字段类型/身份不符 → 503（损坏是副本本地状态）；
+ * - 旧 REBUILD 行的 12 个公开字段逐值保留，内部/未来字段一律丢弃，避免泄露。
+ */
+PublicRebuildTaskRead readPublicRebuildTask(MetaState &meta,
+                                            const std::string &strProjectId,
+                                            const std::string &strTaskId) {
+    PublicRebuildTaskRead result;
+    if (strProjectId.empty() || strTaskId.size() != 32) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kError;
+        result.m_strError = "维护任务读取输入非法";
+        return result;
+    }
+    MetaStateReadSnapshot snapshot = meta.beginReadSnapshot();
+    if (!snapshot.valid()) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kError;
+        result.m_strError = "维护任务快照不可用";
+        return result;
+    }
+    std::string strValue;
+    const MetaStateReadSnapshot::LookupStatus lookup = snapshot.get(
+        metastate_detail::kCfMeta,
+        "lineage/maintenance/" + encodeSegment(strProjectId) + "/" + strTaskId, strValue);
+    if (lookup == MetaStateReadSnapshot::LookupStatus::kAbsent) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kAbsent;
+        return result;
+    }
+    if (lookup == MetaStateReadSnapshot::LookupStatus::kError) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kError;
+        result.m_strError = "维护任务读取失败";
+        return result;
+    }
+    Json jsTask;
+    try {
+        jsTask = parseJsonStrict(strValue, "lineage maintenance task");
+    } catch (const std::exception &) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kMalformed;
+        result.m_strError = "维护任务记录损坏";
+        return result;
+    }
+    if (!jsTask.is_object()) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kMalformed;
+        result.m_strError = "维护任务记录形状非法";
+        return result;
+    }
+    const auto iterKind = jsTask.find("kind");
+    if (iterKind == jsTask.end() || !iterKind->is_string()) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kMalformed;
+        result.m_strError = "维护任务 kind 非法";
+        return result;
+    }
+    if (iterKind->get<std::string>() != "REBUILD") {
+        // 跨 kind（BACKFILL 等）按不存在处理，不泄露其它任务族的存在性。
+        result.m_eStatus = PublicRebuildTaskReadStatus::kWrongKind;
+        return result;
+    }
+    const auto fnStringField = [&](const char *szKey, bool bNonEmpty) -> bool {
+        const auto iter = jsTask.find(szKey);
+        if (iter == jsTask.end() || !iter->is_string()) {
+            return false;
+        }
+        return !bNonEmpty || !iter->get<std::string>().empty();
+    };
+    const auto fnUIntField = [&](const char *szKey) -> bool {
+        const auto iter = jsTask.find(szKey);
+        uint64_t u64Value = 0;
+        return iter != jsTask.end() && readNonNegativeUint(*iter, u64Value);
+    };
+    const auto fnNullableString = [&](const char *szKey, bool bNonEmpty) -> bool {
+        const auto iter = jsTask.find(szKey);
+        if (iter == jsTask.end()) {
+            return false;
+        }
+        if (iter->is_null()) {
+            return true;
+        }
+        return iter->is_string() &&
+               (!bNonEmpty || !iter->get<std::string>().empty());
+    };
+    if (!fnStringField("maintenance_id", true) || !fnStringField("project_id", true) ||
+        !fnStringField("state", true) || !fnUIntField("revision") ||
+        !fnUIntField("scan_watermark") || !fnUIntField("covered_watermark") ||
+        !fnUIntField("processed") || !fnUIntField("gap_count") ||
+        !fnStringField("created_at", true) || !fnNullableString("completed_at", true) ||
+        !fnNullableString("error_code", true)) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kMalformed;
+        result.m_strError = "维护任务字段缺失或类型非法";
+        return result;
+    }
+    if (jsTask["maintenance_id"].get<std::string>() != strTaskId ||
+        jsTask["project_id"].get<std::string>() != strProjectId) {
+        result.m_eStatus = PublicRebuildTaskReadStatus::kMalformed;
+        result.m_strError = "维护任务身份与查询键不一致";
+        return result;
+    }
+    result.m_jsTask = Json{{"maintenance_id", jsTask["maintenance_id"]},
+                           {"project_id", jsTask["project_id"]},
+                           {"kind", "REBUILD"},
+                           {"state", jsTask["state"]},
+                           {"revision", jsTask["revision"]},
+                           {"scan_watermark", jsTask["scan_watermark"]},
+                           {"covered_watermark", jsTask["covered_watermark"]},
+                           {"processed", jsTask["processed"]},
+                           {"gap_count", jsTask["gap_count"]},
+                           {"created_at", jsTask["created_at"]},
+                           {"completed_at", jsTask["completed_at"]},
+                           {"error_code", jsTask["error_code"]}};
+    result.m_eStatus = PublicRebuildTaskReadStatus::kOk;
+    return result;
+}
+
+/**
+ * @brief 在同一读快照上扫描某投影代的实体与边行（值逐字节即 canonical 副本）。
+ *
+ * 只读 `lineage/projection/<p>/generation/<gen>/`；canonical 与历史键不动。扫描失败、
+ * 行损坏或超出预算均返回 false，由查询映射为可重试的 database_unavailable。
+ */
+bool scanLineageProjectionRows(const MetaStateReadSnapshot &snapshot,
+                               const std::string &strProjectId,
+                               std::uint64_t u64ProjectionGeneration,
+                               std::vector<Json> &vEntities, std::vector<Json> &vEdges,
+                               std::string &strError) {
+    if (!snapshot.valid() || strProjectId.empty() || u64ProjectionGeneration == 0) {
+        strError = "投影行扫描输入非法";
+        return false;
+    }
+    const std::string strBase =
+        std::string(lineage_projection::kLineageProjectionNamespace) +
+        encodeSegment(strProjectId) + "/generation/" +
+        encodeUint64(u64ProjectionGeneration) + "/";
+    const std::pair<const char *, std::vector<Json> *> aFamilies[] = {
+        {"entity/", &vEntities}, {"edge/", &vEdges}};
+    size_t nTotal = 0;
+    for (const auto &pairFamily : aFamilies) {
+        const std::string strPrefix = strBase + pairFamily.first;
+        std::string strAfter;
+        for (;;) {
+            const MetaStateReadSnapshot::Page page =
+                snapshot.scan(MetaState::cfMeta(), strPrefix, strAfter, 512);
+            if (!page.m_bOk) {
+                strError = "投影行扫描失败";
+                return false;
+            }
+            for (const MetaStateReadSnapshot::Entry &entry : page.m_vEntries) {
+                Json jsRow;
+                try {
+                    jsRow = parseJsonStrict(entry.m_strValue, "lineage projection row");
+                } catch (const std::exception &) {
+                    strError = "投影行不是合法 JSON";
+                    return false;
+                }
+                if (!jsRow.is_object()) {
+                    strError = "投影行形状非法";
+                    return false;
+                }
+                pairFamily.second->push_back(std::move(jsRow));
+                if (++nTotal > kMaxScanEdges * 2) {
+                    strError = "投影行数超过查询预算";
+                    return false;
+                }
+            }
+            if (!page.m_bTruncated) {
+                break;
+            }
+            if (page.m_vEntries.empty()) {
+                strError = "投影行扫描未前进";
+                return false;
+            }
+            strAfter = page.m_vEntries.back().m_strKey;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 LineageReviewScan selectLineageReviewProjects(
@@ -919,12 +1211,25 @@ std::string itemPrefix(const std::string &strProjectId, const std::string &strIm
  * @param bInProgress 输出：当前是否处于跨页校正中（此时 publish/purge 必须被围栏）。
  */
 bool readQuotaReconcileMarker(MetaState &meta, const std::string &strProjectId, Json &jsMarker,
-                              bool &bPresent, bool &bInProgress, std::string &strError) {
+                              bool &bPresent, bool &bInProgress, std::string &strError,
+                              bool *pbReadFailure = nullptr) {
     jsMarker = Json::object();
     bPresent = false;
     bInProgress = false;
-    const auto optRaw =
-        meta.getGeneric(metastate_detail::kCfMeta, quotaReconcileKey(strProjectId));
+    if (pbReadFailure != nullptr) {
+        *pbReadFailure = false;
+    }
+    std::optional<std::string> optRaw;
+    try {
+        optRaw = meta.getGeneric(metastate_detail::kCfMeta, quotaReconcileKey(strProjectId));
+    } catch (const std::exception &) {
+        if (pbReadFailure != nullptr) {
+            *pbReadFailure = true;
+            strError = "配额校正标记读取失败";
+            return false;
+        }
+        throw;
+    }
     if (!optRaw.has_value()) {
         return true;
     }
@@ -1147,7 +1452,8 @@ bool DistributedEngine::lineageImportSweep() {
         } catch (const std::exception &) {
             continue;
         }
-        if (jsTask.value("state", "") != "QUEUED" && jsTask.value("state", "") != "RUNNING") {
+        const std::string strState = jsTask.value("state", "");
+        if (strState != "QUEUED" && strState != "RUNNING") {
             continue;
         }
         const auto optMeta = readMetaJson(
@@ -1157,22 +1463,21 @@ bool DistributedEngine::lineageImportSweep() {
             continue;
         }
         const Json &jsImportMeta = *optMeta;
-        if (jsTask.value("state", "") == "RUNNING" &&
+        if (strState == "RUNNING" &&
             jsImportMeta.value("lease_until_ms", uint64_t{0}) >
                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           tpNow.time_since_epoch())
                                           .count())) {
             continue;
         }
-        // 只接管创建者已放弃的任务：QUEUED 超过 30 秒仍未被创建请求终结。
+        // 最小年龄 1s：正常入队任务在下一轮 2s 扫描即可被领取；RUNNING 仍按租约过期接管。
         const auto fnStr = [](const Json &js, const char *pszKey) -> std::string {
             const auto iter = js.find(pszKey);
             return (iter != js.end() && iter->is_string()) ? iter->get<std::string>()
                                                            : std::string();
         };
         const auto optCreated = parseRfc3339(fnStr(jsTask, "created_at"));
-        if (!optCreated.has_value() ||
-            tpNow - *optCreated < std::chrono::seconds(1)) {
+        if (!optCreated.has_value() || tpNow - *optCreated < std::chrono::seconds(1)) {
             continue;
         }
         const std::string strProjectId = jsTask.value("project_id", "");
@@ -1447,6 +1752,148 @@ bool DistributedEngine::lineageImportSweep() {
     return nHandled > 0;
 }
 
+bool DistributedEngine::driveLineageProjectionRebuild(
+    const std::string &strProjectId, const std::string &strTaskId,
+    std::uint64_t u64CanonicalVisibleGeneration, int nMaxPages, Json &jsTask,
+    bool &bProgressed) {
+    bProgressed = false;
+    const std::uint64_t u64Target = jsTask.value("building", std::uint64_t{0});
+    const std::string strJobId =
+        jsTask.value("job_id", std::string()).empty()
+            ? strTaskId
+            : jsTask.value("job_id", std::string());
+    if (u64Target == 0 || u64CanonicalVisibleGeneration == 0 || nMaxPages <= 0) {
+        return false;
+    }
+    const auto fnRecheck = [&]() -> bool {
+        MetaStateReadSnapshot recheck = m_meta->beginReadSnapshot();
+        if (!recheck.valid()) {
+            return false;
+        }
+        Json jsRechecked;
+        std::string strTaskError;
+        if (readLineageProjectionTask(recheck, strProjectId, strTaskId, jsRechecked,
+                                      strTaskError) != ProjectionTaskReadStatus::kOk) {
+            return false;
+        }
+        jsTask = std::move(jsRechecked);
+        return true;
+    };
+    for (int nPage = 0; nPage < nMaxPages; ++nPage) {
+        if (jsTask.value("builder_done", false)) {
+            break;
+        }
+        lineage_projection::ProjectionCursor cursor;
+        const std::string strFamily = jsTask.value("cursor_family", std::string("entity"));
+        if (strFamily == "entity") {
+            cursor.m_eFamily = lineage_projection::ProjectionRowFamily::kEntity;
+        } else if (strFamily == "edge") {
+            cursor.m_eFamily = lineage_projection::ProjectionRowFamily::kEdge;
+        } else {
+            return false;
+        }
+        if (!base64UrlDecode(jsTask.value("after_key_b64", std::string()),
+                             cursor.m_strAfterCanonicalKey)) {
+            return false;
+        }
+        const EngineResult pageResult = translateLineageCommit(
+            commitLineage(lineage_projection::encodeLineageProjectionPage(
+                              strProjectId, strTaskId, strJobId, u64Target,
+                              u64CanonicalVisibleGeneration,
+                              jsTask.value("page_seq", std::uint64_t{0}), cursor,
+                              lineage_projection::kLineageProjectionDefaultPageRows,
+                              lineage_projection::kLineageProjectionDefaultPageBytes,
+                              nowRfc3339()),
+                          lineageInternalAuth(strProjectId)),
+            "血缘投影分页");
+        if (pageResult.m_nStatus != 200) {
+            // 同一任务被维护/同键请求先推进：重读后按 COMPLETE 收敛或续跑，不另起代。
+            if (pageResult.m_nStatus == 409 && fnRecheck()) {
+                if (jsTask.value("state", std::string()) == "COMPLETE") {
+                    return true;
+                }
+                continue;
+            }
+            return false;
+        }
+        jsTask = pageResult.m_jsBody;
+        bProgressed = true;
+        if (jsTask.value("state", std::string()) == "COMPLETE") {
+            return true;
+        }
+    }
+    if (jsTask.value("builder_done", false) &&
+        jsTask.value("state", std::string()) != "COMPLETE") {
+        const EngineResult finishResult = translateLineageCommit(
+            commitLineage(lineage_projection::encodeLineageProjectionFinish(
+                              strProjectId, strTaskId, strJobId, u64Target,
+                              jsTask.value("page_seq", std::uint64_t{0}), nowRfc3339()),
+                          lineageInternalAuth(strProjectId)),
+            "血缘投影切换");
+        if (finishResult.m_nStatus != 200) {
+            if (finishResult.m_nStatus == 409 && fnRecheck() &&
+                jsTask.value("state", std::string()) == "COMPLETE") {
+                return true;
+            }
+            return false;
+        }
+        jsTask = finishResult.m_jsBody;
+        bProgressed = true;
+    }
+    return true;
+}
+
+bool DistributedEngine::driveLineageProjectionRetire(
+    const std::string &strProjectId, const std::string &strTaskId, int nMaxPages,
+    Json &jsTask, bool &bProgressed) {
+    bProgressed = false;
+    const std::uint64_t u64Retired = jsTask.value("retired_generation", std::uint64_t{0});
+    std::string strAfterKey;
+    if (u64Retired == 0 || nMaxPages <= 0 ||
+        !base64UrlDecode(jsTask.value("after_key_b64", std::string()), strAfterKey)) {
+        return false;
+    }
+    const auto fnRecheck = [&]() -> bool {
+        MetaStateReadSnapshot recheck = m_meta->beginReadSnapshot();
+        if (!recheck.valid()) {
+            return false;
+        }
+        Json jsRechecked;
+        std::string strTaskError;
+        if (readLineageProjectionTask(recheck, strProjectId, strTaskId, jsRechecked,
+                                      strTaskError) != ProjectionTaskReadStatus::kOk) {
+            return false;
+        }
+        jsTask = std::move(jsRechecked);
+        return true;
+    };
+    for (int nPage = 0; nPage < nMaxPages; ++nPage) {
+        const EngineResult retireResult = translateLineageCommit(
+            commitLineage(lineage_projection::encodeLineageProjectionRetire(
+                              strProjectId, strTaskId, u64Retired, strAfterKey, 256,
+                              nowRfc3339()),
+                          lineageInternalAuth(strProjectId)),
+            "血缘投影退役");
+        if (retireResult.m_nStatus != 200) {
+            if (retireResult.m_nStatus == 409 && fnRecheck() &&
+                jsTask.value("state", std::string()) == "COMPLETE") {
+                return true;
+            }
+            return false;
+        }
+        jsTask = retireResult.m_jsBody;
+        bProgressed = true;
+        if (jsTask.value("state", std::string()) == "COMPLETE") {
+            return true;
+        }
+        if (!base64UrlDecode(jsTask.value("after_key_b64", std::string()),
+                             strAfterKey)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool DistributedEngine::lineageMaintenanceSweep() {
     if (m_meta == nullptr) {
         return false;
@@ -1571,6 +2018,105 @@ bool DistributedEngine::lineageMaintenanceSweep() {
             m_strQuotaReconcileAfterKey = qpage.m_vEntries.back().m_strKey;
         } else {
             m_strQuotaReconcileAfterKey.clear();
+        }
+    }
+    // CV46 投影维护续跑：崩溃/换主后从持久化任务记录继续有界分页、收尾和精确退役清理。
+    // 每轮最多检查 64 个任务、处理 2 个任务；每个任务最多 4 页，避免维护线程被单项目占满。
+    const MetaState::ScanPage projPage = m_meta->scanGenericWithKeysFrom(
+        metastate_detail::kCfMeta, "lineage/projection_task/",
+        m_strLineageProjectionSweepAfterKey, 64);
+    if (!projPage.m_bError) {
+        size_t nProjectionHandled = 0;
+        for (const MetaState::RawEntry &entry : projPage.m_vEntries) {
+            if (nProjectionHandled >= 2) {
+                break;
+            }
+            Json jsTask;
+            try {
+                jsTask = parseJsonStrict(entry.m_strValue, "lineage maintenance task");
+            } catch (const std::exception &) {
+                continue;
+            }
+            if (!jsTask.is_object()) {
+                continue;
+            }
+            const std::string strKind = jsTask.value("kind", std::string());
+            if (strKind != "PROJECTION_REBUILD" && strKind != "PROJECTION_RETIRE") {
+                continue;
+            }
+            if (jsTask.value("state", std::string()) != "RUNNING") {
+                continue;
+            }
+            const std::string strProject = jsTask.value("project_id", std::string());
+            const std::string strTaskId = jsTask.value("maintenance_id", std::string());
+            if (strProject.empty() || strTaskId.size() != 32) {
+                continue;
+            }
+            // 维护续跑只依赖 selector 的严格读取；损坏 selector 由查询/写入失败关闭，
+            // 这里跳过并等下一轮（不在 apply 外猜测或改写选择器）。selector 与内部任务
+            // 必须同一快照读取；快照在进入 commitLineage 循环前释放，避免 close/restore
+            // 等待维护线程的在途读快照。
+            uint64_t u64SnapshotCanonicalTag = 0;
+            uint64_t u64SnapshotBuilding = 0;
+            Json jsSnapshotTask;
+            {
+                MetaStateReadSnapshot projSnapshot = m_meta->beginReadSnapshot();
+                if (!projSnapshot.valid()) {
+                    continue;
+                }
+                const lineage_projection::LineageProjectionSelectorRead projSelector =
+                    lineage_projection::readLineageProjectionSelector(projSnapshot,
+                                                                      strProject);
+                if (projSelector.m_eStatus !=
+                    lineage_projection::LineageProjectionStatus::kOk) {
+                    continue;
+                }
+                u64SnapshotCanonicalTag =
+                    projSelector.m_selector.m_u64CanonicalVisibleGeneration;
+                u64SnapshotBuilding =
+                    projSelector.m_selector.m_u64BuildingProjectionGeneration;
+                std::string strTaskValue;
+                if (projSnapshot.get(metastate_detail::kCfMeta, entry.m_strKey,
+                                     strTaskValue) !=
+                    MetaStateReadSnapshot::LookupStatus::kOk) {
+                    continue;
+                }
+                try {
+                    jsSnapshotTask =
+                        parseJsonStrict(strTaskValue, "lineage projection task");
+                } catch (const std::exception &) {
+                    continue;
+                }
+                if (!jsSnapshotTask.is_object()) {
+                    continue;
+                }
+            }
+            bool bTaskProgressed = false;
+            if (strKind == "PROJECTION_REBUILD") {
+                const uint64_t u64Target =
+                    jsSnapshotTask.value("building", uint64_t{0});
+                if (u64Target == 0 || u64SnapshotBuilding != u64Target) {
+                    continue;
+                }
+                if (!driveLineageProjectionRebuild(
+                        strProject, strTaskId, u64SnapshotCanonicalTag, 4,
+                        jsSnapshotTask, bTaskProgressed)) {
+                    continue;
+                }
+            } else if (!driveLineageProjectionRetire(strProject, strTaskId, 4,
+                                                     jsSnapshotTask,
+                                                     bTaskProgressed)) {
+                continue;
+            }
+            if (bTaskProgressed) {
+                ++nProjectionHandled;
+                bSubmitted = true;
+            }
+        }
+        if (projPage.m_bTruncated && !projPage.m_vEntries.empty()) {
+            m_strLineageProjectionSweepAfterKey = projPage.m_vEntries.back().m_strKey;
+        } else {
+            m_strLineageProjectionSweepAfterKey.clear();
         }
     }
     return bSubmitted;
@@ -1978,14 +2524,28 @@ bool DistributedEngine::applyLineageConversionOutbox(
     }
     lineage::LineageStore store(*m_meta);
     lineage::FeatureState feature;
-    if (!store.readFeature(feature)) {
+    std::string strFeatureError;
+    const lineage::FeatureReadStatus eFeatureStatus =
+        store.readFeatureStrict(feature, strFeatureError);
+    if (eFeatureStatus == lineage::FeatureReadStatus::kCorrupt) {
         bStorageFailure = true;
-        strError = "血缘功能状态读取失败";
+        strError = strFeatureError;
+        return false;
+    }
+    if (eFeatureStatus == lineage::FeatureReadStatus::kOk && feature.m_bAtomicOutbox &&
+        m_meta->maxCommandVersion() < cmd::kAtomicOutboxCommandVersion) {
+        bStorageFailure = true;
+        strError = "原子 outbox 标记存在但已应用命令版本水位低于 45";
         return false;
     }
     if (vFacts.size() > 2) {
         strError = "成功转换携带超过 2 条血缘事实";
         return false;
+    }
+    // §11.1：全局血缘 enabled=false 时不做新的血缘处理，也不累积 outbox。
+    // cv45 marker 只决定生产者命令版本门控；关闭期间到达的事实一律忽略（不写 outbox）。
+    if (!feature.m_bEnabled) {
+        return true;
     }
     const auto optResultVersion =
         m_meta->getPackageVersion(strResultPackageId, u64ResultVersion);
@@ -2373,6 +2933,173 @@ std::string lineageScopedIdemFingerprint(const std::string &strProjectId,
                                         {"request", jsRequest}}));
 }
 
+// ---- CV47 Phase A report Blob gate（replicated marker） ----
+
+/** @brief gate marker 键；与 lineage_report_blob 的读取端一致。 */
+inline constexpr char kReportBlobGateKey[] = "feature/report_blob_gate";
+
+struct ReportBlobGateState {
+    bool m_bPresent = false;
+    bool m_bEnabled = false;
+    uint64_t m_u64Schema = 0;
+    int64_t m_i64ActivatedAtMs = 0;
+    std::string m_strActivationId;
+    std::string m_strFingerprint;
+    std::string m_strRaw;
+};
+
+/**
+ * @brief 严格读取 gate：缺键=absent；损坏/半写入=失败关闭。
+ *
+ * 这个读取只用于 apply/route 的只读门控与激活 CAS；在读查询路径绝不写 marker。
+ */
+bool readReportBlobGateState(MetaState &meta, ReportBlobGateState &state,
+                             std::string &strError) {
+    state = ReportBlobGateState();
+    strError.clear();
+    std::optional<std::string> optRaw;
+    try {
+        optRaw = meta.getGeneric(MetaState::cfMeta(), kReportBlobGateKey);
+    } catch (const std::exception &) {
+        strError = "report_blob_gate_read_failed";
+        return false;
+    }
+    if (!optRaw.has_value()) {
+        return true;
+    }
+    state.m_bPresent = true;
+    state.m_strRaw = *optRaw;
+    try {
+        const Json js = parseJsonStrict(*optRaw, "report_blob_gate");
+        if (!js.is_object() || !js.contains("schema") || !js["schema"].is_number_unsigned() ||
+            !js.contains("enabled") || !js["enabled"].is_boolean() ||
+            !js.contains("activated_at_ms") || !js["activated_at_ms"].is_number_integer()) {
+            strError = "report_blob_gate_corrupt";
+            return false;
+        }
+        state.m_u64Schema = js["schema"].get<uint64_t>();
+        state.m_bEnabled = js["enabled"].get<bool>();
+        state.m_i64ActivatedAtMs = js["activated_at_ms"].get<int64_t>();
+        if (state.m_u64Schema != 1 || state.m_i64ActivatedAtMs < 0) {
+            strError = "report_blob_gate_corrupt";
+            return false;
+        }
+        if (js.contains("activation_id")) {
+            if (!js["activation_id"].is_string()) {
+                strError = "report_blob_gate_corrupt";
+                return false;
+            }
+            state.m_strActivationId = js["activation_id"].get<std::string>();
+        }
+        if (js.contains("fingerprint")) {
+            if (!js["fingerprint"].is_string()) {
+                strError = "report_blob_gate_corrupt";
+                return false;
+            }
+            state.m_strFingerprint = js["fingerprint"].get<std::string>();
+        }
+        if (!state.m_bEnabled || !isLowerHexText(state.m_strActivationId, 32) ||
+            !isLowerHexText(state.m_strFingerprint, 64)) {
+            strError = "report_blob_gate_corrupt";
+            return false;
+        }
+        return true;
+    } catch (const std::exception &) {
+        strError = "report_blob_gate_corrupt";
+        return false;
+    }
+}
+
+std::string encodeReportBlobGateMarker(int64_t i64ActivatedAtMs,
+                                       const std::string &strActivationId,
+                                       const std::string &strFingerprint) {
+    return dumpJson({{"schema", 1},
+                     {"enabled", true},
+                     {"activated_at_ms", i64ActivatedAtMs},
+                     {"activation_id", strActivationId},
+                     {"fingerprint", strFingerprint}});
+}
+
+/** @brief 与 lineage_report_blob 保持同一写暂停集合（含自动 Placement 的 PLANNING）。 */
+bool isReportBlobPausedPlacementState(const std::string &strState) {
+    return strState == "PLANNING" || strState == "RUNNING" || strState == "RETIRING";
+}
+
+/** @brief CV47 plan-only 状态到 apply 错误码/HTTP 语义的唯一映射。 */
+struct ReportBlobError {
+    const char *m_szCode = "lineage_report_blob_internal";
+    int m_nStatus = 500;
+};
+
+ReportBlobError reportBlobErrorFor(lineage_report_blob::BlobStatus eStatus) {
+    using BlobStatus = lineage_report_blob::BlobStatus;
+    switch (eStatus) {
+        case BlobStatus::kOk:
+        case BlobStatus::kReplayExisting:
+        case BlobStatus::kAlreadyReceived:
+            return {"", 200};
+        case BlobStatus::kAlreadyPurged:
+            return {"lineage_query_purged", 410};
+        case BlobStatus::kGateDisabled:
+            return {"lineage_report_blob_gate_disabled", 409};
+        case BlobStatus::kPlacementPaused:
+            return {"reservation_stale", 503};
+        case BlobStatus::kPlacementFenceConflict:
+        case BlobStatus::kStageConflict:
+        case BlobStatus::kStageMissing:
+        case BlobStatus::kStageFenceMissing:
+        case BlobStatus::kStageIndexMissing:
+        case BlobStatus::kChunkRecordConflict:
+        case BlobStatus::kChunkNotCommitted:
+        case BlobStatus::kOwnerConflict:
+        case BlobStatus::kRevisionConflict:
+            return {"lineage_stage_conflict", 409};
+        case BlobStatus::kIdempotencyConflict:
+            return {"idempotency_conflict", 409};
+        case BlobStatus::kQuotaExceeded:
+            return {"lineage_quota_exceeded", 429};
+        case BlobStatus::kInsufficientStorage:
+            return {"insufficient_storage", 507};
+        case BlobStatus::kUnauthorized:
+            return {"forbidden", 403};
+        case BlobStatus::kStageCorrupt:
+        case BlobStatus::kStageIndexCorrupt:
+        case BlobStatus::kQuotaCorrupt:
+            return {"lineage_report_blob_corrupt", 503};
+        case BlobStatus::kInvalidRequest:
+            return {"invalid_request", 422};
+        case BlobStatus::kStorageFailure:
+            return {"database_unavailable", 503};
+        default:
+            return {"lineage_report_blob_internal", 500};
+    }
+}
+
+bool readReportBlobStringArray(const Json &js, const char *szField, std::size_t nMaxItems,
+                               std::size_t nMaxBytes, std::vector<std::string> &vOut,
+                               std::string &strError) {
+    vOut.clear();
+    const auto iter = js.find(szField);
+    if (iter == js.end() || !iter->is_array() || iter->empty() ||
+        iter->size() > nMaxItems) {
+        strError = std::string(szField) + "_invalid";
+        return false;
+    }
+    for (const Json &jsItem : *iter) {
+        if (!jsItem.is_string()) {
+            strError = std::string(szField) + "_invalid";
+            return false;
+        }
+        const std::string strItem = jsItem.get<std::string>();
+        if (strItem.empty() || strItem.size() > nMaxBytes) {
+            strError = std::string(szField) + "_invalid";
+            return false;
+        }
+        vOut.push_back(strItem);
+    }
+    return true;
+}
+
 std::optional<std::string> DistributedEngine::commitLineage(const std::string &strCommand,
                                                           const Json &jsAuth,
                                                           const std::string &strIdempotencyKey,
@@ -2501,6 +3228,11 @@ std::string DistributedEngine::applyLineageCommand(const Json &jsCmd) {
         }
         return applyResult(false, "forbidden", "权限或登录在操作生效前已改变", Json::object());
     }
+    // cv45 激活只认权威 admin 租户/键/指纹，必须绕过通用 lineage_idempotency 包装：
+    // 否则伪造/重放的第二个命名空间可在严格激活回执之前返回无关响应。
+    if (strOp == cmd::kLineageAtomicOutboxActivateV1) {
+        return applyLineageCommandInner(jsCmd);
+    }
     const auto iterIdem = jsCmd.find("lineage_idempotency");
     if (iterIdem == jsCmd.end() || !iterIdem->is_object()) {
         return applyLineageCommandInner(jsCmd);
@@ -2548,6 +3280,619 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
     // cv24/cv26 分页/回收/复核的崩溃重放幂等：engine_apply 注入实际 apply 索引。
     const uint64_t u64ApplyIndex = jsCmd.value("apply_index", uint64_t{0});
     lineage::LineageStore store(*m_meta);
+    if (strOp == cmd::kLineageProjectionV1) {
+        // CV46 投影命令族：selector/job/retirement 的 CAS 与同批写都在 handler 内完成。
+        // 503（selector/任务损坏、读失败、批写失败）按既有可重试落盘失败协议返回，
+        // 不推进 lastApplied；409 是确定性 CAS/身份冲突，按业务结果返回。
+        const lineage_projection::LineageProjectionApplyResult applied =
+            lineage_projection::applyLineageProjectionCommand(*m_meta, u64ApplyIndex, jsCmd);
+        if (applied.m_nStatus == 200) {
+            return applyResult(true, std::string(), std::string(), applied.m_jsBody);
+        }
+        if (applied.m_nStatus == 503) {
+            return applyStorageFailureResult(applied.m_strMessage.empty()
+                                                 ? "血缘投影命令不可用"
+                                                 : applied.m_strMessage);
+        }
+        return applyResult(false, applied.m_strErrorCode, applied.m_strMessage,
+                           Json::object());
+    }
+    // 报告 Blob 的 placement 复核：route 冻结 epoch/state/PG/目标集，apply 必须逐项与
+    // 当前复制的 placement 状态相等。epoch 0 是 fresh cluster 的真实默认值，允许通过；
+    // 任何 pause 状态都拒绝（与现有 chunk 写入门控同义）。
+    const auto verifyReportBlobPlacement =
+        [this](const std::string &strBlobId, uint64_t u64Epoch, const std::string &strState,
+               uint64_t u64PgId, const std::vector<std::string> &vTargets,
+               std::string &strReason) -> bool {
+        Json jsPlacement;
+        try {
+            jsPlacement = placementState();
+        } catch (const std::exception &) {
+            strReason = "placement_state_read_failed";
+            return false;
+        }
+        const std::string strCurrentState = jsPlacement.value("state", "IDLE");
+        if (isReportBlobPausedPlacementState(strCurrentState)) {
+            strReason = "placement_write_paused";
+            return false;
+        }
+        if (jsPlacement.value("epoch", uint64_t{0}) != u64Epoch || strCurrentState != strState) {
+            strReason = "placement_epoch_changed";
+            return false;
+        }
+        if (m_placement == nullptr) {
+            strReason = "placement_unavailable";
+            return false;
+        }
+        const uint32_t u32Pg = m_placement->pgForObject(strBlobId);
+        if (static_cast<uint64_t>(u32Pg) != u64PgId) {
+            strReason = "placement_pg_changed";
+            return false;
+        }
+        std::vector<std::string> vExpected =
+            m_placement->groupForPg(u32Pg).m_vReplicaNodes;
+        std::vector<std::string> vActual = vTargets;
+        std::sort(vExpected.begin(), vExpected.end());
+        std::sort(vActual.begin(), vActual.end());
+        if (vExpected != vActual) {
+            strReason = "placement_targets_changed";
+            return false;
+        }
+        return true;
+    };
+    if (strOp == cmd::kLineageReportBlobGateActivateV1) {
+        if (u64CommandVersion != cmd::kLineageReportBlobCommandVersion) {
+            return applyResult(false, "invalid_request",
+                               "lineage_report_blob_gate_activate_v1 只接受精确 cv47",
+                               Json::object());
+        }
+        try {
+            const std::string strExpectedMode = stringOrEmpty(jsCmd, "expected_mode");
+            const std::string strExpectedValue = stringOrEmpty(jsCmd, "expected_value");
+            const std::string strActivationId = stringOrEmpty(jsCmd, "activation_id");
+            const std::string strFingerprint =
+                stringOrEmpty(jsCmd, "activation_fingerprint");
+            const std::string strIdemTenant = stringOrEmpty(jsCmd, "idempotency_tenant");
+            const std::string strIdemKey = stringOrEmpty(jsCmd, "idempotency_key");
+            if ((strExpectedMode != "absent" && strExpectedMode != "exact") ||
+                (strExpectedMode == "exact" && strExpectedValue.empty()) ||
+                !isLowerHexText(strActivationId, 32) ||
+                !isLowerHexText(strFingerprint, 64) || strIdemTenant.empty() ||
+                strIdemKey.empty() || strIdemTenant.size() > 128 ||
+                strIdemKey.size() > 128) {
+                return applyResult(false, "invalid_request",
+                                   "report Blob gate 激活字段非法", Json::object());
+            }
+            const int64_t i64NowMs = jsCmd.value("now_ms", int64_t{0});
+            if (i64NowMs <= 0) {
+                return applyResult(false, "invalid_request",
+                                   "report Blob gate 激活缺少 now_ms", Json::object());
+            }
+            // 严格回执：同键同指纹回放；异指纹冲突；损坏失败关闭。
+            const auto optReceipt =
+                m_meta->getIdempotencyRecord(strIdemTenant, strIdemKey);
+            if (optReceipt.has_value()) {
+                if (optReceipt->value("fingerprint", std::string()) != strFingerprint) {
+                    return applyResult(false, "idempotency_conflict",
+                                       "同一幂等键的请求内容不同", Json::object());
+                }
+                const auto iterResponse = optReceipt->find("response");
+                if (iterResponse == optReceipt->end() || !iterResponse->is_object()) {
+                    return applyStorageFailureResult("report Blob gate 回执损坏");
+                }
+                Json jsReplay = *iterResponse;
+                jsReplay["replayed"] = true;
+                return applyResult(true, std::string(), std::string(), jsReplay);
+            }
+            ReportBlobGateState gate;
+            std::string strGateError;
+            if (!readReportBlobGateState(*m_meta, gate, strGateError)) {
+                return applyStorageFailureResult(strGateError);
+            }
+            const Json jsGate = {{"schema", 1},
+                                 {"enabled", true},
+                                 {"activated_at_ms", i64NowMs},
+                                 {"activation_id", strActivationId},
+                                 {"fingerprint", strFingerprint}};
+            if (gate.m_bPresent) {
+                if (gate.m_strActivationId == strActivationId &&
+                    gate.m_strFingerprint == strFingerprint) {
+                    const Json jsStoredGate = {{"schema", 1},
+                                               {"enabled", true},
+                                               {"activated_at_ms", gate.m_i64ActivatedAtMs},
+                                               {"activation_id", gate.m_strActivationId},
+                                               {"fingerprint", gate.m_strFingerprint}};
+                    return applyResult(true, std::string(), std::string(),
+                                       Json{{"gate", jsStoredGate},
+                                            {"activated_at_ms", gate.m_i64ActivatedAtMs},
+                                            {"replayed", true}});
+                }
+                return applyResult(false, "lineage_report_blob_gate_conflict",
+                                   "report Blob gate 已用其它激活身份启用",
+                                   Json{{"current_activation_id", gate.m_strActivationId}});
+            }
+            if (strExpectedMode == "exact") {
+                // absent 状态下 exact CAS 必然冲突；不猜测旧值。
+                return applyResult(false, "lineage_report_blob_gate_conflict",
+                                   "report Blob gate 期望值不存在", Json::object());
+            }
+            const Json jsResponse = {{"gate", jsGate},
+                                     {"activated_at_ms", i64NowMs},
+                                     {"replayed", false}};
+            std::vector<MetaState::RawWrite> vWrites;
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfMeta(), kReportBlobGateKey,
+                encodeReportBlobGateMarker(i64NowMs, strActivationId, strFingerprint)));
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfIdempotency(), keyIdempotency(strIdemTenant, strIdemKey),
+                dumpJson({{"status", 200},
+                          {"response", jsResponse},
+                          {"fingerprint", strFingerprint},
+                          {"created_at_ms", i64NowMs},
+                          {"tenant", strIdemTenant},
+                          {"key", strIdemKey}})));
+            if (!m_meta->applyBatch(vWrites)) {
+                return applyStorageFailureResult("report Blob gate 激活落盘失败");
+            }
+            return applyResult(true, std::string(), std::string(), jsResponse);
+        } catch (const std::exception &) {
+            return applyResult(false, "invalid_request",
+                               "report Blob gate 激活命令形状非法", Json::object());
+        }
+    }
+    if (strOp == cmd::kLineageReportBlobRetireGateActivateV1) {
+        if (u64CommandVersion != cmd::kLineageReportBlobCommandVersion) {
+            return applyResult(false, "invalid_request",
+                               "lineage_report_blob_retire_gate_activate_v1 只接受精确 cv47",
+                               Json::object());
+        }
+        try {
+            const std::string strExpectedMode = stringOrEmpty(jsCmd, "expected_mode");
+            const std::string strExpectedValue = stringOrEmpty(jsCmd, "expected_value");
+            const std::string strActivationId = stringOrEmpty(jsCmd, "activation_id");
+            const std::string strFingerprint =
+                stringOrEmpty(jsCmd, "activation_fingerprint");
+            const std::string strIdemTenant = stringOrEmpty(jsCmd, "idempotency_tenant");
+            const std::string strIdemKey = stringOrEmpty(jsCmd, "idempotency_key");
+            if ((strExpectedMode != "absent" && strExpectedMode != "exact") ||
+                (strExpectedMode == "exact" && strExpectedValue.empty()) ||
+                !isLowerHexText(strActivationId, 32) ||
+                !isLowerHexText(strFingerprint, 64) || strIdemTenant.empty() ||
+                strIdemKey.empty() || strIdemTenant.size() > 128 ||
+                strIdemKey.size() > 128) {
+                return applyResult(false, "invalid_request",
+                                   "report Blob retire gate 激活字段非法", Json::object());
+            }
+            const int64_t i64NowMs = jsCmd.value("now_ms", int64_t{0});
+            if (i64NowMs <= 0) {
+                return applyResult(false, "invalid_request",
+                                   "report Blob retire gate 激活缺少 now_ms", Json::object());
+            }
+            const auto optReceipt =
+                m_meta->getIdempotencyRecord(strIdemTenant, strIdemKey);
+            if (optReceipt.has_value()) {
+                if (optReceipt->value("fingerprint", std::string()) != strFingerprint) {
+                    return applyResult(false, "idempotency_conflict",
+                                       "同一幂等键的请求内容不同", Json::object());
+                }
+                const auto iterResponse = optReceipt->find("response");
+                if (iterResponse == optReceipt->end() || !iterResponse->is_object()) {
+                    return applyStorageFailureResult("report Blob retire gate 回执损坏");
+                }
+                Json jsReplay = *iterResponse;
+                jsReplay["replayed"] = true;
+                return applyResult(true, std::string(), std::string(), jsReplay);
+            }
+            ReportBlobGateState phaseAGate;
+            std::string strPhaseAError;
+            if (!readReportBlobGateState(*m_meta, phaseAGate, strPhaseAError)) {
+                return applyStorageFailureResult(strPhaseAError);
+            }
+            if (!phaseAGate.m_bEnabled) {
+                return applyResult(false, "lineage_report_blob_gate_disabled",
+                                   "Phase A report_blob_gate 未启用", Json::object());
+            }
+            if (!m_meta->chunkGcV2Enabled()) {
+                return applyResult(false, "invalid_state",
+                                   "chunk_gc_v2 未启用，Phase B 不可启用", Json::object());
+            }
+            lineage_report_retire::RetireGateState gate;
+            std::string strGateError;
+            if (!lineage_report_retire::readReportBlobRetireGateState(
+                    *m_meta, gate, strGateError)) {
+                return applyStorageFailureResult(strGateError);
+            }
+            const Json jsGate = {{"schema", 1},
+                                 {"enabled", true},
+                                 {"activated_at_ms", i64NowMs},
+                                 {"activation_id", strActivationId},
+                                 {"fingerprint", strFingerprint}};
+            if (gate.m_bPresent) {
+                if (gate.m_strActivationId == strActivationId &&
+                    gate.m_strFingerprint == strFingerprint) {
+                    const Json jsStored = {{"schema", 1},
+                                           {"enabled", true},
+                                           {"activated_at_ms", gate.m_i64ActivatedAtMs},
+                                           {"activation_id", gate.m_strActivationId},
+                                           {"fingerprint", gate.m_strFingerprint}};
+                    return applyResult(true, std::string(), std::string(),
+                                       Json{{"gate", jsStored},
+                                            {"activated_at_ms", gate.m_i64ActivatedAtMs},
+                                            {"replayed", true}});
+                }
+                return applyResult(false, "lineage_report_blob_retire_gate_conflict",
+                                   "report Blob retire gate 已用其它激活身份启用",
+                                   Json{{"current_activation_id", gate.m_strActivationId}});
+            }
+            if (strExpectedMode == "exact") {
+                return applyResult(false, "lineage_report_blob_retire_gate_conflict",
+                                   "report Blob retire gate 期望值不存在", Json::object());
+            }
+            const Json jsResponse = {{"gate", jsGate},
+                                     {"activated_at_ms", i64NowMs},
+                                     {"replayed", false}};
+            std::vector<MetaState::RawWrite> vWrites;
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfMeta(),
+                lineage_report_retire::kReportBlobRetireGateFeatureKey,
+                lineage_report_retire::encodeReportBlobRetireGateMarker(
+                    i64NowMs, strActivationId, strFingerprint)));
+            vWrites.push_back(MetaState::rawPut(
+                MetaState::cfIdempotency(), keyIdempotency(strIdemTenant, strIdemKey),
+                dumpJson({{"status", 200},
+                          {"response", jsResponse},
+                          {"fingerprint", strFingerprint},
+                          {"created_at_ms", i64NowMs},
+                          {"tenant", strIdemTenant},
+                          {"key", strIdemKey}})));
+            if (!m_meta->applyBatch(vWrites)) {
+                return applyStorageFailureResult("report Blob retire gate 激活落盘失败");
+            }
+            return applyResult(true, std::string(), std::string(), jsResponse);
+        } catch (const std::exception &) {
+            return applyResult(false, "invalid_request",
+                               "report Blob retire gate 激活命令形状非法", Json::object());
+        }
+    }
+    if (strOp == cmd::kLineageReportBlobStageV1 ||
+        strOp == cmd::kLineageReportBlobChunkCommitV1 ||
+        strOp == cmd::kLineageReportBlobPublishV1 ||
+        strOp == cmd::kLineageReportBlobPurgeV1) {
+        if (u64CommandVersion != cmd::kLineageReportBlobCommandVersion) {
+            return applyResult(false, "invalid_request",
+                               "CV47 report Blob 命令只接受精确 cv47", Json::object());
+        }
+        try {
+            const std::string strProjectId = stringOrEmpty(jsCmd, "project_id");
+            if (!isLowerHexText(strProjectId, 32)) {
+                return applyResult(false, "invalid_request", "project_id 非法",
+                                   Json::object());
+            }
+            // CV47 PUBLISH/PURGE 会改变可见集合/配额；必须与 legacy cv11/24 一样在
+            // 首次配额校正进行中拒绝（503 lineage_quota_reconciling），且先于任何
+            // 幂等回放/业务写。只作用于本 CV47 分支，不改变历史日志语义。
+            const auto reportBlobQuotaGuard =
+                [&](const std::string &strAction) -> std::string {
+                Json jsMarker;
+                bool bPresent = false;
+                bool bInProgress = false;
+                bool bMarkerReadFailed = false;
+                std::string strMarkerError;
+                if (!readQuotaReconcileMarker(*m_meta, strProjectId, jsMarker, bPresent,
+                                              bInProgress, strMarkerError, &bMarkerReadFailed)) {
+                    if (bMarkerReadFailed) {
+                        return applyStorageFailureResult(strMarkerError);
+                    }
+                    return applyResult(false, "lineage_quota_corrupt", strMarkerError,
+                                       Json::object());
+                }
+                if (bInProgress) {
+                    return applyResult(false, "lineage_quota_reconciling",
+                                       "报告配额校正进行中，拒绝" + strAction,
+                                       Json::object());
+                }
+                return std::string();
+            };
+            if (strOp == cmd::kLineageReportBlobPublishV1 ||
+                strOp == cmd::kLineageReportBlobPurgeV1) {
+                if (const std::string strGuard =
+                        reportBlobQuotaGuard(strOp == cmd::kLineageReportBlobPublishV1
+                                                 ? "发布"
+                                                 : "清理");
+                    !strGuard.empty()) {
+                    return strGuard;
+                }
+            }
+            if (strOp == cmd::kLineageReportBlobPurgeV1) {
+                lineage_report_blob::PurgeRequest request;
+                request.m_strProjectId = strProjectId;
+                request.m_strQueryId = stringOrEmpty(jsCmd, "query_id");
+                request.m_u64ExpectedRevision =
+                    jsCmd.value("expected_revision", uint64_t{0});
+                request.m_strPurgedAt = stringOrEmpty(jsCmd, "purged_at");
+                request.m_strReason = stringOrEmpty(jsCmd, "reason");
+                request.m_u64ApplyIndex = u64ApplyIndex;
+                request.m_idempotency.m_strTenant =
+                    stringOrEmpty(jsCmd, "idempotency_tenant");
+                request.m_idempotency.m_strKey =
+                    stringOrEmpty(jsCmd, "idempotency_key");
+                request.m_idempotency.m_strFingerprint =
+                    stringOrEmpty(jsCmd, "idempotency_fingerprint");
+                request.m_idempotency.m_u64Status = 200;
+                request.m_idempotency.m_i64CreatedAtMs =
+                    jsCmd.value("idempotency_created_at_ms", int64_t{0});
+                request.m_auth = {strProjectId, true};
+                const lineage_report_blob::PurgeOutcome outcome =
+                    lineage_report_blob::planPurgeLogical(*m_meta, request);
+                if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kOk) {
+                    if (!m_meta->applyBatch(outcome.m_vWrites)) {
+                        return applyStorageFailureResult("报告逻辑清理落盘失败");
+                    }
+                    return applyResult(true, std::string(), std::string(),
+                                       outcome.m_jsTombstone);
+                }
+                if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kNotFound) {
+                    return applyResult(false, "not_found", "报告不存在", Json::object());
+                }
+                if (outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kRevisionConflict) {
+                    return applyResult(false, "lineage_revision_conflict",
+                                       "报告 revision 已变化",
+                                       Json{{"current_revision",
+                                             outcome.m_u64CurrentRevision}});
+                }
+                if (outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kStorageFailure) {
+                    return applyStorageFailureResult(outcome.m_strReason);
+                }
+                const ReportBlobError err = reportBlobErrorFor(outcome.m_eStatus);
+                return applyResult(false, err.m_szCode, outcome.m_strReason,
+                                   Json::object());
+            }
+
+            lineage_report_blob::PlacementFence fence;
+            fence.m_u64Epoch = jsCmd.value("placement_epoch", uint64_t{0});
+            fence.m_strState = stringOrEmpty(jsCmd, "placement_state");
+            std::string strTargetError;
+            if (!readReportBlobStringArray(
+                    jsCmd, "target_replicas",
+                    lineage_report_ownership::kMaxReplicasPerBlock,
+                    lineage_report_ownership::kMaxReplicaIdBytes, fence.m_vFrozenTargets,
+                    strTargetError)) {
+                return applyResult(false, "invalid_request", strTargetError,
+                                   Json::object());
+            }
+            const std::string strBlobId = stringOrEmpty(jsCmd, "blob_id");
+            const uint64_t u64PgId = jsCmd.value("pg_id", uint64_t{0});
+            std::string strPlacementReason;
+            if (!verifyReportBlobPlacement(strBlobId, fence.m_u64Epoch, fence.m_strState,
+                                           u64PgId, fence.m_vFrozenTargets,
+                                           strPlacementReason)) {
+                return applyResult(false, "reservation_stale", strPlacementReason,
+                                   Json::object());
+            }
+
+            if (strOp == cmd::kLineageReportBlobStageV1) {
+                lineage_report_blob::StageRequest request;
+                request.m_identity.m_strProjectId = strProjectId;
+                request.m_identity.m_strQueryId = stringOrEmpty(jsCmd, "query_id");
+                request.m_identity.m_strReportSha256 =
+                    stringOrEmpty(jsCmd, "report_sha256");
+                request.m_identity.m_strBlobId = strBlobId;
+                request.m_identity.m_u64SizeBytes =
+                    jsCmd.value("size_bytes", uint64_t{0});
+                request.m_identity.m_u64Generation =
+                    jsCmd.value("stage_generation", uint64_t{0});
+                request.m_block.m_u32Index = 0;
+                request.m_block.m_strChunkId = stringOrEmpty(jsCmd, "chunk_id");
+                request.m_block.m_u64Length = jsCmd.value("chunk_length", uint64_t{0});
+                request.m_block.m_u64Reservation = 0;
+                request.m_block.m_vTargetReplicas = fence.m_vFrozenTargets;
+                request.m_fence = fence;
+                request.m_u64PgId = u64PgId;
+                request.m_u64ApplyIndex = u64ApplyIndex;
+                request.m_strObservedAt = stringOrEmpty(jsCmd, "observed_at");
+                request.m_u64AsOfRegistrationSeq =
+                    jsCmd.value("as_of_registration_seq", uint64_t{0});
+                request.m_bReadProjectReports = true;
+                request.m_idempotency.m_strTenant =
+                    stringOrEmpty(jsCmd, "idempotency_tenant");
+                request.m_idempotency.m_strKey =
+                    stringOrEmpty(jsCmd, "idempotency_key");
+                request.m_idempotency.m_strFingerprint =
+                    stringOrEmpty(jsCmd, "idempotency_fingerprint");
+                request.m_idempotency.m_u64Status = 200;
+                request.m_idempotency.m_i64CreatedAtMs =
+                    jsCmd.value("idempotency_created_at_ms", int64_t{0});
+                request.m_auth = {strProjectId, true};
+                const lineage_report_blob::StageOutcome outcome =
+                    lineage_report_blob::planStage(*m_meta, request);
+                if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kOk ||
+                    outcome.m_eStatus ==
+                        lineage_report_blob::BlobStatus::kReplayExisting ||
+                    outcome.m_eStatus ==
+                        lineage_report_blob::BlobStatus::kAlreadyReceived) {
+                    // 新 scoped key 绑定既有 stage/report 时，planStage 会携带唯一的
+                    // 幂等回执写；必须与本次成功同批落盘，不能只返回无写成功。
+                    if (!outcome.m_vWrites.empty() &&
+                        !m_meta->applyBatch(outcome.m_vWrites)) {
+                        return applyStorageFailureResult("报告 STAGE 落盘失败");
+                    }
+                    return applyResult(true, std::string(), std::string(),
+                                       outcome.m_jsResponse);
+                }
+                if (outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kStorageFailure) {
+                    return applyStorageFailureResult(outcome.m_strReason);
+                }
+                const ReportBlobError err = reportBlobErrorFor(outcome.m_eStatus);
+                return applyResult(false, err.m_szCode, outcome.m_strReason,
+                                   Json::object());
+            }
+
+            if (strOp == cmd::kLineageReportBlobChunkCommitV1) {
+                lineage_report_blob::ChunkCommitRequest request;
+                request.m_strProjectId = strProjectId;
+                request.m_strBlobId = strBlobId;
+                request.m_strChunkId = stringOrEmpty(jsCmd, "chunk_id");
+                request.m_u64Length = jsCmd.value("chunk_length", uint64_t{0});
+                request.m_u64Reservation = jsCmd.value("chunk_generation", uint64_t{0});
+                request.m_u64PgId = u64PgId;
+                request.m_i64CreatedAtMs = jsCmd.value("created_at_ms", int64_t{0});
+                request.m_fence = fence;
+                request.m_auth = {strProjectId, true};
+                std::string strReplicaError;
+                if (!readReportBlobStringArray(
+                        jsCmd, "durable_replicas",
+                        lineage_report_ownership::kMaxReplicasPerBlock,
+                        lineage_report_ownership::kMaxReplicaIdBytes,
+                        request.m_vDurableReplicas, strReplicaError)) {
+                    return applyResult(false, "invalid_request", strReplicaError,
+                                       Json::object());
+                }
+                const auto iterProofs = jsCmd.find("replica_proofs");
+                if (iterProofs != jsCmd.end()) {
+                    if (!iterProofs->is_array() ||
+                        iterProofs->size() != request.m_vDurableReplicas.size()) {
+                        return applyResult(false, "invalid_request",
+                                           "replica_proofs 数量/形状非法",
+                                           Json::object());
+                    }
+                    for (const Json &jsProof : *iterProofs) {
+                        if (!jsProof.is_object()) {
+                            return applyResult(false, "invalid_request",
+                                               "replica_proofs 项必须是对象",
+                                               Json::object());
+                        }
+                        lineage_report_blob::ReplicaProof proof;
+                        proof.m_strNodeId = stringOrEmpty(jsProof, "node_id");
+                        proof.m_strChunkId = stringOrEmpty(jsProof, "chunk_id");
+                        proof.m_u64Generation =
+                            jsProof.value("generation", uint64_t{0});
+                        proof.m_u64Length = jsProof.value("length", uint64_t{0});
+                        proof.m_bDurable = jsProof.value("durable", false);
+                        proof.m_bFreshCreationProven =
+                            jsProof.value("fresh_creation_proven", false);
+                        proof.m_bObservedUnderPhysicalLock =
+                            jsProof.value("observed_under_physical_lock", false);
+                        proof.m_bNoExistingFileOrTagBeforeCreate =
+                            jsProof.value("no_existing_file_or_tag_before_create", false);
+                        proof.m_bFreshCreate = jsProof.value("fresh_create", false);
+                        proof.m_bBytesVerified =
+                            jsProof.value("bytes_verified", false);
+                        request.m_vReplicaProofs.push_back(std::move(proof));
+                    }
+                }
+                const lineage_report_blob::ChunkCommitOutcome outcome =
+                    lineage_report_blob::planChunkCommit(*m_meta, request);
+                if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kOk) {
+                    if (!m_meta->applyBatch(outcome.m_vWrites)) {
+                        return applyStorageFailureResult("报告 chunk 登记落盘失败");
+                    }
+                    return applyResult(true, std::string(), std::string(),
+                                       Json{{"chunk_id", request.m_strChunkId},
+                                            {"generation", request.m_u64Reservation},
+                                            {"durable_replicas",
+                                             outcome.m_vCommittedReplicas},
+                                            {"committed", true}});
+                }
+                if (outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kReplayExisting) {
+                    return applyResult(true, std::string(), std::string(),
+                                       Json{{"chunk_id", request.m_strChunkId},
+                                            {"generation", request.m_u64Reservation},
+                                            {"durable_replicas",
+                                             outcome.m_vCommittedReplicas},
+                                            {"committed", true},
+                                            {"replayed", true}});
+                }
+                if (outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kStorageFailure) {
+                    return applyStorageFailureResult(outcome.m_strReason);
+                }
+                const ReportBlobError err = reportBlobErrorFor(outcome.m_eStatus);
+                return applyResult(false, err.m_szCode, outcome.m_strReason,
+                                   Json::object());
+            }
+
+            // PUBLISH
+            lineage_report_blob::PublishRequest request;
+            request.m_publish.m_identity.m_strProjectId = strProjectId;
+            request.m_publish.m_identity.m_strQueryId =
+                stringOrEmpty(jsCmd, "query_id");
+            request.m_publish.m_identity.m_strReportSha256 =
+                stringOrEmpty(jsCmd, "report_sha256");
+            request.m_publish.m_identity.m_strBlobId = strBlobId;
+            request.m_publish.m_identity.m_u64SizeBytes =
+                jsCmd.value("size_bytes", uint64_t{0});
+            request.m_publish.m_identity.m_u64Generation =
+                jsCmd.value("stage_generation", uint64_t{0});
+            request.m_publish.m_fileEvidence.m_block.m_u32Index = 0;
+            request.m_publish.m_fileEvidence.m_block.m_strChunkId =
+                stringOrEmpty(jsCmd, "chunk_id");
+            request.m_publish.m_fileEvidence.m_block.m_u64Length =
+                jsCmd.value("chunk_length", uint64_t{0});
+            request.m_publish.m_fileEvidence.m_block.m_u64Reservation =
+                jsCmd.value("chunk_generation", uint64_t{0});
+            request.m_publish.m_fileEvidence.m_block.m_vTargetReplicas =
+                fence.m_vFrozenTargets;
+            std::string strReplicaError;
+            if (!readReportBlobStringArray(
+                    jsCmd, "durable_replicas",
+                    lineage_report_ownership::kMaxReplicasPerBlock,
+                    lineage_report_ownership::kMaxReplicaIdBytes,
+                    request.m_publish.m_fileEvidence.m_vDurablyVerifiedReplicas,
+                    strReplicaError)) {
+                return applyResult(false, "invalid_request", strReplicaError,
+                                   Json::object());
+            }
+            const auto iterHeader = jsCmd.find("header");
+            if (iterHeader == jsCmd.end() || !iterHeader->is_object()) {
+                return applyResult(false, "invalid_request", "PUBLISH 缺少 header",
+                                   Json::object());
+            }
+            request.m_publish.m_jsHeader = *iterHeader;
+            request.m_publish.m_strObservedAt = stringOrEmpty(jsCmd, "observed_at");
+            request.m_publish.m_u64ApplyIndex = u64ApplyIndex;
+            request.m_publish.m_i64CreatedAtMs =
+                jsCmd.value("created_at_ms", int64_t{0});
+            request.m_publish.m_idempotency.m_strTenant =
+                stringOrEmpty(jsCmd, "idempotency_tenant");
+            request.m_publish.m_idempotency.m_strKey =
+                stringOrEmpty(jsCmd, "idempotency_key");
+            request.m_publish.m_idempotency.m_strFingerprint =
+                stringOrEmpty(jsCmd, "idempotency_fingerprint");
+            request.m_publish.m_idempotency.m_u64Status = 200;
+            request.m_publish.m_idempotency.m_i64CreatedAtMs =
+                jsCmd.value("idempotency_created_at_ms", int64_t{0});
+            request.m_fence = fence;
+            request.m_auth = {strProjectId, true};
+            const lineage_report_blob::PublishOutcome outcome =
+                lineage_report_blob::planPublish(*m_meta, request);
+            if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kOk) {
+                if (!m_meta->applyBatch(outcome.m_vWrites)) {
+                    return applyStorageFailureResult("报告 PUBLISH 落盘失败");
+                }
+                return applyResult(true, std::string(), std::string(),
+                                   outcome.m_jsReceipt);
+            }
+            if (outcome.m_eStatus == lineage_report_blob::BlobStatus::kReplayExisting ||
+                outcome.m_eStatus ==
+                    lineage_report_blob::BlobStatus::kAlreadyReceived) {
+                return applyResult(true, std::string(), std::string(),
+                                   outcome.m_jsReceipt);
+            }
+            if (outcome.m_eStatus ==
+                lineage_report_blob::BlobStatus::kStorageFailure) {
+                return applyStorageFailureResult(outcome.m_strReason);
+            }
+            const ReportBlobError err = reportBlobErrorFor(outcome.m_eStatus);
+            return applyResult(false, err.m_szCode, outcome.m_strReason, Json::object());
+        } catch (const std::exception &) {
+            return applyResult(false, "invalid_request",
+                               "CV47 report Blob 命令形状非法", Json::object());
+        }
+    }
     if (strOp == cmd::kLineageAdmin) {
         const std::string strIdemTenant = stringOrEmpty(jsCmd, "idempotency_tenant");
         const std::string strIdemKey = stringOrEmpty(jsCmd, "idempotency_key");
@@ -2592,6 +3937,109 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
                           {"created_at_ms", jsCmd.value("now_ms", int64_t{0})},
                           {"tenant", strIdemTenant},
                           {"key", strIdemKey}}));
+        }
+        return applyResult(true, std::string(), std::string(), jsResponse);
+    }
+    if (strOp == cmd::kLineageAtomicOutboxActivateV1) {
+        // cv45 固定激活命令：独立 op + 精确 45 + 必须 atomic_outbox=true。
+        // apply 内不读时钟；marker、幂等回执与（由 applyBatch 追加的）命令版本水位同批落盘。
+        if (u64CommandVersion != cmd::kAtomicOutboxCommandVersion) {
+            return applyResult(false, "invalid_request",
+                               "lineage_atomic_outbox_activate_v1 只接受精确 cv45",
+                               Json::object());
+        }
+        const auto iterEnabled = jsCmd.find("enabled");
+        const auto iterRevision = jsCmd.find("expected_revision");
+        const auto iterAtomic = jsCmd.find("atomic_outbox");
+        if (iterEnabled == jsCmd.end() || !iterEnabled->is_boolean() ||
+            iterRevision == jsCmd.end() || !iterRevision->is_number_unsigned() ||
+            iterAtomic == jsCmd.end() || !iterAtomic->is_boolean() ||
+            !iterAtomic->get<bool>()) {
+            return applyResult(false, "invalid_request",
+                               "lineage_atomic_outbox_activate_v1 字段缺失或 atomic_outbox 非 true",
+                               Json::object());
+        }
+        const bool bEnabled = iterEnabled->get<bool>();
+        const uint64_t u64ExpectedRevision = iterRevision->get<uint64_t>();
+        const std::string strIdemTenant = stringOrEmpty(jsCmd, "idempotency_tenant");
+        const std::string strIdemKey = stringOrEmpty(jsCmd, "idempotency_key");
+        const std::string strIdemFp = stringOrEmpty(jsCmd, "idempotency_fingerprint");
+        // 激活必须在复制状态里自带完整幂等身份：gateway 的 Idempotency-Key 只约束 HTTP
+        // 入口，不能证明本命令到达 apply 时仍可写回执。缺失即拒绝，绝不写 marker+水位。
+        if (strIdemTenant.empty() || strIdemKey.empty() || strIdemFp.empty()) {
+            return applyResult(false, "invalid_request",
+                               "原子 outbox 激活必须携带幂等租户/键/指纹", Json::object());
+        }
+        // 回执必须用共享严格解码器检查：JSON 畸形/字段类型异常/status≠200/response
+        // 形状非法都是 storage_failure，不能退化成"无回执"后重新激活；只有存在且格式
+        // 合法的精确回执才回放原 revision/body。
+        lineage::AtomicOutboxReceipt receipt;
+        std::string strReceiptError;
+        const lineage::AtomicOutboxReceiptStatus eReceipt =
+            lineage::readAtomicOutboxReceipt(*m_meta, strIdemTenant, strIdemKey,
+                                             strIdemFp, u64ExpectedRevision, bEnabled,
+                                             receipt, strReceiptError);
+        if (eReceipt == lineage::AtomicOutboxReceiptStatus::kCorrupt) {
+            return applyStorageFailureResult(strReceiptError);
+        }
+        if (eReceipt == lineage::AtomicOutboxReceiptStatus::kIdentityMismatch) {
+            return applyResult(false, "idempotency_conflict",
+                               "同一幂等键的请求内容不同", Json::object());
+        }
+        if (eReceipt == lineage::AtomicOutboxReceiptStatus::kOk) {
+            lineage::AtomicOutboxGateState gate;
+            std::string strGateError;
+            if (!lineage::readAtomicOutboxGate(*m_meta, gate, strGateError) ||
+                !gate.m_bMarker) {
+                return applyStorageFailureResult(
+                    "原子 outbox 激活回执存在但标记缺失或损坏");
+            }
+            return applyResult(true, std::string(), std::string(), receipt.m_jsResponse);
+        }
+        // kAbsent：真实首次激活。
+        // 激活前必须严格读取当前记录：缺键=revision 0/disabled/marker=false；损坏失败关闭；
+        // marker=true 但水位 <45 自相矛盾（激活与水位本应同批）也失败关闭。
+        lineage::AtomicOutboxGateState gate;
+        std::string strGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, gate, strGateError)) {
+            return applyStorageFailureResult(strGateError);
+        }
+        std::vector<MetaState::RawWrite> vWrites;
+        lineage::FeatureState stateOut;
+        std::string strBuildError;
+        if (!store.buildFeatureWrite(bEnabled, true, u64ExpectedRevision, vWrites, stateOut,
+                                     strBuildError)) {
+            // buildFeatureWrite 已在追加任何写之前完成严格读取与 CAS；失败时读取权威
+            // revision 仅用于确定性响应，不写状态。区分缺键（revision 0）与真实读取/
+            // 损坏失败，后者绝不能伪装成 revision_conflict。
+            lineage::FeatureState current;
+            std::string strCurrentError;
+            const lineage::FeatureReadStatus eCurrent =
+                store.readFeatureStrict(current, strCurrentError);
+            if (eCurrent == lineage::FeatureReadStatus::kCorrupt) {
+                return applyStorageFailureResult(strCurrentError);
+            }
+            return applyResult(false, "lineage_revision_conflict",
+                               "功能开关已被其他请求修改，请刷新后重试",
+                               Json{{"current_revision", current.m_u64Revision}});
+        }
+        const Json jsResponse = {{"enabled", stateOut.m_bEnabled},
+                                 {"revision", stateOut.m_u64Revision},
+                                 {"atomic_outbox", true}};
+        // 回执与 marker 必须同批；身份已在入口校验，因此这里无条件追加。
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfIdempotency(), keyIdempotency(strIdemTenant, strIdemKey),
+            dumpJson({{"status", 200},
+                      {"response", jsResponse},
+                      {"fingerprint", strIdemFp},
+                      {"created_at_ms", jsCmd.value("now_ms", int64_t{0})},
+                      {"tenant", strIdemTenant},
+                      {"key", strIdemKey}})));
+        // 唯一一次合法激活批次：marker/receipt 已就绪后才允许把 pending 抬到 45，
+        // applyBatch 随即将水位与业务键同批持久化。此前的业务拒绝不会推进水位。
+        m_meta->beginApplyCommand(cmd::kAtomicOutboxCommandVersion);
+        if (!m_meta->applyBatch(vWrites)) {
+            return applyStorageFailureResult("原子 outbox 激活落盘失败");
         }
         return applyResult(true, std::string(), std::string(), jsResponse);
     }
@@ -3399,8 +4847,14 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
                                    Json::object());
             }
         }
+        // 同一读快照覆盖登记水位、canonical 图与 selector；本命令的 canonical 边更新与
+        // 投影镜像写入同一个 RocksDB 批次（与分页 EOF 无关）。
+        MetaStateReadSnapshot stateSnapshot = m_meta->beginReadSnapshot();
+        if (!stateSnapshot.valid()) {
+            return applyStorageFailureResult("矛盾处理快照不可用");
+        }
         uint64_t u64Seq = 0;
-        if (!store.readRegistrationSeq(strProjectId, u64Seq)) {
+        if (!store.readRegistrationSeq(stateSnapshot, strProjectId, u64Seq)) {
             return applyStorageFailureResult("登记序号读取失败");
         }
         const uint64_t u64NextSeq = u64Seq + 1;
@@ -3421,7 +4875,30 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         std::map<std::string, std::string> mapEdgePuts;
         const std::string strSelectedSha =
             jsSelected.is_string() ? jsSelected.get<std::string>() : std::string();
-        if (store.scanGraph(strProjectId, vNodesForDecision, vEdgesForDecision)) {
+        // CV46 selector 存在时，冲突决定的 canonical 边闭合必须与 selector/镜像来自同一
+        // 快照，并且严格读取：扫描/解析失败可能在副本间产生不同可见区间，必须在写
+        // RESOLVED/seq/边之前按可重试落盘失败中止。selector 缺失的历史日志保持原有的
+        // best-effort 语义（扫描失败只跳过边闭合，仍写决定记录）。
+        const lineage_projection::LineageProjectionSelectorRead decisionSelector =
+            lineage_projection::readLineageProjectionSelector(stateSnapshot, strProjectId);
+        if (decisionSelector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kMalformedRecord ||
+            decisionSelector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kReadError) {
+            return applyStorageFailureResult(
+                decisionSelector.m_strMessage.empty()
+                    ? "矛盾处理投影选择器损坏，拒绝写入"
+                    : decisionSelector.m_strMessage);
+        }
+        const bool bProjectionStrict =
+            decisionSelector.m_eStatus ==
+            lineage_projection::LineageProjectionStatus::kOk;
+        const bool bDecisionGraphScanned = store.scanGraph(
+            stateSnapshot, strProjectId, vNodesForDecision, vEdgesForDecision);
+        if (!bDecisionGraphScanned && bProjectionStrict) {
+            return applyStorageFailureResult("矛盾处理 canonical 图扫描失败");
+        }
+        if (bDecisionGraphScanned) {
             for (const Json &jsEdge : vEdgesForDecision) {
                 const std::string strSha = jsEdge.value("fact_sha256", "");
                 if (strSha.empty()) {
@@ -3451,13 +4928,24 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
                     strProjectId, jsEdge.value("relation_id", ""))] = dumpJson(jsUpdated);
             }
         }
-        std::vector<std::pair<std::string, std::string>> vDecisionPuts = {
-            {store.conflictKey(strProjectId, strConflictId), dumpJson(jsConflict)},
-            {lineage::LineageStore::seqKey(strProjectId), std::to_string(u64NextSeq)}};
+        std::vector<MetaState::RawWrite> vDecisionWrites;
+        vDecisionWrites.push_back(MetaState::rawPut(
+            metastate_detail::kCfMeta,
+            store.conflictKey(strProjectId, strConflictId), dumpJson(jsConflict)));
+        vDecisionWrites.push_back(MetaState::rawPut(
+            metastate_detail::kCfMeta, lineage::LineageStore::seqKey(strProjectId),
+            std::to_string(u64NextSeq)));
         for (const auto &pairEdge : mapEdgePuts) {
-            vDecisionPuts.emplace_back(pairEdge.first, pairEdge.second);
+            vDecisionWrites.push_back(
+                MetaState::rawPut(metastate_detail::kCfMeta, pairEdge.first, pairEdge.second));
         }
-        if (!m_meta->putGenericBatch(metastate_detail::kCfMeta, vDecisionPuts)) {
+        std::string strMirrorError;
+        if (!lineage_projection::appendLineageProjectionMirrorWrites(
+                stateSnapshot, strProjectId, vDecisionWrites, strMirrorError)) {
+            return applyStorageFailureResult(
+                strMirrorError.empty() ? "矛盾处理投影镜像失败" : strMirrorError);
+        }
+        if (!m_meta->applyBatch(vDecisionWrites)) {
             return applyStorageFailureResult("矛盾处理落盘失败");
         }
         return applyResult(true, std::string(), std::string(), jsConflict);
@@ -3556,6 +5044,20 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         if (strProjectId.empty() || strRebuildId.size() != 32 ||
             (strPhase != "prepare" && strPhase != "process" && strPhase != "finish")) {
             return applyResult(false, "invalid_request", "重建阶段字段非法", Json::object());
+        }
+        // CV46：严格 selector 是永久的复制围栏。selector 存在时旧 cv11 分阶段重建
+        // 在写任何 canonical/staging 之前拒绝；selector 损坏/读失败按可重试落盘失败处理。
+        {
+            std::string strFenceError;
+            const LineageProjectionFenceState eFence =
+                lineageProjectionFenceState(*m_meta, strProjectId, strFenceError);
+            if (eFence == LineageProjectionFenceState::kBlocked) {
+                return applyResult(false, "lineage_projection_upgrade_required",
+                                   strFenceError, Json::object());
+            }
+            if (eFence == LineageProjectionFenceState::kRetryable) {
+                return applyStorageFailureResult(strFenceError);
+            }
         }
         const std::string strGenKey = "lineage/generation/" + encodeSegment(strProjectId);
         const std::string strTaskKey =
@@ -3804,6 +5306,18 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         if (strProjectId.empty() || strRebuildId.size() != 32) {
             return applyResult(false, "invalid_request", "重建命令字段缺失", Json::object());
         }
+        {
+            std::string strFenceError;
+            const LineageProjectionFenceState eFence =
+                lineageProjectionFenceState(*m_meta, strProjectId, strFenceError);
+            if (eFence == LineageProjectionFenceState::kBlocked) {
+                return applyResult(false, "lineage_projection_upgrade_required",
+                                   strFenceError, Json::object());
+            }
+            if (eFence == LineageProjectionFenceState::kRetryable) {
+                return applyStorageFailureResult(strFenceError);
+            }
+        }
         std::vector<Json> vFacts;
         if (!store.listFacts(strProjectId, vFacts)) {
             return applyStorageFailureResult("事实扫描失败");
@@ -3933,9 +5447,13 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             Json jsMarker;
             bool bPresent = false;
             bool bInProgress = false;
+            bool bMarkerReadFailed = false;
             std::string strMarkerError;
             if (!readQuotaReconcileMarker(*m_meta, strProjectId, jsMarker, bPresent,
-                                          bInProgress, strMarkerError)) {
+                                          bInProgress, strMarkerError, &bMarkerReadFailed)) {
+                if (bMarkerReadFailed) {
+                    return applyStorageFailureResult(strMarkerError);
+                }
                 return applyResult(false, "lineage_quota_corrupt", strMarkerError,
                                    Json::object());
             }
@@ -4055,9 +5573,13 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             Json jsMarker;
             bool bPresent = false;
             bool bInProgress = false;
+            bool bMarkerReadFailed = false;
             std::string strMarkerError;
             if (!readQuotaReconcileMarker(*m_meta, strProjectId, jsMarker, bPresent,
-                                          bInProgress, strMarkerError)) {
+                                          bInProgress, strMarkerError, &bMarkerReadFailed)) {
+                if (bMarkerReadFailed) {
+                    return applyStorageFailureResult(strMarkerError);
+                }
                 return applyResult(false, "lineage_quota_corrupt", strMarkerError,
                                    Json::object());
             }
@@ -4159,9 +5681,13 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             Json jsMarker;
             bool bMarkerPresent = false;
             bool bInProgress = false;
+            bool bMarkerReadFailed = false;
             std::string strMarkerError;
             if (!readQuotaReconcileMarker(*m_meta, strProjectId, jsMarker, bMarkerPresent,
-                                          bInProgress, strMarkerError)) {
+                                          bInProgress, strMarkerError, &bMarkerReadFailed)) {
+                if (bMarkerReadFailed) {
+                    return applyStorageFailureResult(strMarkerError);
+                }
                 return applyResult(false, "lineage_quota_corrupt", strMarkerError,
                                    Json::object());
             }
@@ -4437,6 +5963,20 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
             jsInner.erase("now_ms");
             return applyLineageCommandInner(jsInner);
         }        if (strAction == "reclaim_generation") {
+            // CV46：旧 cv24 staging 代回收同属旧 rebuild 族；selector 存在时必须拒绝，
+            // 避免旧回收删除与投影切换无关的键或在已激活项目上制造半代。
+            {
+                std::string strFenceError;
+                const LineageProjectionFenceState eFence =
+                    lineageProjectionFenceState(*m_meta, strProjectId, strFenceError);
+                if (eFence == LineageProjectionFenceState::kBlocked) {
+                    return applyResult(false, "lineage_projection_upgrade_required",
+                                       strFenceError, Json::object());
+                }
+                if (eFence == LineageProjectionFenceState::kRetryable) {
+                    return applyStorageFailureResult(strFenceError);
+                }
+            }
             const auto iterTarget = jsCmd.find("target_generation");
             const auto iterActive = jsCmd.find("expected_active");
             const auto iterBuilding = jsCmd.find("expected_building");
@@ -4586,6 +6126,32 @@ std::string DistributedEngine::applyLineageCommandInner(const Json &jsCmd) {
         }
         return applyResult(false, "invalid_request", "未知血缘维护动作", Json::object());
     }
+    const auto fnApplyCv47Outcome = [](const auto &out) -> std::string {
+        if (out.m_bStorageFailure) {
+            return applyStorageFailureResult(
+                out.m_strMessage.empty() ? "报告 Blob 存储状态更新失败" : out.m_strMessage);
+        }
+        return applyResult(out.m_bOk, out.m_strCode, out.m_strMessage, out.m_jsResponse);
+    };
+    if (strOp == cmd::kLineageReportBlobRetire) {
+        return fnApplyCv47Outcome(
+            lineage_report_retire::applyRetireCommand(*m_meta, jsCmd, u64ApplyIndex));
+    }
+    if (strOp == cmd::kLineageReportBlobRetireComplete) {
+        return fnApplyCv47Outcome(
+            lineage_report_retire::applyRetireCompletionCommand(*m_meta, jsCmd,
+                                                                u64ApplyIndex));
+    }
+    if (strOp == cmd::kLineageReportBlobAdoptScan) {
+        return fnApplyCv47Outcome(
+            lineage_report_adoption::applyAdoptScanCommand(*m_meta, jsCmd,
+                                                           u64ApplyIndex));
+    }
+    if (strOp == cmd::kLineageReportBlobRetireScan) {
+        return fnApplyCv47Outcome(
+            lineage_report_adoption::applyRetireScanCommand(*m_meta, jsCmd,
+                                                            u64ApplyIndex));
+    }
     return applyResult(false, "invalid_request", "未知血缘命令", Json::object());
 }
 
@@ -4647,6 +6213,7 @@ EngineResult DistributedEngine::lineageCapability(const std::string &strProjectI
         }
     }
     return {200, {{"enabled", feature.m_bEnabled},
+                  {"atomic_outbox", feature.m_bAtomicOutbox},
                   {"command_version", 11},
                   {"automatic_registration", true},
                   {"external_import", true},
@@ -4718,16 +6285,76 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
                           strError)) {
         return lineageError(400, "invalid_request", strError);
     }
+    // CV47 Phase A gate：只读严格读取；缺键/disabled 时下面完全走既有 cv11/24 行为。
+    bool bReportBlobGateOk = true;
+    const bool bReportBlobGate = lineage_report_blob::readReportBlobGate(*m_meta,
+                                                                         &bReportBlobGateOk);
+    if (!bReportBlobGateOk) {
+        return lineageError(503, "database_unavailable", "report Blob gate 损坏");
+    }
+    bool bHasFrozenStageBinding = false;
+    lineage_report_blob::StageRetryBinding frozenStageBinding;
+    lineage_report_publish::PublishIdempotency stageIdempotency;
+    if (bReportBlobGate) {
+        if (strIdempotencyKey.empty()) {
+            return lineageError(400, "invalid_request",
+                                "report Blob gate 启用后 trace/impact 必须携带 Idempotency-Key");
+        }
+        // 冻结身份只用原始 scoped Idempotency-Key + 请求指纹；必须在任何 now/watermark
+        // 重算之前完成命中判定，超时重试不得换 blob/query。
+        stageIdempotency.m_strTenant = "lineage_report_blob";
+        stageIdempotency.m_strKey = lineageScopedIdemKey(
+            strProjectId, cmd::kLineageReportBlobStageV1, "stage", strDirection,
+            strIdempotencyKey);
+        stageIdempotency.m_strFingerprint = lineageScopedIdemFingerprint(
+            strProjectId, cmd::kLineageReportBlobStageV1, "stage", strDirection, jsRequest);
+        stageIdempotency.m_u64Status = 200;
+        stageIdempotency.m_i64CreatedAtMs = 0;
+        const lineage_report_blob::StageRetryLookupOutcome retry =
+            lineage_report_blob::lookupStageRetry(*m_meta, strProjectId, stageIdempotency);
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kAlreadyReceived) {
+            EngineResult replay =
+                lineageGetQuery(strProjectId, retry.m_binding.m_strQueryId, 0, "");
+            if (replay.m_nStatus != 200) {
+                return replay;
+            }
+            freezeQueryPostOverlay(replay.m_jsBody);
+            return replay;
+        }
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kAlreadyPurged) {
+            return lineageError(410, "lineage_query_purged", "报告已清理");
+        }
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kConflict) {
+            return lineageError(409, "lineage_stage_conflict", retry.m_strReason);
+        }
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kStageMissing) {
+            // 安全保留原绑定：绝不生成新 blob/query 覆盖缺失 stage。
+            return lineageError(409, "lineage_stage_missing", retry.m_strReason);
+        }
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kStorageFailure) {
+            return lineageError(503, "database_unavailable", retry.m_strReason);
+        }
+        if (retry.m_eStatus == lineage_report_blob::StageRetryLookupStatus::kReady) {
+            bHasFrozenStageBinding = true;
+            frozenStageBinding = retry.m_binding;
+        }
+    }
+    // 单请求一致读：功能开关、登记水位、代次、图与规范事实都必须来自同一个 RocksDB
+    // Snapshot，避免 ensureFreshRead 之后的并发 apply 把各次读取撕裂成不同时点。
+    MetaStateReadSnapshot stateSnapshot = m_meta->beginReadSnapshot();
+    if (!stateSnapshot.valid()) {
+        return lineageError(503, "database_unavailable", "血缘元数据快照不可用");
+    }
     lineage::LineageStore store(*m_meta);
     lineage::FeatureState feature;
-    if (!store.readFeature(feature)) {
+    if (!store.readFeature(stateSnapshot, feature)) {
         return lineageError(503, "database_unavailable", "血缘功能状态读取失败");
     }
     if (!feature.m_bEnabled) {
         return lineageError(409, "lineage_disabled", "血缘功能未启用；历史报告仍可读取");
     }
     uint64_t u64CurrentSeq = 0;
-    if (!store.readRegistrationSeq(strProjectId, u64CurrentSeq)) {
+    if (!store.readRegistrationSeq(stateSnapshot, strProjectId, u64CurrentSeq)) {
         return lineageError(503, "database_unavailable", "登记水位读取失败");
     }
     uint64_t u64AsOf = u64CurrentSeq;
@@ -4747,18 +6374,77 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
                                  {"current_registration_seq", u64CurrentSeq}});
         }
     }
+    if (bHasFrozenStageBinding) {
+        // 重试必须使用 STAGE 冻结的 observed_at/as_of 重算；水位推进不得改变报告身份。
+        u64AsOf = frozenStageBinding.m_u64AsOfRegistrationSeq;
+    }
     const Json jsRoot = jsRequest["root"];
     const std::string strRootNode = lineage::nodeId(strProjectId, jsRoot);
     uint64_t u64ActiveGeneration = 1;
-    if (const auto optGen =
-            readMetaJson(*m_meta, "lineage/generation/" + encodeSegment(strProjectId));
-        optGen.has_value()) {
-        u64ActiveGeneration = optGen->value("active", uint64_t{1});
+    std::string strGenerationValue;
+    const MetaStateReadSnapshot::LookupStatus eGeneration =
+        stateSnapshot.get(metastate_detail::kCfMeta,
+                          "lineage/generation/" + encodeSegment(strProjectId),
+                          strGenerationValue);
+    if (eGeneration == MetaStateReadSnapshot::LookupStatus::kError) {
+        return lineageError(503, "database_unavailable", "血缘代次读取失败");
+    }
+    if (eGeneration == MetaStateReadSnapshot::LookupStatus::kOk) {
+        Json jsGeneration;
+        try {
+            jsGeneration = parseJsonStrict(strGenerationValue, "lineage generation");
+        } catch (const std::exception &) {
+            return lineageError(503, "database_unavailable", "血缘代次读取失败");
+        }
+        if (!jsGeneration.is_object()) {
+            return lineageError(503, "database_unavailable", "血缘代次读取失败");
+        }
+        // 存在的代次记录必须携带正的 active；只有缺键才使用初始化默认代 1。
+        // 用本地 checked 读取，避免 Json::value 在类型不符时抛异常或把 0/负值当成有效代。
+        const auto iterActive = jsGeneration.find("active");
+        uint64_t u64GenerationActive = 0;
+        if (iterActive == jsGeneration.end() ||
+            !readNonNegativeUint(*iterActive, u64GenerationActive) ||
+            u64GenerationActive == 0) {
+            return lineageError(503, "database_unavailable", "血缘代次读取失败");
+        }
+        u64ActiveGeneration = u64GenerationActive;
+    }
+    // CV46：selector、登记水位与投影行必须来自同一个快照。selector 缺失走 canonical
+    // 历史路径；selector 存在但 active projection=0 仍读 canonical（首迁移未切换）；
+    // 已切换则只读 active 投影代。损坏 selector 失败关闭且可重试。
+    std::uint64_t u64CanonicalVisibleGeneration = u64ActiveGeneration;
+    std::uint64_t u64ProjectionGeneration = 0;
+    {
+        const lineage_projection::LineageProjectionSelectorRead projectionSelector =
+            lineage_projection::readLineageProjectionSelector(stateSnapshot, strProjectId);
+        if (projectionSelector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kMalformedRecord ||
+            projectionSelector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kReadError) {
+            return lineageError(503, "database_unavailable",
+                                projectionSelector.m_strMessage.empty()
+                                    ? "投影选择器损坏，查询失败关闭"
+                                    : projectionSelector.m_strMessage);
+        }
+        if (projectionSelector.m_eStatus ==
+            lineage_projection::LineageProjectionStatus::kOk) {
+            u64CanonicalVisibleGeneration =
+                projectionSelector.m_selector.m_u64CanonicalVisibleGeneration;
+            u64ProjectionGeneration =
+                projectionSelector.m_selector.m_u64ActiveProjectionGeneration;
+        }
     }
     std::vector<Json> vNodes;
     std::vector<Json> vEdges;
     const auto tpScanStart = std::chrono::steady_clock::now();
-    if (!store.scanGraph(strProjectId, vNodes, vEdges)) {
+    if (u64ProjectionGeneration != 0) {
+        if (!scanLineageProjectionRows(stateSnapshot, strProjectId, u64ProjectionGeneration,
+                                       vNodes, vEdges, strError)) {
+            return lineageError(503, "database_unavailable",
+                                strError.empty() ? "血缘投影读取失败" : strError);
+        }
+    } else if (!store.scanGraph(stateSnapshot, strProjectId, vNodes, vEdges)) {
         return lineageError(503, "database_unavailable", "血缘图读取失败");
     }
     // 查询预算：扫描边数与单调时钟；超限时明确拒绝，不裁剪成看似完整的报告。
@@ -4777,7 +6463,7 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
         if (jsNode.value("first_seq", uint64_t{0}) > u64AsOf) {
             continue;
         }
-        if (jsNode.value("generation", uint64_t{1}) != u64ActiveGeneration) {
+        if (jsNode.value("generation", uint64_t{1}) != u64CanonicalVisibleGeneration) {
             continue;
         }
         lineage::StoredNode node;
@@ -4806,7 +6492,7 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
         if (u64EdgeFrom > u64AsOf) {
             continue;
         }
-        if (jsEdge.value("generation", uint64_t{1}) != u64ActiveGeneration) {
+        if (jsEdge.value("generation", uint64_t{1}) != u64CanonicalVisibleGeneration) {
             continue;
         }
         // 有效区间：[valid_from, valid_to)；决策关闭的边在关闭水位起不可见。
@@ -4855,72 +6541,73 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
         std::map<std::string, Json> mapCanonicalDerived;
         std::set<std::string> setCanonicalConflict;
         std::vector<Json> vFacts;
-        if (store.listFacts(strProjectId, vFacts)) {
-            for (const Json &jsFact : vFacts) {
-                if (jsFact.value("first_seq", uint64_t{0}) > u64AsOf) {
+        if (!store.listFacts(stateSnapshot, strProjectId, vFacts)) {
+            return lineageError(503, "database_unavailable", "血缘事实读取失败");
+        }
+        for (const Json &jsFact : vFacts) {
+            if (jsFact.value("first_seq", uint64_t{0}) > u64AsOf) {
+                continue;
+            }
+            for (const Json &jsGap : jsFact.value("gaps", Json::array())) {
+                if (jsGap.is_object()) {
+                    snapshot.m_vGaps.push_back(jsGap);
+                }
+            }
+            if (jsFact.value("record_type", "") != "platform_conversion") {
+                continue;
+            }
+            const auto iterSubject = jsFact.find("subject");
+            PinnedRef subject;
+            if (iterSubject == jsFact.end() ||
+                !readTypedPinnedRef(*iterSubject, "package", subject)) {
+                continue;
+            }
+            const std::string strFactSha = jsFact.value("record_sha256", "");
+            if (!isLowerHexText(strFactSha, 64)) {
+                continue;
+            }
+            const auto iterLinks = jsFact.find("links");
+            if (iterLinks == jsFact.end() || !iterLinks->is_array()) {
+                continue;
+            }
+            for (const Json &jsLink : *iterLinks) {
+                if (!jsLink.is_object() ||
+                    jsLink.value("type", "") != "materialized_in" ||
+                    jsLink.value("scope", "") != "RECORD") {
                     continue;
                 }
-                for (const Json &jsGap : jsFact.value("gaps", Json::array())) {
-                    if (jsGap.is_object()) {
-                        snapshot.m_vGaps.push_back(jsGap);
-                    }
-                }
-                if (jsFact.value("record_type", "") != "platform_conversion") {
+                const auto iterFrom = jsLink.find("from");
+                const auto iterTo = jsLink.find("to");
+                if (iterFrom == jsLink.end() || iterTo == jsLink.end() ||
+                    !iterFrom->is_object()) {
                     continue;
                 }
-                const auto iterSubject = jsFact.find("subject");
-                PinnedRef subject;
-                if (iterSubject == jsFact.end() ||
-                    !readTypedPinnedRef(*iterSubject, "package", subject)) {
+                PinnedRef derived;
+                PinnedRef materializedPackage;
+                const auto iterEpisodeIndex = iterFrom->find("episode_index");
+                uint64_t u64EpisodeIndex = 0;
+                if (!readTypedPinnedRef(*iterFrom, "derived_episode", derived) ||
+                    !readTypedPinnedRef(*iterTo, "package", materializedPackage) ||
+                    iterEpisodeIndex == iterFrom->end() ||
+                    !readNonNegativeUint(*iterEpisodeIndex, u64EpisodeIndex) ||
+                    !samePinnedRef(derived, subject) ||
+                    !samePinnedRef(materializedPackage, subject)) {
                     continue;
                 }
-                const std::string strFactSha = jsFact.value("record_sha256", "");
-                if (!isLowerHexText(strFactSha, 64)) {
+                const std::string strRelationId = lineage::relationId(
+                    strProjectId, *iterFrom, *iterTo, "materialized_in", "RECORD",
+                    strFactSha);
+                if (!setActiveMaterialized.contains(strRelationId)) {
                     continue;
                 }
-                const auto iterLinks = jsFact.find("links");
-                if (iterLinks == jsFact.end() || !iterLinks->is_array()) {
-                    continue;
-                }
-                for (const Json &jsLink : *iterLinks) {
-                    if (!jsLink.is_object() ||
-                        jsLink.value("type", "") != "materialized_in" ||
-                        jsLink.value("scope", "") != "RECORD") {
-                        continue;
-                    }
-                    const auto iterFrom = jsLink.find("from");
-                    const auto iterTo = jsLink.find("to");
-                    if (iterFrom == jsLink.end() || iterTo == jsLink.end() ||
-                        !iterFrom->is_object()) {
-                        continue;
-                    }
-                    PinnedRef derived;
-                    PinnedRef materializedPackage;
-                    const auto iterEpisodeIndex = iterFrom->find("episode_index");
-                    uint64_t u64EpisodeIndex = 0;
-                    if (!readTypedPinnedRef(*iterFrom, "derived_episode", derived) ||
-                        !readTypedPinnedRef(*iterTo, "package", materializedPackage) ||
-                        iterEpisodeIndex == iterFrom->end() ||
-                        !readNonNegativeUint(*iterEpisodeIndex, u64EpisodeIndex) ||
-                        !samePinnedRef(derived, subject) ||
-                        !samePinnedRef(materializedPackage, subject)) {
-                        continue;
-                    }
-                    const std::string strRelationId = lineage::relationId(
-                        strProjectId, *iterFrom, *iterTo, "materialized_in", "RECORD",
-                        strFactSha);
-                    if (!setActiveMaterialized.contains(strRelationId)) {
-                        continue;
-                    }
-                    const std::string strDerivedNode = lineage::nodeId(strProjectId, *iterFrom);
-                    const auto iterCanonical = mapCanonicalDerived.find(strDerivedNode);
-                    if (iterCanonical == mapCanonicalDerived.end()) {
-                        mapCanonicalDerived.emplace(strDerivedNode, *iterFrom);
-                    } else if (canonicalJson(iterCanonical->second) != canonicalJson(*iterFrom)) {
-                        // 同一 node_id（entityIdentity 不含 derived digest）出现冲突 pin：
-                        // 不选中任何一个，避免把错误摘要提升为 KNOWN。
-                        setCanonicalConflict.insert(strDerivedNode);
-                    }
+                const std::string strDerivedNode = lineage::nodeId(strProjectId, *iterFrom);
+                const auto iterCanonical = mapCanonicalDerived.find(strDerivedNode);
+                if (iterCanonical == mapCanonicalDerived.end()) {
+                    mapCanonicalDerived.emplace(strDerivedNode, *iterFrom);
+                } else if (canonicalJson(iterCanonical->second) != canonicalJson(*iterFrom)) {
+                    // 同一 node_id（entityIdentity 不含 derived digest）出现冲突 pin：
+                    // 不选中任何一个，避免把错误摘要提升为 KNOWN。
+                    setCanonicalConflict.insert(strDerivedNode);
                 }
             }
         }
@@ -4948,6 +6635,9 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
             node.m_strState = "KNOWN";
         }
     }
+    // 数据读取结束：在任何配额校正提交、报告 Blob 写入或发布提案之前显式释放一致读句柄。
+    // 配额预检与可用性 overlay 仍按各自契约读实时状态，不进入本快照。
+    stateSnapshot = MetaStateReadSnapshot();
     lineage::QueryRequest request;
     request.m_strProjectId = strProjectId;
     request.m_jsRoot = jsRoot;
@@ -4986,7 +6676,8 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
                                 {{"limit", kMaxReportsPerProject}});
         }
     }
-    const std::string strObservedAt = nowRfc3339();
+    const std::string strObservedAt =
+        bHasFrozenStageBinding ? frozenStageBinding.m_strObservedAt : nowRfc3339();
     Json jsPurposes = Json::array();
     for (const std::string &strPurpose : vPurposes) {
         jsPurposes.push_back(strPurpose);
@@ -4997,20 +6688,282 @@ EngineResult DistributedEngine::lineageQuery(const std::string &strProjectId,
         return lineageError(422, "lineage_byte_limit", "报告超过字节预算",
                             {{"max_report_bytes", kMaxReportBytes}});
     }
-    const std::string strQueryId = sha256Hex(canonicalJson(jsReport)).substr(0, 32);
+    std::string strQueryId = sha256Hex(canonicalJson(jsReport)).substr(0, 32);
+    if (bHasFrozenStageBinding && strQueryId != frozenStageBinding.m_strQueryId) {
+        return lineageError(409, "lineage_stage_conflict",
+                            "冻结 observed_at/as_of 重算得到不同 query_id");
+    }
     jsReport["query_id"] = strQueryId;
+    // 最终字节（含 query_id）才是 Blob/STAGE/hash/RPC 的实际输入。gate 启用时必须在这里
+    // 再校验一次 16MiB；legacy 保持原有的 query_id 之前检查与命令行为不变。
+    const std::string strReportBytes = dumpJson(jsReport);
+    if (bReportBlobGate && strReportBytes.size() > kMaxReportBytes) {
+        return lineageError(422, "lineage_byte_limit", "报告超过字节预算",
+                            {{"max_report_bytes", kMaxReportBytes}});
+    }
     // 报告正文走 Blob（§9.3/§13.1）：命令只带头部与引用，避免大正文进入 Raft。
     const std::string strReportSha = sha256Hex(canonicalJson(jsReport));
-    const std::string strReportBlobId = randomId();
-    const std::string strReportBytes = dumpJson(jsReport);
-    const EngineResult storedBlob =
-        writeObjectChunks(strProjectId, strReportBlobId, strReportSha, strReportBytes);
-    if (storedBlob.m_nStatus != 200) {
-        return storedBlob;
+    std::string strReportBlobId;
+    if (bHasFrozenStageBinding) {
+        std::string strFrozenReason;
+        if (!lineage_report_blob::verifyFrozenReportMatch(frozenStageBinding, strReportBytes,
+                                                           &strFrozenReason)) {
+            // 新旧字节不一致：安全保留旧 stage/hold，绝不换 blob 覆盖。
+            return lineageError(409, "lineage_stage_conflict", strFrozenReason);
+        }
+        strReportBlobId = frozenStageBinding.m_strBlobId;
+    } else {
+        // gate 缺席时保持历史随机 blob id 与 cv11/24 行为逐字节不变；只有 Phase A 启用后
+        // 才使用确定性 blob id 支持冻结重试。
+        strReportBlobId = bReportBlobGate
+                              ? lineage_report_blob::deriveBlobId(strProjectId, strQueryId,
+                                                                  strReportSha)
+                              : randomId();
     }
     Json jsHeader = jsReport;
     for (const char *pszCollection : {"nodes", "edges", "gaps", "impacts"}) {
         jsHeader.erase(pszCollection);
+    }
+    if (bReportBlobGate) {
+        if (m_placement == nullptr) {
+            return lineageError(503, "database_unavailable", "Placement 未就绪");
+        }
+        Json jsPlacement = placementState();
+        const std::string strPlacementState = jsPlacement.value("state", "IDLE");
+        if (isReportBlobPausedPlacementState(strPlacementState)) {
+            return lineageError(503, "reservation_stale", "Placement 写暂停");
+        }
+        const uint64_t u64PlacementEpoch = jsPlacement.value("epoch", uint64_t{0});
+        const uint32_t u32Pg = m_placement->pgForObject(strReportBlobId);
+        const std::vector<std::string> vFrozenTargets =
+            m_placement->groupForPg(u32Pg).m_vReplicaNodes;
+        if (vFrozenTargets.empty()) {
+            return lineageError(503, "database_unavailable", "Placement 目标集为空");
+        }
+        const std::string strChunkId = sha256Hex(strReportBytes);
+        Json jsStage = {{"project_id", strProjectId},
+                        {"query_id", strQueryId},
+                        {"report_sha256", strReportSha},
+                        {"blob_id", strReportBlobId},
+                        {"size_bytes", static_cast<uint64_t>(strReportBytes.size())},
+                        {"stage_generation",
+                         bHasFrozenStageBinding ? frozenStageBinding.m_u64StageGeneration
+                                                : uint64_t{0}},
+                        {"observed_at", strObservedAt},
+                        {"as_of_registration_seq", u64AsOf},
+                        {"chunk_id", strChunkId},
+                        {"chunk_length", static_cast<uint64_t>(strReportBytes.size())},
+                        {"target_replicas", vFrozenTargets},
+                        {"placement_epoch", u64PlacementEpoch},
+                        {"placement_state", strPlacementState},
+                        {"pg_id", static_cast<uint64_t>(u32Pg)},
+                        {"idempotency_tenant", stageIdempotency.m_strTenant},
+                        {"idempotency_key", stageIdempotency.m_strKey},
+                        {"idempotency_fingerprint", stageIdempotency.m_strFingerprint}};
+        const EngineResult staged = translateLineageCommit(
+            commitLineage(cmd::encodeLineageReportBlobStage(jsStage), optAuth.value()),
+            "报告 STAGE");
+        if (staged.m_nStatus != 200) {
+            return staged;
+        }
+        if (stringOrEmpty(staged.m_jsBody, "query_id") != strQueryId ||
+            stringOrEmpty(staged.m_jsBody, "report_sha256") != strReportSha ||
+            stringOrEmpty(staged.m_jsBody, "blob_id") != strReportBlobId) {
+            return lineageError(409, "lineage_stage_conflict", "STAGE 回执身份不符");
+        }
+        if (!staged.m_jsBody.contains("chunk_id")) {
+            // 竞争窗口内已有可见同摘要报告：不复活、不换 blob，直接返回既有报告。
+            EngineResult replayPage = lineageGetQuery(strProjectId, strQueryId, 0, "");
+            if (replayPage.m_nStatus != 200) {
+                return replayPage;
+            }
+            freezeQueryPostOverlay(replayPage.m_jsBody);
+            return replayPage;
+        }
+        const std::string strStagedChunkId = stringOrEmpty(staged.m_jsBody, "chunk_id");
+        const uint64_t u64ChunkLength = staged.m_jsBody.value("chunk_length", uint64_t{0});
+        const uint64_t u64ChunkGeneration =
+            staged.m_jsBody.value("chunk_generation", uint64_t{0});
+        if (strStagedChunkId != strChunkId ||
+            u64ChunkLength != static_cast<uint64_t>(strReportBytes.size()) ||
+            u64ChunkGeneration == 0) {
+            return lineageError(409, "lineage_stage_conflict", "STAGE 块身份不符");
+        }
+        ReportBlobStageWriteRequest replicaRequest;
+        replicaRequest.m_strProjectId = strProjectId;
+        replicaRequest.m_strQueryId = strQueryId;
+        replicaRequest.m_strBlobId = strReportBlobId;
+        replicaRequest.m_u64StageGeneration =
+            staged.m_jsBody.value("stage_generation", uint64_t{0});
+        replicaRequest.m_strChunkId = strChunkId;
+        replicaRequest.m_u64Generation = u64ChunkGeneration;
+        replicaRequest.m_strRequestId =
+            sha256Hex("lineage-report-blob-stage\x1f" + replicaRequest.m_strProjectId +
+                      "\x1f" + replicaRequest.m_strBlobId + "\x1f" +
+                      replicaRequest.m_strChunkId + "\x1f" +
+                      std::to_string(replicaRequest.m_u64Generation))
+                .substr(0, 32);
+        replicaRequest.m_u64Length = u64ChunkLength;
+        replicaRequest.m_strData = strReportBytes;
+        replicaRequest.m_u64PlacementEpoch = u64PlacementEpoch;
+        replicaRequest.m_strPlacementState = strPlacementState;
+        replicaRequest.m_vFrozenTargets = vFrozenTargets;
+        std::vector<std::string> vDurableReplicas;
+        std::vector<lineage_report_blob::ReplicaProof> vReplicaProofs;
+        bool bReusedCommittedChunk = false;
+        // 已登记的 stage 可能在上次 attempt 已提交精确 chunk record（仅缺 PUBLISH）。
+        // 重试直接复用该权威 receipt，不再对副本做未跟踪的写入；proof 位只能是 reused
+        // （全部 fresh=false），Phase B 不得据此提升 gc eligibility。
+        try {
+            const std::optional<ChunkRecord> optCommitted = m_meta->getChunk(strChunkId);
+            if (optCommitted.has_value()) {
+                const ChunkRecord &committed = *optCommitted;
+                bool bSubset = true;
+                for (const std::string &strReplica : committed.m_vReplicaNodes) {
+                    if (std::find(vFrozenTargets.begin(), vFrozenTargets.end(),
+                                  strReplica) == vFrozenTargets.end()) {
+                        bSubset = false;
+                        break;
+                    }
+                }
+                const std::size_t nQuorum = std::min<std::size_t>(
+                    static_cast<std::size_t>(kMinDurableReplicas), vFrozenTargets.size());
+                if (committed.m_strChunkId == strChunkId &&
+                    committed.m_u64Length == u64ChunkLength &&
+                    committed.m_strSha256 == strChunkId &&
+                    committed.m_u64Generation == u64ChunkGeneration &&
+                    committed.m_eState == ChunkState::kCommitted && bSubset &&
+                    committed.m_vReplicaNodes.size() >= nQuorum) {
+                    vDurableReplicas = committed.m_vReplicaNodes;
+                    std::sort(vDurableReplicas.begin(), vDurableReplicas.end());
+                    for (const std::string &strReplica : vDurableReplicas) {
+                        lineage_report_blob::ReplicaProof proof;
+                        proof.m_strNodeId = strReplica;
+                        proof.m_strChunkId = strChunkId;
+                        proof.m_u64Generation = u64ChunkGeneration;
+                        proof.m_u64Length = u64ChunkLength;
+                        proof.m_bDurable = true;
+                        proof.m_bBytesVerified = true;
+                        vReplicaProofs.push_back(std::move(proof));
+                    }
+                    bReusedCommittedChunk = true;
+                }
+            }
+        } catch (const std::exception &) {
+            // 读取失败不伪造 receipt：继续走正常副本写入/冲突路径。
+        }
+        if (!bReusedCommittedChunk) {
+            std::string strReplicaReason;
+            ReportBlobStageWriteStatus eReplicaStatus =
+                ReportBlobStageWriteStatus::kUnavailable;
+            if (!lineageWriteReportBlobStageReplicas(replicaRequest, vDurableReplicas,
+                                                     vReplicaProofs, strReplicaReason,
+                                                     eReplicaStatus)) {
+                if (eReplicaStatus == ReportBlobStageWriteStatus::kInsufficientStorage) {
+                    return lineageError(507, "insufficient_storage", strReplicaReason);
+                }
+                if (eReplicaStatus == ReportBlobStageWriteStatus::kConflict) {
+                    return lineageError(409, "lineage_stage_conflict", strReplicaReason);
+                }
+                if (strReplicaReason == "placement_write_paused" ||
+                    strReplicaReason == "placement_epoch_changed") {
+                    return lineageError(503, "reservation_stale", strReplicaReason);
+                }
+                return lineageError(503, "database_unavailable", strReplicaReason);
+            }
+        }
+        const std::string strPublishKey = lineageScopedIdemKey(
+            strProjectId, cmd::kLineageReportBlobPublishV1, "publish", strDirection,
+            strIdempotencyKey);
+        const std::string strPublishFingerprint = lineageScopedIdemFingerprint(
+            strProjectId, cmd::kLineageReportBlobPublishV1, "publish", strDirection, jsRequest);
+        Json jsReplicaProofs = Json::array();
+        for (const lineage_report_blob::ReplicaProof &proof : vReplicaProofs) {
+            jsReplicaProofs.push_back(
+                {{"node_id", proof.m_strNodeId},
+                 {"chunk_id", proof.m_strChunkId},
+                 {"generation", proof.m_u64Generation},
+                 {"length", proof.m_u64Length},
+                 {"durable", proof.m_bDurable},
+                 {"fresh_creation_proven", proof.m_bFreshCreationProven},
+                 {"observed_under_physical_lock", proof.m_bObservedUnderPhysicalLock},
+                 {"no_existing_file_or_tag_before_create",
+                  proof.m_bNoExistingFileOrTagBeforeCreate},
+                 {"fresh_create", proof.m_bFreshCreate},
+                 {"bytes_verified", proof.m_bBytesVerified}});
+        }
+        Json jsChunkCommit = {
+            {"project_id", strProjectId},
+            {"blob_id", strReportBlobId},
+            {"chunk_id", strChunkId},
+            {"chunk_length", u64ChunkLength},
+            {"chunk_generation", u64ChunkGeneration},
+            {"target_replicas", vFrozenTargets},
+            {"placement_epoch", u64PlacementEpoch},
+            {"placement_state", strPlacementState},
+            {"pg_id", static_cast<uint64_t>(u32Pg)},
+            {"created_at_ms", epochMsNow()},
+            {"durable_replicas", vDurableReplicas},
+            {"replica_proofs", jsReplicaProofs}};
+        const EngineResult chunkCommitted = translateLineageCommit(
+            commitLineage(cmd::encodeLineageReportBlobChunkCommit(jsChunkCommit),
+                          optAuth.value()),
+            "报告 chunk 登记");
+        if (chunkCommitted.m_nStatus != 200) {
+            return chunkCommitted;
+        }
+        // chunk-commit 的重放返回既有权威副本集；PUBLISH 的 file evidence 必须与该记录
+        // 完全一致，不能拿本次新探测到的更大集合覆盖。
+        std::vector<std::string> vPublishReplicas = vDurableReplicas;
+        if (chunkCommitted.m_jsBody.contains("durable_replicas")) {
+            std::string strCommittedError;
+            if (!readReportBlobStringArray(
+                    chunkCommitted.m_jsBody, "durable_replicas",
+                    lineage_report_ownership::kMaxReplicasPerBlock,
+                    lineage_report_ownership::kMaxReplicaIdBytes, vPublishReplicas,
+                    strCommittedError)) {
+                return lineageError(409, "lineage_stage_conflict", strCommittedError);
+            }
+        }
+        Json jsPublish = {
+            {"project_id", strProjectId},
+            {"query_id", strQueryId},
+            {"report_sha256", strReportSha},
+            {"blob_id", strReportBlobId},
+            {"size_bytes", static_cast<uint64_t>(strReportBytes.size())},
+            {"stage_generation", replicaRequest.m_u64StageGeneration},
+            {"chunk_id", strChunkId},
+            {"chunk_length", u64ChunkLength},
+            {"chunk_generation", u64ChunkGeneration},
+            {"target_replicas", vFrozenTargets},
+            {"placement_epoch", u64PlacementEpoch},
+            {"placement_state", strPlacementState},
+            {"pg_id", static_cast<uint64_t>(u32Pg)},
+            {"observed_at", strObservedAt},
+            {"header", jsHeader},
+            {"created_at_ms", epochMsNow()},
+            {"durable_replicas", vPublishReplicas},
+            {"idempotency_tenant", "lineage_report_blob"},
+            {"idempotency_key", strPublishKey},
+            {"idempotency_fingerprint", strPublishFingerprint}};
+        const EngineResult published = translateLineageCommit(
+            commitLineage(cmd::encodeLineageReportBlobPublish(jsPublish), optAuth.value()),
+            "报告发布");
+        if (published.m_nStatus != 200) {
+            return published;
+        }
+        Json jsPage;
+        if (!buildPage(jsReport, strReportSha, kDefaultQueryLimit, std::string(), jsPage,
+                       strError)) {
+            return lineageError(500, "invalid_request", "报告分页失败");
+        }
+        freezeQueryPostOverlay(jsPage);
+        return {200, jsPage};
+    }
+    const EngineResult storedBlob =
+        writeObjectChunks(strProjectId, strReportBlobId, strReportSha, strReportBytes);
+    if (storedBlob.m_nStatus != 200) {
+        return storedBlob;
     }
     const EngineResult published = translateLineageCommit(
         commitLineage(cmd::encodeLineageQueryPublishBlob(strProjectId, strQueryId,
@@ -5260,6 +7213,33 @@ EngineResult DistributedEngine::lineagePurgeQuery(const std::string &strProjectI
             : static_cast<uint64_t>(jsRequest["expected_revision"].get<int64_t>());
     const std::string strReason = jsRequest["reason"].get<std::string>();
     const std::string strPurgedAt = nowRfc3339();
+    bool bReportBlobGateOk = true;
+    const bool bReportBlobGate = lineage_report_blob::readReportBlobGate(*m_meta,
+                                                                         &bReportBlobGateOk);
+    if (!bReportBlobGateOk) {
+        return lineageError(503, "database_unavailable", "report Blob gate 损坏");
+    }
+    if (bReportBlobGate) {
+        // CV47 逻辑 PURGE：墓碑、reports-1、typed owner PURGED 同批；不物理删除。
+        const std::string strScopedIdemKey = lineageScopedIdemKey(
+            strProjectId, cmd::kLineageReportBlobPurgeV1, "purge", strQueryId,
+            strIdempotencyKey);
+        const std::string strFingerprint = lineageScopedIdemFingerprint(
+            strProjectId, cmd::kLineageReportBlobPurgeV1, "purge", strQueryId, jsRequest);
+        Json jsPurge = {
+            {"project_id", strProjectId},
+            {"query_id", strQueryId},
+            {"expected_revision", u64ExpectedRevision},
+            {"purged_at", strPurgedAt},
+            {"reason", strReason},
+            {"idempotency_tenant", "lineage_report_blob"},
+            {"idempotency_key", strScopedIdemKey},
+            {"idempotency_fingerprint", strFingerprint},
+            {"idempotency_created_at_ms", epochMsNow()}};
+        return translateLineageCommit(
+            commitLineage(cmd::encodeLineageReportBlobPurge(jsPurge), optAuth.value()),
+            "血缘报告逻辑清理");
+    }
     // 幂等键按项目+报告派生：调用方 key 可能是每次请求复用的裸串，不能让不同报告
     // 命中同一条 cv24 回执（那会把另一份报告静默当成已清理）。
     const std::string strScopedIdemKey =
@@ -6018,6 +7998,15 @@ EngineResult DistributedEngine::lineageSetFeature(const std::string &strUserId,
            jsRequest["expected_revision"].get<int64_t>() >= 0))) {
         return lineageError(400, "invalid_request", "feature_write 字段非法");
     }
+    // cv45：atomic_outbox 可选；缺省/false 走旧 lineage_admin CAS，显式 true 才进入
+    // 固定激活命令。false 只表达"本次不激活"，绝不用于清除既有单调标记。
+    bool bAtomicOutboxRequest = false;
+    if (jsRequest.contains("atomic_outbox")) {
+        if (!jsRequest["atomic_outbox"].is_boolean()) {
+            return lineageError(400, "invalid_request", "feature_write.atomic_outbox 必须是布尔");
+        }
+        bAtomicOutboxRequest = jsRequest["atomic_outbox"].get<bool>();
+    }
     const bool bEnabled = jsRequest["enabled"].get<bool>();
     const uint64_t u64Expected = jsRequest["expected_revision"].is_number_unsigned()
                                      ? jsRequest["expected_revision"].get<uint64_t>()
@@ -6031,6 +8020,99 @@ EngineResult DistributedEngine::lineageSetFeature(const std::string &strUserId,
         std::string(), cmd::kLineageAdmin, "set_feature", "feature", strIdempotencyKey);
     const std::string strFingerprint = lineageScopedIdemFingerprint(
         std::string(), cmd::kLineageAdmin, "set_feature", "feature", jsRequest);
+    if (bAtomicOutboxRequest) {
+        if (strIdempotencyKey.empty()) {
+            return lineageError(400, "invalid_request",
+                                "原子 outbox 激活必须携带 Idempotency-Key");
+        }
+        // 已激活后的精确重放优先使用严格持久化 marker + 已授权回执，不重复依赖 fresh
+        // probes。marker=false 时仍必须走首次激活的同步探测；marker=true 但没有精确回执
+        // （新的 CAS 请求）仍要求 fresh probes，成员不可用即返回 503，不写任何状态。
+        lineage::AtomicOutboxGateState persistedGate;
+        std::string strPersistedGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, persistedGate, strPersistedGateError)) {
+            return lineageError(503, "database_unavailable", strPersistedGateError);
+        }
+        if (persistedGate.m_bMarker) {
+            lineage::AtomicOutboxReceipt receipt;
+            std::string strReceiptError;
+            const lineage::AtomicOutboxReceiptStatus eReceipt =
+                lineage::readAtomicOutboxReceipt(*m_meta, "admin", strScopedKey,
+                                                 strFingerprint, u64Expected,
+                                                 bEnabled, receipt, strReceiptError);
+            if (eReceipt == lineage::AtomicOutboxReceiptStatus::kOk) {
+                return {200, receipt.m_jsResponse};
+            }
+            if (eReceipt == lineage::AtomicOutboxReceiptStatus::kCorrupt) {
+                return lineageError(503, "database_unavailable", strReceiptError);
+            }
+            if (eReceipt == lineage::AtomicOutboxReceiptStatus::kIdentityMismatch) {
+                return lineageError(409, "idempotency_conflict",
+                                    "同一幂等键的请求内容不同");
+            }
+            // kAbsent：已激活后的新 CAS 请求，继续 fresh probes。
+        }
+        // 首次激活（或已激活后的新 CAS 请求）不能依赖周期性 peer 版本缓存：在提交前对
+        // 当前已提交 voter+learner 逐一做一次同步 Membership 能力探测，拒绝
+        // unknown/low/no current context。该成员集合与 AppendIdentity 的 conf_index
+        // 一并固化进命令，供最终追加围栏复核。
+        if (m_raft == nullptr) {
+            return lineageError(503, "cluster_version_too_old",
+                                "原子 outbox 激活需要当前 Raft 身份");
+        }
+        const RaftNode::LineageAppendContext ctxAppend = m_raft->lineageAppendContext();
+        if (!ctxAppend.m_bIsLeader || ctxAppend.m_bSnapshotInstallPending ||
+            ctxAppend.m_u64ConfPendingIndex != 0 ||
+            !ctxAppend.m_confCommitted.m_bSeeded ||
+            ctxAppend.m_confCommitted.m_u64ConfIndex !=
+                ctxAppend.m_confCommitted.m_u64CommittedIndex ||
+            (ctxAppend.m_bHaveActiveConf &&
+             ctxAppend.m_u64ActiveConfIndex !=
+                 ctxAppend.m_confCommitted.m_u64CommittedIndex) ||
+            ctxAppend.m_u64Term == 0) {
+            return lineageError(503, "cluster_version_too_old",
+                                "原子 outbox 激活需要当前已提交成员配置且无在途变更");
+        }
+        std::vector<std::string> vMembers = ctxAppend.m_confCommitted.m_vVoters;
+        vMembers.insert(vMembers.end(), ctxAppend.m_confCommitted.m_vLearners.begin(),
+                        ctxAppend.m_confCommitted.m_vLearners.end());
+        if (std::find(vMembers.begin(), vMembers.end(), m_config.m_strNodeId) ==
+            vMembers.end()) {
+            return lineageError(503, "cluster_version_too_old",
+                                "本节点不在当前已提交成员配置内");
+        }
+        if (vMembers.size() > 1 && m_upRpcTransport == nullptr) {
+            return lineageError(503, "cluster_version_too_old",
+                                "原子 outbox 激活无法探测其他成员当前能力");
+        }
+        for (const std::string &strMember : vMembers) {
+            if (strMember == m_config.m_strNodeId) {
+                if (onCommandVersion() < cmd::kAtomicOutboxCommandVersion) {
+                    return lineageError(503, "cluster_version_too_old",
+                                        "本节点当前二进制不支持 cv45");
+                }
+                continue;
+            }
+            const std::optional<uint64_t> optVersion =
+                m_upRpcTransport->membershipCommandVersion(strMember);
+            if (!optVersion.has_value() ||
+                *optVersion < cmd::kAtomicOutboxCommandVersion) {
+                return lineageError(
+                    503, "cluster_version_too_old",
+                    "原子 outbox 激活要求全部已提交 voter+learner 当前明确支持 cv45");
+            }
+        }
+        // 独立 op + 固定 cv45：旧二进制在重放时先因版本上限 fail-stop；apply 只接受
+        // 此 op 的精确 45，且必须带 atomic_outbox=true。命令正文保持确定性，时间由入口固化。
+        return translateLineageCommit(
+            commitLineage(
+                cmd::encodeLineageAtomicOutboxActivate(
+                    bEnabled, u64Expected, strUpdatedAt, i64NowMs, ctxAppend.m_u64Term,
+                    ctxAppend.m_u64LeaderEpoch, ctxAppend.m_confCommitted.m_u64ConfIndex,
+                    "admin", strScopedKey, strFingerprint),
+                optAuth.value()),
+            "血缘原子 outbox 激活");
+    }
     return translateLineageCommit(
         commitLineage(
             cmd::encodeLineageAdmin(bEnabled, u64Expected, strUpdatedAt, i64NowMs, "admin",
@@ -6039,13 +8121,398 @@ EngineResult DistributedEngine::lineageSetFeature(const std::string &strUserId,
         "血缘功能开关");
 }
 
+bool DistributedEngine::lineageWriteReportBlobStageReplicas(
+    const ReportBlobStageWriteRequest &request, std::vector<std::string> &vDurable,
+    std::vector<lineage_report_blob::ReplicaProof> &vProofs, std::string &strReason,
+    ReportBlobStageWriteStatus &eStatus) {
+    vDurable.clear();
+    vProofs.clear();
+    strReason.clear();
+    eStatus = ReportBlobStageWriteStatus::kUnavailable;
+    if (request.m_vFrozenTargets.empty() || request.m_strData.size() != request.m_u64Length ||
+        request.m_u64Length == 0 ||
+        request.m_u64Length > lineage_report_ownership::kReportMaxBytes ||
+        m_store == nullptr) {
+        eStatus = ReportBlobStageWriteStatus::kConflict;
+        strReason = "stage_replica_request_invalid";
+        return false;
+    }
+    std::vector<std::string> vTargets = request.m_vFrozenTargets;
+    std::sort(vTargets.begin(), vTargets.end());
+    std::vector<lineage_report_blob_replica::Observation> observations;
+    for (const std::string &strNode : vTargets) {
+        ReportBlobStageWriteResult result;
+        if (strNode == m_config.m_strNodeId) {
+            // 与 RPC 路径复用同一个后端校验：live placement/stage/hold/fence、16MiB 上限
+            // 在 hash 之前检查。本地不能绕过这些判断直接写 ChunkStore。
+            result = onStoreReportBlobStageChunk(request);
+        } else if (m_upRpcTransport == nullptr) {
+            lineage_report_blob_replica::Observation observation;
+            observation.m_strNodeId = strNode;
+            observation.m_strChunkId = request.m_strChunkId;
+            observation.m_u64Generation = request.m_u64Generation;
+            observation.m_u64Length = request.m_u64Length;
+            observation.m_eStatus =
+                lineage_report_blob_replica::ObservationStatus::kUnavailable;
+            observation.m_strDetail = "replica_transport_unavailable";
+            observations.push_back(std::move(observation));
+            continue;
+        } else {
+            result = m_upRpcTransport->writeReportBlobStageChunk(strNode, request);
+        }
+        lineage_report_blob_replica::Observation observation;
+        observation.m_strNodeId = strNode;
+        observation.m_strChunkId = result.m_strChunkId;
+        observation.m_u64Generation = result.m_u64Generation;
+        observation.m_u64Length = result.m_u64Length;
+        observation.m_bDurable = result.m_bDurable;
+        observation.m_bFreshCreationProven = result.m_bFreshCreationProven;
+        observation.m_bObservedUnderPhysicalLock =
+            result.m_bObservedUnderPhysicalLock;
+        observation.m_bNoExistingFileOrTagBeforeCreate =
+            result.m_bNoExistingFileOrTagBeforeCreate;
+        observation.m_bFreshCreate = result.m_bFreshCreate;
+        observation.m_bBytesVerified = result.m_bBytesVerified;
+        observation.m_strDetail = result.m_strDetail;
+        switch (result.m_eStatus) {
+            case ReportBlobStageWriteStatus::kDurableExisting:
+                observation.m_eStatus =
+                    lineage_report_blob_replica::ObservationStatus::kDurableExisting;
+                break;
+            case ReportBlobStageWriteStatus::kDurableFresh:
+                observation.m_eStatus =
+                    lineage_report_blob_replica::ObservationStatus::kDurableFresh;
+                break;
+            case ReportBlobStageWriteStatus::kConflict:
+                observation.m_eStatus =
+                    lineage_report_blob_replica::ObservationStatus::kConflict;
+                break;
+            case ReportBlobStageWriteStatus::kInsufficientStorage:
+                observation.m_eStatus =
+                    lineage_report_blob_replica::ObservationStatus::kInsufficientStorage;
+                break;
+            case ReportBlobStageWriteStatus::kUnavailable:
+                observation.m_eStatus =
+                    lineage_report_blob_replica::ObservationStatus::kUnavailable;
+                break;
+        }
+        observations.push_back(std::move(observation));
+    }
+    lineage_report_blob_replica::AggregateRequest aggregateRequest;
+    aggregateRequest.m_vFrozenTargets = vTargets;
+    aggregateRequest.m_strChunkId = request.m_strChunkId;
+    aggregateRequest.m_u64Generation = request.m_u64Generation;
+    aggregateRequest.m_u64Length = request.m_u64Length;
+    aggregateRequest.m_vObservations = std::move(observations);
+    lineage_report_blob_replica::AggregateResult aggregate =
+        lineage_report_blob_replica::aggregateObservations(aggregateRequest);
+    vDurable = aggregate.m_vDurable;
+    vProofs = aggregate.m_vProofs;
+    switch (aggregate.m_eStatus) {
+        case lineage_report_blob_replica::AggregateStatus::kReady:
+            eStatus = ReportBlobStageWriteStatus::kDurableFresh;
+            return true;
+        case lineage_report_blob_replica::AggregateStatus::kInsufficientStorage:
+            eStatus = ReportBlobStageWriteStatus::kInsufficientStorage;
+            strReason = aggregate.m_strReason;
+            return false;
+        case lineage_report_blob_replica::AggregateStatus::kConflict:
+            eStatus = ReportBlobStageWriteStatus::kConflict;
+            strReason = aggregate.m_strReason;
+            return false;
+        case lineage_report_blob_replica::AggregateStatus::kUnavailable:
+            eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            strReason = aggregate.m_strReason;
+            return false;
+    }
+    eStatus = ReportBlobStageWriteStatus::kUnavailable;
+    strReason = "replica_aggregate_failed";
+    return false;
+}
+
+EngineResult DistributedEngine::lineageEnableReportBlobGate(
+    const std::string &strUserId, const std::string &strSessionDigest, const Json &jsRequest,
+    const std::string &strIdempotencyKey) {
+    const auto optAuth = lineageUserAuth(std::string(), strUserId, strSessionDigest, "admin");
+    if (!optAuth.has_value()) {
+        return lineageAuthRequired();
+    }
+    if (!jsRequest.is_object() || strIdempotencyKey.empty()) {
+        return lineageError(400, "invalid_request",
+                            "report Blob gate 激活需要对象请求体与 Idempotency-Key");
+    }
+    std::string strExpectedMode = "absent";
+    std::string strExpectedValue;
+    const auto iterExpected = jsRequest.find("expected");
+    if (iterExpected != jsRequest.end()) {
+        if (!iterExpected->is_object()) {
+            return lineageError(400, "invalid_request", "expected 必须是对象");
+        }
+        strExpectedMode = stringOrEmpty(*iterExpected, "mode");
+        strExpectedValue = stringOrEmpty(*iterExpected, "value");
+        if (strExpectedMode.empty()) {
+            strExpectedMode = "absent";
+        }
+    }
+    if (strExpectedMode != "absent" && strExpectedMode != "exact") {
+        return lineageError(400, "invalid_request", "expected.mode 只接受 absent 或 exact");
+    }
+    if (strExpectedMode == "exact" && strExpectedValue.empty()) {
+        return lineageError(400, "invalid_request", "expected.mode=exact 需要 expected.value");
+    }
+    if (strIdempotencyKey.size() > 128) {
+        return lineageError(400, "invalid_request", "Idempotency-Key 过长");
+    }
+    const std::string strScopedKey = lineageScopedIdemKey(
+        std::string(), cmd::kLineageReportBlobGateActivateV1, "enable", "report_blob_gate",
+        strIdempotencyKey);
+    if (!isLowerHexText(strScopedKey, 64)) {
+        return lineageError(400, "invalid_request", "Idempotency-Key 无法派生作用域键");
+    }
+    const std::string strActivationId =
+        sha256Hex("lineage-report-blob-gate\x1f" + strScopedKey).substr(0, 32);
+    const std::string strFingerprint = sha256Hex(canonicalJson(
+        Json{{"op", cmd::kLineageReportBlobGateActivateV1},
+             {"action", "enable"},
+             {"resource", "report_blob_gate"},
+             {"expected_mode", strExpectedMode},
+             {"expected_value", strExpectedValue}}));
+    // 已启用：同激活身份直接回放；不同身份冲突。损坏则失败关闭，不重写。
+    ReportBlobGateState persistedGate;
+    std::string strPersistedGateError;
+    if (!readReportBlobGateState(*m_meta, persistedGate, strPersistedGateError)) {
+        return lineageError(503, "database_unavailable", strPersistedGateError);
+    }
+    if (persistedGate.m_bPresent) {
+        if (persistedGate.m_strActivationId == strActivationId &&
+            persistedGate.m_strFingerprint == strFingerprint) {
+            return {200,
+                    {{"gate",
+                      {{"schema", 1},
+                       {"enabled", true},
+                       {"activated_at_ms", persistedGate.m_i64ActivatedAtMs},
+                       {"activation_id", persistedGate.m_strActivationId},
+                       {"fingerprint", persistedGate.m_strFingerprint}}},
+                     {"activated_at_ms", persistedGate.m_i64ActivatedAtMs},
+                     {"replayed", true}}};
+        }
+        return lineageError(409, "lineage_report_blob_gate_conflict",
+                            "report Blob gate 已用其它激活身份启用",
+                            {{"current_activation_id", persistedGate.m_strActivationId}});
+    }
+    if (strExpectedMode == "exact") {
+        return lineageError(409, "lineage_report_blob_gate_conflict",
+                            "report Blob gate 期望值不存在");
+    }
+    // 首次激活：current Leader 对全部已提交 voter+learner 做同步 CV47 能力探测，并把
+    // Leader 身份/已提交配置索引固化进命令供 append 围栏复核。绝不接受通用转发。
+    if (m_raft == nullptr) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob gate 激活需要当前 Raft 身份");
+    }
+    const RaftNode::LineageAppendContext ctxAppend = m_raft->lineageAppendContext();
+    if (!ctxAppend.m_bIsLeader || ctxAppend.m_bSnapshotInstallPending ||
+        ctxAppend.m_u64ConfPendingIndex != 0 ||
+        !ctxAppend.m_confCommitted.m_bSeeded ||
+        ctxAppend.m_confCommitted.m_u64ConfIndex !=
+            ctxAppend.m_confCommitted.m_u64CommittedIndex ||
+        (ctxAppend.m_bHaveActiveConf &&
+         ctxAppend.m_u64ActiveConfIndex !=
+             ctxAppend.m_confCommitted.m_u64CommittedIndex) ||
+        ctxAppend.m_u64Term == 0) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob gate 激活需要当前已提交成员配置且无在途变更");
+    }
+    std::vector<std::string> vMembers = ctxAppend.m_confCommitted.m_vVoters;
+    vMembers.insert(vMembers.end(), ctxAppend.m_confCommitted.m_vLearners.begin(),
+                    ctxAppend.m_confCommitted.m_vLearners.end());
+    if (std::find(vMembers.begin(), vMembers.end(), m_config.m_strNodeId) == vMembers.end()) {
+        return lineageError(503, "cluster_version_too_old", "本节点不在当前已提交成员配置内");
+    }
+    if (vMembers.size() > 1 && m_upRpcTransport == nullptr) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob gate 激活无法探测其他成员当前能力");
+    }
+    for (const std::string &strMember : vMembers) {
+        if (strMember == m_config.m_strNodeId) {
+            if (onCommandVersion() < cmd::kLineageReportBlobCommandVersion) {
+                return lineageError(503, "cluster_version_too_old",
+                                    "本节点当前二进制不支持 cv47");
+            }
+            continue;
+        }
+        const std::optional<uint64_t> optVersion =
+            m_upRpcTransport->membershipCommandVersion(strMember);
+        if (!optVersion.has_value() ||
+            *optVersion < cmd::kLineageReportBlobCommandVersion) {
+            return lineageError(
+                503, "cluster_version_too_old",
+                "report Blob gate 激活要求全部已提交 voter+learner 当前明确支持 cv47");
+        }
+    }
+    const int64_t i64NowMs = epochMsNow();
+    return translateLineageCommit(
+        commitLineage(
+            cmd::encodeLineageReportBlobGateActivate(
+                strExpectedMode, strExpectedValue, strActivationId, strFingerprint, i64NowMs,
+                ctxAppend.m_u64Term, ctxAppend.m_u64LeaderEpoch,
+                ctxAppend.m_confCommitted.m_u64ConfIndex, "lineage", strScopedKey),
+            optAuth.value()),
+        "report Blob gate 激活");
+}
+
+EngineResult DistributedEngine::lineageEnableReportBlobRetireGate(
+    const std::string &strUserId, const std::string &strSessionDigest, const Json &jsRequest,
+    const std::string &strIdempotencyKey) {
+    const auto optAuth = lineageUserAuth(std::string(), strUserId, strSessionDigest, "admin");
+    if (!optAuth.has_value()) {
+        return lineageAuthRequired();
+    }
+    if (!jsRequest.is_object() || strIdempotencyKey.empty()) {
+        return lineageError(400, "invalid_request",
+                            "report Blob retire gate 激活需要对象请求体与 Idempotency-Key");
+    }
+    {
+        ReportBlobGateState phaseAGate;
+        std::string strPhaseAError;
+        if (!readReportBlobGateState(*m_meta, phaseAGate, strPhaseAError)) {
+            return lineageError(503, "database_unavailable", strPhaseAError);
+        }
+        if (!phaseAGate.m_bEnabled) {
+            return lineageError(409, "lineage_report_blob_gate_disabled",
+                                "Phase A report_blob_gate 未启用");
+        }
+        if (!m_meta->chunkGcV2Enabled()) {
+            return lineageError(409, "invalid_state",
+                                "chunk_gc_v2 未启用，Phase B 不可启用");
+        }
+    }
+    std::string strExpectedMode = "absent";
+    std::string strExpectedValue;
+    const auto iterExpected = jsRequest.find("expected");
+    if (iterExpected != jsRequest.end()) {
+        if (!iterExpected->is_object()) {
+            return lineageError(400, "invalid_request", "expected 必须是对象");
+        }
+        strExpectedMode = stringOrEmpty(*iterExpected, "mode");
+        strExpectedValue = stringOrEmpty(*iterExpected, "value");
+        if (strExpectedMode.empty()) {
+            strExpectedMode = "absent";
+        }
+    }
+    if (strExpectedMode != "absent" && strExpectedMode != "exact") {
+        return lineageError(400, "invalid_request", "expected.mode 只接受 absent 或 exact");
+    }
+    if (strExpectedMode == "exact" && strExpectedValue.empty()) {
+        return lineageError(400, "invalid_request", "expected.mode=exact 需要 expected.value");
+    }
+    if (strIdempotencyKey.size() > 128) {
+        return lineageError(400, "invalid_request", "Idempotency-Key 过长");
+    }
+    const std::string strScopedKey = lineageScopedIdemKey(
+        std::string(), cmd::kLineageReportBlobRetireGateActivateV1, "enable", "report_blob_retire_gate",
+        strIdempotencyKey);
+    if (!isLowerHexText(strScopedKey, 64)) {
+        return lineageError(400, "invalid_request", "Idempotency-Key 无法派生作用域键");
+    }
+    const std::string strActivationId =
+        sha256Hex("lineage-report-blob-retire-gate\x1f" + strScopedKey).substr(0, 32);
+    const std::string strFingerprint = sha256Hex(canonicalJson(
+        Json{{"op", cmd::kLineageReportBlobRetireGateActivateV1},
+             {"action", "enable"},
+             {"resource", "report_blob_retire_gate"},
+             {"expected_mode", strExpectedMode},
+             {"expected_value", strExpectedValue}}));
+    // 已启用：同激活身份直接回放；不同身份冲突。损坏则失败关闭，不重写。
+    lineage_report_retire::RetireGateState persistedGate;
+    std::string strPersistedGateError;
+    if (!lineage_report_retire::readReportBlobRetireGateState(*m_meta, persistedGate, strPersistedGateError)) {
+        return lineageError(503, "database_unavailable", strPersistedGateError);
+    }
+    if (persistedGate.m_bPresent) {
+        if (persistedGate.m_strActivationId == strActivationId &&
+            persistedGate.m_strFingerprint == strFingerprint) {
+            return {200,
+                    {{"gate",
+                      {{"schema", 1},
+                       {"enabled", true},
+                       {"activated_at_ms", persistedGate.m_i64ActivatedAtMs},
+                       {"activation_id", persistedGate.m_strActivationId},
+                       {"fingerprint", persistedGate.m_strFingerprint}}},
+                     {"activated_at_ms", persistedGate.m_i64ActivatedAtMs},
+                     {"replayed", true}}};
+        }
+        return lineageError(409, "lineage_report_blob_retire_gate_conflict",
+                            "report Blob retire gate 已用其它激活身份启用",
+                            {{"current_activation_id", persistedGate.m_strActivationId}});
+    }
+    if (strExpectedMode == "exact") {
+        return lineageError(409, "lineage_report_blob_retire_gate_conflict",
+                            "report Blob retire gate 期望值不存在");
+    }
+    // 首次激活：current Leader 对全部已提交 voter+learner 做同步 CV47 能力探测，并把
+    // Leader 身份/已提交配置索引固化进命令供 append 围栏复核。绝不接受通用转发。
+    if (m_raft == nullptr) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob retire gate 激活需要当前 Raft 身份");
+    }
+    const RaftNode::LineageAppendContext ctxAppend = m_raft->lineageAppendContext();
+    if (!ctxAppend.m_bIsLeader || ctxAppend.m_bSnapshotInstallPending ||
+        ctxAppend.m_u64ConfPendingIndex != 0 ||
+        !ctxAppend.m_confCommitted.m_bSeeded ||
+        ctxAppend.m_confCommitted.m_u64ConfIndex !=
+            ctxAppend.m_confCommitted.m_u64CommittedIndex ||
+        (ctxAppend.m_bHaveActiveConf &&
+         ctxAppend.m_u64ActiveConfIndex !=
+             ctxAppend.m_confCommitted.m_u64CommittedIndex) ||
+        ctxAppend.m_u64Term == 0) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob retire gate 激活需要当前已提交成员配置且无在途变更");
+    }
+    std::vector<std::string> vMembers = ctxAppend.m_confCommitted.m_vVoters;
+    vMembers.insert(vMembers.end(), ctxAppend.m_confCommitted.m_vLearners.begin(),
+                    ctxAppend.m_confCommitted.m_vLearners.end());
+    if (std::find(vMembers.begin(), vMembers.end(), m_config.m_strNodeId) == vMembers.end()) {
+        return lineageError(503, "cluster_version_too_old", "本节点不在当前已提交成员配置内");
+    }
+    if (vMembers.size() > 1 && m_upRpcTransport == nullptr) {
+        return lineageError(503, "cluster_version_too_old",
+                            "report Blob retire gate 激活无法探测其他成员当前能力");
+    }
+    for (const std::string &strMember : vMembers) {
+        if (strMember == m_config.m_strNodeId) {
+            if (onCommandVersion() < cmd::kLineageReportBlobCommandVersion) {
+                return lineageError(503, "cluster_version_too_old",
+                                    "本节点当前二进制不支持 cv47");
+            }
+            continue;
+        }
+        const std::optional<uint64_t> optVersion =
+            m_upRpcTransport->membershipCommandVersion(strMember);
+        if (!optVersion.has_value() ||
+            *optVersion < cmd::kLineageReportBlobCommandVersion) {
+            return lineageError(
+                503, "cluster_version_too_old",
+                "report Blob retire gate 激活要求全部已提交 voter+learner 当前明确支持 cv47");
+        }
+    }
+    const int64_t i64NowMs = epochMsNow();
+    return translateLineageCommit(
+        commitLineage(
+            cmd::encodeLineageReportBlobRetireGateActivate(
+                strExpectedMode, strExpectedValue, strActivationId, strFingerprint, i64NowMs,
+                ctxAppend.m_u64Term, ctxAppend.m_u64LeaderEpoch,
+                ctxAppend.m_confCommitted.m_u64ConfIndex, "lineage", strScopedKey),
+            optAuth.value()),
+        "report Blob retire gate 激活");
+}
+
 EngineResult DistributedEngine::lineageCreateRebuild(const std::string &strProjectId,
                                                      const Json &jsRequest,
                                                      const std::string &strUserId,
                                                      const std::string &strSessionDigest,
                                                      const std::string &strIdempotencyKey) {
     (void)jsRequest;
-    (void)strIdempotencyKey;
     const auto optAuth = lineageUserAuth(strProjectId, strUserId, strSessionDigest, "admin");
     if (!optAuth.has_value()) {
         return lineageAuthRequired();
@@ -6054,53 +8521,198 @@ EngineResult DistributedEngine::lineageCreateRebuild(const std::string &strProje
         return lineageError(400, "invalid_request", "缺少项目");
     }
     const std::string strCreatedAt = nowRfc3339();
-    const std::string strRebuildId =
-        sha256Hex(canonicalJson({{"project_id", strProjectId}, {"kind", "rebuild"}}))
+    // 公开 idempotency/restart：任务 ID 由项目 + 固定 kind + 幂等键派生。同键重试在重启
+    // 后仍定位同一任务；不同键允许显式 repeat rebuild（目标代由 apply index 单调推进）。
+    const std::string strTaskId =
+        sha256Hex(canonicalJson({{"project_id", strProjectId},
+                                 {"kind", "rebuild"},
+                                 {"idempotency_key", strIdempotencyKey}}))
             .substr(0, 32);
-    // 分阶段在线重建：prepare（置 building）→ 分页 process（写 building 代）→ finish（合并切换）。
-    // 阶段之间允许并发写入，ingest 会双写 building 代，追平即一致。
-    EngineResult prepared = translateLineageCommit(
-        commitLineage(cmd::encodeLineageRebuildPhase(strProjectId, strRebuildId, "prepare", 0, 0,
-                                                     strCreatedAt),
-                      optAuth.value()),
-        "血缘重建准备");
-    if (prepared.m_nStatus != 200) {
-        return prepared;
-    }
-    uint64_t u64Cursor = 0;
-    for (int nStep = 0; nStep < 1000; ++nStep) {
-        EngineResult step = translateLineageCommit(
-            commitLineage(cmd::encodeLineageRebuildPhase(strProjectId, strRebuildId, "process",
-                                                         u64Cursor, 500, nowRfc3339()),
-                          optAuth.value()),
-            "血缘重建批次");
-        if (step.m_nStatus != 200) {
-            return step;
+    const std::string strTaskKey =
+        "lineage/projection_task/" + encodeSegment(strProjectId) + "/" + strTaskId;
+    const std::string strPublicTaskKey =
+        "lineage/maintenance/" + encodeSegment(strProjectId) + "/" + strTaskId;
+
+    // 公开 API 只读 selector + legacy active + 内部任务一次快照，冻结本次 begin 的
+    // canonical tag / expected active / 已持久化游标。快照在进入任何同步 commitLineage
+    // 循环前必须释放：MetaState close/restore 会等待在途读快照。
+    uint64_t u64CanonicalTag = 1;
+    uint64_t u64ExpectedActive = 0;
+    uint64_t u64BuildingAtSnapshot = 0;
+    Json jsTask;
+    {
+        MetaStateReadSnapshot snapshot = m_meta->beginReadSnapshot();
+        if (!snapshot.valid()) {
+            return lineageError(503, "database_unavailable", "血缘投影快照不可用");
         }
-        u64Cursor = step.m_jsBody.value("builder_cursor", uint64_t{0});
-        if (step.m_jsBody.value("builder_done", false)) {
-            break;
+        const lineage_projection::LineageProjectionSelectorRead selector =
+            lineage_projection::readLineageProjectionSelector(snapshot, strProjectId);
+        if (selector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kMalformedRecord ||
+            selector.m_eStatus ==
+                lineage_projection::LineageProjectionStatus::kReadError) {
+            return lineageError(503, "database_unavailable",
+                                selector.m_strMessage.empty()
+                                    ? "投影选择器损坏，失败关闭"
+                                    : selector.m_strMessage);
+        }
+        if (selector.m_eStatus ==
+            lineage_projection::LineageProjectionStatus::kOk) {
+            u64CanonicalTag = selector.m_selector.m_u64CanonicalVisibleGeneration;
+            u64ExpectedActive =
+                selector.m_selector.m_u64ActiveProjectionGeneration;
+            u64BuildingAtSnapshot =
+                selector.m_selector.m_u64BuildingProjectionGeneration;
+        } else {
+            std::string strGenerationValue;
+            const auto eGeneration = snapshot.get(
+                metastate_detail::kCfMeta,
+                "lineage/generation/" + encodeSegment(strProjectId), strGenerationValue);
+            if (eGeneration == MetaStateReadSnapshot::LookupStatus::kError) {
+                return lineageError(503, "database_unavailable", "血缘代次读取失败");
+            }
+            if (eGeneration == MetaStateReadSnapshot::LookupStatus::kOk) {
+                try {
+                    const Json jsGeneration =
+                        parseJsonStrict(strGenerationValue, "lineage generation");
+                    if (jsGeneration.is_object() && jsGeneration.contains("active")) {
+                        uint64_t u64Active = 0;
+                        if (!readNonNegativeUint(jsGeneration["active"], u64Active) ||
+                            u64Active == 0) {
+                            return lineageError(503, "database_unavailable",
+                                                "血缘代次读取失败");
+                        }
+                        u64CanonicalTag = u64Active;
+                    }
+                } catch (const std::exception &) {
+                    return lineageError(503, "database_unavailable", "血缘代次读取失败");
+                }
+            }
+        }
+        // 同键任务与 selector 同快照读取：区分不存在/读失败/损坏，后两者必须 503。
+        std::string strTaskError;
+        const ProjectionTaskReadStatus eTask =
+            readLineageProjectionTask(snapshot, strProjectId, strTaskId, jsTask,
+                                      strTaskError);
+        if (eTask == ProjectionTaskReadStatus::kError) {
+            return lineageError(503, "database_unavailable", strTaskError);
         }
     }
-    EngineResult finished = translateLineageCommit(
-        commitLineage(cmd::encodeLineageRebuildPhase(strProjectId, strRebuildId, "finish", 0, 0,
-                                                     nowRfc3339()),
-                      optAuth.value()),
-        "血缘重建切换");
-    if (finished.m_nStatus == 200) {
-        finished.m_nStatus = 202;
+    // 已持久化任务优先：同键完成/运行中的任务不得因重启或缺失幂等缓存再起一代。
+    if (!jsTask.empty()) {
+        const std::string strState = jsTask.value("state", std::string());
+        if (strState == "RUNNING" && u64BuildingAtSnapshot != 0 &&
+            jsTask.value("building", uint64_t{0}) == u64BuildingAtSnapshot) {
+            // 崩溃后继续：跳过 begin，直接续跑分页/收尾。
+        } else if (strState == "RUNNING") {
+            return lineageError(409, "lineage_projection_conflict",
+                                "已登记投影任务与当前 building 代不一致");
+        } else if (strState != "COMPLETE") {
+            return lineageError(409, "lineage_projection_conflict",
+                                "已登记投影任务状态不可续跑");
+        }
     }
-    return finished;
+    if (jsTask.empty()) {
+        const Json jsBeginRequest = {{"expected_active", u64ExpectedActive},
+                                     {"canonical_visible_generation", u64CanonicalTag}};
+        const std::string strScopedKey = lineageScopedIdemKey(
+            strProjectId, cmd::kLineageProjectionV1, "begin", strTaskId, strIdempotencyKey);
+        const std::string strFingerprint = lineageScopedIdemFingerprint(
+            strProjectId, cmd::kLineageProjectionV1, "begin", strTaskId, jsBeginRequest);
+        EngineResult prepared = translateLineageCommit(
+            commitLineage(lineage_projection::encodeLineageProjectionBegin(
+                              strProjectId, strTaskId, u64ExpectedActive, u64CanonicalTag,
+                              strCreatedAt),
+                          optAuth.value(), strScopedKey, strFingerprint),
+            "血缘投影重建准备");
+        if (prepared.m_nStatus != 200) {
+            // 并发同键请求：维护循环可能在本请求提交 begin 前已把同一任务推进到
+            // COMPLETE（selector building 已被 finish 清空），begin 的 expected_active
+            // CAS 因此冲突。此时必须返回原任务/沿用原 building，不得为同键另起一代。
+            if (prepared.m_nStatus == 409) {
+                MetaStateReadSnapshot recheck = m_meta->beginReadSnapshot();
+                if (recheck.valid()) {
+                    std::string strRecheckValue;
+                    if (recheck.get(metastate_detail::kCfMeta, strTaskKey,
+                                    strRecheckValue) ==
+                        MetaStateReadSnapshot::LookupStatus::kOk) {
+                        try {
+                            const Json jsRechecked =
+                                parseJsonStrict(strRecheckValue,
+                                                "lineage projection task");
+                            if (jsRechecked.is_object() &&
+                                (jsRechecked.value("state", std::string()) ==
+                                     "COMPLETE" ||
+                                 (jsRechecked.value("state", std::string()) ==
+                                      "RUNNING" &&
+                                  jsRechecked.value("building", uint64_t{0}) != 0))) {
+                                jsTask = jsRechecked;
+                            }
+                        } catch (const std::exception &) {
+                            // 保持原冲突返回；损坏由后续重试的 checked read 处理。
+                        }
+                    }
+                }
+            }
+            if (jsTask.empty()) {
+                return prepared;
+            }
+        } else {
+            jsTask = prepared.m_jsBody;
+            // 幂等重放返回 envelope：{http_status, replayed, response: <task>}。
+            if (jsTask.contains("response") && jsTask["response"].is_object()) {
+                jsTask = jsTask["response"];
+            }
+        }
+    }
+    if (jsTask.value("state", std::string()) != "COMPLETE") {
+        // 快照已在上面的作用域释放；分页/收尾由与维护续跑共用的 driver 执行。
+        bool bProgressed = false;
+        if (!driveLineageProjectionRebuild(strProjectId, strTaskId, u64CanonicalTag, 4096,
+                                           jsTask, bProgressed)) {
+            return lineageError(503, "database_unavailable",
+                                "投影重建分页/切换失败，请重试");
+        }
+        if (jsTask.value("state", std::string()) != "COMPLETE") {
+            return lineageError(409, "lineage_projection_conflict",
+                                "投影重建未在预算内完成");
+        }
+    }
+    // 公开契约：POST/GET 只暴露严格 maintenance_task 形状（kind=BACKFILL/REBUILD，
+    // 12 个固定字段）。内部 PROJECTION_REBUILD/job/cursor 字段不进入 HTTP 响应。
+    const PublicRebuildTaskRead publicTask =
+        readPublicRebuildTask(*m_meta, strProjectId, strTaskId);
+    if (publicTask.m_eStatus == PublicRebuildTaskReadStatus::kOk) {
+        return {202, publicTask.m_jsTask};
+    }
+    return lineageError(503, "database_unavailable",
+                        publicTask.m_strError.empty()
+                            ? "投影公开任务镜像缺失或损坏"
+                            : publicTask.m_strError);
 }
 
 EngineResult DistributedEngine::lineageGetRebuild(const std::string &strProjectId,
                                                   const std::string &strTaskId) {
-    const auto optTask = readMetaJson(
-        *m_meta, "lineage/maintenance/" + encodeSegment(strProjectId) + "/" + strTaskId);
-    if (!optTask.has_value()) {
+    // 只返回严格 REBUILD 行：BACKFILL 等跨 kind 任务按不存在处理；读失败/损坏显式 503。
+    if (strProjectId.empty() || strTaskId.size() != 32) {
         return lineageError(404, "not_found", "重建任务不存在");
     }
-    return {200, *optTask};
+    const PublicRebuildTaskRead task =
+        readPublicRebuildTask(*m_meta, strProjectId, strTaskId);
+    switch (task.m_eStatus) {
+        case PublicRebuildTaskReadStatus::kOk:
+            return {200, task.m_jsTask};
+        case PublicRebuildTaskReadStatus::kAbsent:
+        case PublicRebuildTaskReadStatus::kWrongKind:
+            return lineageError(404, "not_found", "重建任务不存在");
+        case PublicRebuildTaskReadStatus::kError:
+        case PublicRebuildTaskReadStatus::kMalformed:
+            return lineageError(503, "database_unavailable",
+                                task.m_strError.empty()
+                                    ? "重建任务读取失败"
+                                    : task.m_strError);
+    }
+    return lineageError(503, "database_unavailable", "重建任务读取失败");
 }
 
 }  // namespace sp::engine

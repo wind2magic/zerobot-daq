@@ -37,6 +37,7 @@ namespace {
 EngineResult workflowError(int nStatus, const std::string &strCode, const std::string &strMessage) {
     return {nStatus, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
 }
+
 std::string roundPrefix(const Json &jsFlow) {
     return "quality/round/" + encodeSegment(jsFlow.value("project_id", "")) +
         encodeSegment(jsFlow.value("package_id", "")) +
@@ -348,7 +349,8 @@ constexpr size_t kWorkerPresenceMaxEntries = 256;
 constexpr size_t kWorkerPresenceMaxWorkerIdBytes = 128;
 constexpr size_t kWorkerPresenceMaxDeclarationBytes = 16 * 1024;
 
-int64_t workerPresenceNowMs() {
+int64_t workerPresenceNowMs(const std::function<int64_t()> &fnNowMs) {
+    if (fnNowMs) return fnNowMs();
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -382,7 +384,7 @@ void DistributedEngine::observeQualityWorkerClaim(const std::string &strProjectI
     if (strWorkerId.empty()) return;
     QualityWorkerPresenceRegistry &registry = m_qualityWorkerPresence;
     std::lock_guard<std::mutex> lkGuard(registry.m_mtx);
-    const int64_t i64NowMs = workerPresenceNowMs();
+    const int64_t i64NowMs = workerPresenceNowMs(registry.m_fnNowMsForTest);
     if (u64LeaderTerm < registry.m_u64LeaderTerm) return;
     if (u64LeaderTerm != registry.m_u64LeaderTerm) {
         registry.m_map.clear();
@@ -430,7 +432,7 @@ Json DistributedEngine::qualityWorkerPresenceAdvisory(
     if (!bLocalLeader) return jsOut;
     QualityWorkerPresenceRegistry &registry = m_qualityWorkerPresence;
     std::lock_guard<std::mutex> lkGuard(registry.m_mtx);
-    const int64_t i64NowMs = workerPresenceNowMs();
+    const int64_t i64NowMs = workerPresenceNowMs(registry.m_fnNowMsForTest);
     if (u64LeaderTerm < registry.m_u64LeaderTerm) return jsOut;
     if (u64LeaderTerm != registry.m_u64LeaderTerm) {
         registry.m_map.clear();
@@ -952,11 +954,7 @@ EngineResult DistributedEngine::workflowRequest(const std::string &strProjectId,
         }
         Json jsOut = {{"enabled", bEnabled},
                       {"command_version", cmd::kCurrentCommandVersion},
-                      // Worker 就绪数没有注册表可查：显式告诉调用方"未知"，不能把
-                      // 空集合当成"没有 Worker"或"已就绪"。
-                      {"worker_readiness", {{"known", false},
-                                            {"reason", "worker_registry_unavailable"},
-                                            {"compatible_workers", nullptr}}}};
+                      {"worker_readiness", qcWorkerReadinessAdvisory(strProjectId)}};
         jsOut["worker_presence"] = qualityWorkerPresenceAdvisory(
             strProjectId, m_raft == nullptr || m_raft->isLeader(),
             m_raft != nullptr ? m_raft->currentTerm() : 0, jsRequiredCapabilities);
@@ -1351,8 +1349,20 @@ EngineResult DistributedEngine::workflowRequest(const std::string &strProjectId,
                                            : std::string("quality_workflow");
     // 训练冻结的逐集来源唯一性从 cv40 起生效；其它 quality_workflow 写请求仍用 cv10。
     // 历史 quality_workflow 最低版本（7）不变，旧日志按旧语义重放。
+    // cv45：review 追加与 snapshot-freeze 是 native producer。marker 激活后即使
+    // enabled=false 也必须使用精确 cv45；其它 quality_workflow 操作不因此抬高版本。
+    const bool bLineageProducer =
+        strOperation == "review" || strOperation == "snapshot-freeze";
+    lineage::AtomicOutboxGateState lineageGate;
+    if (bLineageProducer) {
+        std::string strLineageGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+            return workflowError(503, "database_unavailable", strLineageGateError);
+        }
+    }
     const uint64_t u64CommandVersion =
         bProjectQuality ? cmd::kQualityProjectConfigCommandVersion
+        : lineageGate.m_bMarker ? cmd::kAtomicOutboxCommandVersion
         : strOperation == "snapshot-freeze" ? cmd::kTrainingFreezeUniqueSourceCommandVersion
                                             : cmd::kQualityWorkflowWriteCommandVersion;
     Json jsCmd = {{"op", strCommandOp}, {"cv", u64CommandVersion}, {"operation", strOperation},
@@ -1600,6 +1610,33 @@ EngineResult DistributedEngine::workflowRequest(const std::string &strProjectId,
                     }
                 }
                 jsCmd["review_issue_facts"] = jsIssueFacts;
+            } else if (jsInput.value("decision", std::string()) == "ACCEPT" ||
+                       jsInput.contains("event_confirmations")) {
+                // attach the reviewer's per-event semantic/time/arm confirmations. Freeze the
+                // submitted event IDs into the command so apply can verify exact coverage.
+                workflow::EventConfirmationExpectation confirmExpect;
+                confirmExpect.m_bRequireCoverage =
+                    jsInput.value("decision", std::string()) == "ACCEPT";
+                confirmExpect.m_bStrictAcceptSemantics = true;
+                const auto optEvents = submittedEventIds(strProjectId, jsFlow);
+                if (optEvents.has_value()) {
+                    confirmExpect.m_setEventIds = *optEvents;
+                    confirmExpect.m_bEventSetKnown = true;
+                } else if (jsInput.value("decision", std::string()) == "ACCEPT") {
+                    return workflowError(409, "invalid_state",
+                                         "已提交事件集不可读取，不能逐段审核");
+                }
+                if (const std::string strConfirmError =
+                        workflow::validateEventConfirmations(jsInput, confirmExpect);
+                    !strConfirmError.empty())
+                    return workflowError(422, "invalid_request", strConfirmError);
+                Json jsEventIds = Json::array();
+                for (const std::string &strId : confirmExpect.m_setEventIds)
+                    jsEventIds.push_back(strId);
+                jsCmd["review_event_ids"] = jsEventIds;
+                jsCmd["review_event_set_known"] = confirmExpect.m_bEventSetKnown;
+                jsCmd["review_evidence_ids"] = Json::array();
+                jsCmd["review_evidence_set_known"] = false;
             }
         }
     }
@@ -1711,8 +1748,11 @@ EngineResult DistributedEngine::workflowRequest(const std::string &strProjectId,
     const Json jsApplied = parseJsonStrict(*optResult, "workflow result");
     if (!jsApplied.value("ok", false)) {
         const std::string strCode = jsApplied.value("code", "invalid_state");
-        // 提交侧版本门控尚未写入日志，遵循管理接口可重试的 503 契约。
-        const int nStatus = workflow::httpErrorStatus(strCode);
+        // 提交侧版本门控与 cv45 过期生产者命令尚未写入日志，遵循管理接口可重试的 503 契约。
+        const int nStatus =
+            (strCode == lineage::kAtomicOutboxRequiredCode || strCode == "lineage_projection_required")
+                ? 503
+                : workflow::httpErrorStatus(strCode);
         EngineResult resError = workflowError(nStatus, strCode, jsApplied.value("message", "操作失败"));
         if (jsApplied.contains("response")) resError.m_jsBody["details"] = jsApplied["response"];
         return resError;
@@ -1973,7 +2013,7 @@ std::string DistributedEngine::applyWorkflowRequest(const Json &jsCmd) {
             if (strDecision != "ACCEPT" && strReason.empty()) return fnFail("invalid_request", "请填写处理原因");
             // 人工语义确认（证据契约 §5）：覆盖与证据引用由请求侧预检冻结在命令里。
             // apply 只做确定性复核：不读报告与标注 Blob，重放同一命令得到同一结论。
-            if (bQualityReview) {
+            if (bQualityReview || jsCmd.contains("review_event_set_known")) {
                 workflow::EventConfirmationExpectation confirmExpect;
                 confirmExpect.m_bRequireCoverage = strDecision == "ACCEPT";
                 const Json jsFrozenEventKnown = jsCmd.value("review_event_set_known", Json());
@@ -2583,9 +2623,24 @@ std::string DistributedEngine::applyWorkflowRequest(const Json &jsCmd) {
         // 血缘 outbox：review 追加后投影 platform_review（同批写条目）。
         // QC 摘要从已登记的 platform_qc 实体取；未登记时只保留 review 主体并留 gap。
         if (jsFlow.contains("review") && jsFlow["review"].is_object()) {
+            lineage::AtomicOutboxGateState lineageGate;
+            std::string strLineageGateError;
+            if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+                return applyStorageFailureResult(strLineageGateError);
+            }
+            const bool bCv45 = commandVersionOf(jsCmd) >= cmd::kAtomicOutboxCommandVersion;
+            if (lineageGate.m_bMarker && !bCv45) {
+                return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                                   "原子 outbox 已激活，review 追加必须使用精确 cv45",
+                                   Json::object());
+            }
+            if (!lineageGate.m_bMarker && bCv45) {
+                return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                                   "原子 outbox 尚未激活，拒绝 cv45 review 追加",
+                                   Json::object());
+            }
             lineage::LineageStore lineageStore(*m_meta);
-            lineage::FeatureState lineageFeature;
-            if (lineageStore.readFeature(lineageFeature) && lineageFeature.m_bEnabled) {
+            if (lineageGate.m_bEnabled) {
                 lineage::AdapterContext lineageCtx;
                 const Json jsQcRef = jsFlow.value("qc_ref", Json::object());
                 if (!jsQcRef.empty()) {
@@ -2615,9 +2670,11 @@ std::string DistributedEngine::applyWorkflowRequest(const Json &jsCmd) {
                 }
                 Json jsFact;
                 std::string strAdapterError;
-                if (lineage::projectPlatformReview(jsReviewBody, lineageCtx, jsFact,
+                const bool bProjected =
+                    lineage::projectPlatformReview(jsReviewBody, lineageCtx, jsFact,
                                                    strAdapterError) &&
-                    lineage::validateNativeFact(jsFact, strAdapterError)) {
+                    lineage::validateNativeFact(jsFact, strAdapterError);
+                if (bProjected) {
                     const std::string strOutboxId =
                         sha256Hex(canonicalJson(jsFact)).substr(0, 32);
                     vWrites.push_back(MetaState::rawPut(
@@ -2626,6 +2683,14 @@ std::string DistributedEngine::applyWorkflowRequest(const Json &jsCmd) {
                         dumpJson({{"outbox_id", strOutboxId},
                                   {"fact", jsFact},
                                   {"created_at", strCreated}})));
+                } else if (lineageGate.m_bMarker) {
+                    return applyResult(false, "lineage_projection_required",
+                                       "review 已追加但 platform_review 事实生成失败: " +
+                                           strAdapterError,
+                                       Json::object());
+                } else {
+                    logWarn("engine.lineage_review_projection_failed",
+                            {{"project_id", strProject}, {"error", strAdapterError}});
                 }
             }
         }

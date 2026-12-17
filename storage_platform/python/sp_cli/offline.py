@@ -69,6 +69,10 @@ k_online_requirements: Dict[Tuple[str, str], str] = {
         "本地只读：只读 state-dir，不联系服务端。",
     ("feedback", "pack"):
         "离线纯文件：不联网、不读 HDF5 内容、不修改源目录。",
+    ("feedback", "recorder-facts"):
+        "离线纯文件：按明确的采集尝试、控制变化和操作员事实生成现有回流格式。",
+    ("feedback", "aggregate"):
+        "离线纯文件：聚合已核验的线上尝试证据，仅作诊断，不生成自动复采结论。",
     ("collection", "unpack-issue"):
         "离线纯文件：核验签发响应后创建 outbound 目录。",
     ("collection", "verify"):
@@ -747,7 +751,6 @@ def run_offline(argv: List[str]) -> int:
         return _run_bootstrap_admin(v_rel[1:])
     if str_head == "ai-configure-key":
         return _run_ai_configure_key(v_rel[1:])
-
     if _is_allowed_legacy(v_rel):
         n_denied = _deny_online_alias(v_rel)
         if n_denied is not None:

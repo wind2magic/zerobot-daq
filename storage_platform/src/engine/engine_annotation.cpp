@@ -777,6 +777,23 @@ bool readAiImportI64(const Json &jsCommand, const char *szKey, int64_t &i64Out) 
     }
     return false;
 }
+// 候选 note 是否含非空白字符：只按 ASCII 空白裁剪，与 AI 结果校验保持同一口径。
+bool hasNonBlankNoteText(const std::string &strValue) {
+    for (const char cChar : strValue) {
+        switch (cChar) {
+            case ' ':
+            case '\t':
+            case '\n':
+            case '\r':
+            case '\f':
+            case '\v':
+                continue;
+            default:
+                return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 namespace {
@@ -785,7 +802,8 @@ namespace {
 bool aiSourceBaselineMatchesCurrent(MetaState &meta, const std::string &strProjectId,
                                     const std::string &strPackageId, uint64_t u64EpisodeIndex,
                                     const Json &jsBaseline, std::string &strCode,
-                                    std::string &strMessage) {
+                                    std::string &strMessage, bool *pbLabelRevisionDrift) {
+    if (pbLabelRevisionDrift != nullptr) *pbLabelRevisionDrift = false;
     const auto optLabels =
         meta.getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
     if (!optLabels.has_value()) {
@@ -808,11 +826,11 @@ bool aiSourceBaselineMatchesCurrent(MetaState &meta, const std::string &strProje
     if (u64LabelRevision != optLabelSet->m_u64Revision) {
         strCode = "ai_stale";
         strMessage = "标签 revision 已变化";
+        if (pbLabelRevisionDrift != nullptr) *pbLabelRevisionDrift = true;
         return false;
     }
     const auto iterSubmission = jsBaseline.find("base_submission_id");
-    const auto iterDigest = jsBaseline.find("base_annotation_digest");
-    if (iterSubmission == jsBaseline.end() || iterDigest == jsBaseline.end()) {
+    const auto iterDigest = jsBaseline.find("base_annotation_digest");    if (iterSubmission == jsBaseline.end() || iterDigest == jsBaseline.end()) {
         strCode = "ai_provenance_invalid_source";
         strMessage = "baseline_target 缺少提交基准";
         return false;
@@ -848,6 +866,33 @@ bool aiSourceBaselineMatchesCurrent(MetaState &meta, const std::string &strProje
     }
     return true;
 }
+
+/** 读当前项目标签 revision；标签集缺失或损坏时返回 false。 */
+bool currentAnnotationLabelRevision(MetaState &meta, const std::string &strProjectId,
+                                    uint64_t &u64Out) {
+    const auto optLabels =
+        meta.getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
+    if (!optLabels.has_value()) return false;
+    const auto optLabelSet = decodeAnnotationLabels(*optLabels);
+    if (!optLabelSet.has_value()) return false;
+    u64Out = optLabelSet->m_u64Revision;
+    return true;
+}
+
+/** 读当前项目启用标签 ID 集合；标签集缺失或损坏时返回 false。 */
+bool currentActiveAnnotationLabelIds(MetaState &meta, const std::string &strProjectId,
+                                     std::set<std::string> &setOut) {
+    const auto optLabels =
+        meta.getGeneric(MetaState::cfMeta(), keyAnnotationLabels(strProjectId));
+    if (!optLabels.has_value()) return false;
+    const auto optLabelSet = decodeAnnotationLabels(*optLabels);
+    if (!optLabelSet.has_value()) return false;
+    setOut.clear();
+    for (const AnnotationLabel &label : optLabelSet->m_vLabels) {
+        if (label.m_bActive) setOut.insert(label.m_strLabelId);
+    }
+    return true;
+}
 }  // namespace
 
 // 供 Leader 提交预检复用同一基准判据（定义在本 TU 的匿名 helper）：不读取 AI 任务，
@@ -858,7 +903,7 @@ bool aiSourceBaselineMatchesCurrentForSubmit(MetaState &meta, const std::string 
                                              const Json &jsBaseline, std::string &strCode,
                                              std::string &strMessage) {
     return aiSourceBaselineMatchesCurrent(meta, strProjectId, strPackageId, u64EpisodeIndex,
-                                          jsBaseline, strCode, strMessage);
+                                          jsBaseline, strCode, strMessage, nullptr);
 }
 
 namespace {
@@ -1116,9 +1161,9 @@ std::string DistributedEngine::applyAiAnnotationImport(const Json &jsCmd) {
     if (!optLabelSet.has_value()) {
         return applyStorageFailureResult("标签集记录损坏");
     }
-    std::set<std::string> setActiveLabels;
+    std::map<std::string, std::string> mapActiveLabelNames;
     for (const AnnotationLabel &label : optLabelSet->m_vLabels) {
-        if (label.m_bActive) setActiveLabels.insert(label.m_strLabelId);
+        if (label.m_bActive) mapActiveLabelNames[label.m_strLabelId] = label.m_strName;
     }
 
     // 现有草稿事件与来源。
@@ -1203,7 +1248,9 @@ std::string DistributedEngine::applyAiAnnotationImport(const Json &jsCmd) {
         if (strKind != "interval" && strKind != "point") {
             return applyResult(false, "ai_invalid_result", "候选 kind 非法", Json::object());
         }
-        if (strLabelId.empty() || !setActiveLabels.contains(strLabelId)) {
+        // 有 label_id 时必须仍是启用标签；缺省 label_id 表示 clip 标签尚未提升，
+        // 由候选 note 承载标签文本。
+        if (!strLabelId.empty() && !mapActiveLabelNames.contains(strLabelId)) {
             return applyResult(false, "ai_stale", "候选引用的标签已停用或不存在",
                                Json::object());
         }
@@ -1239,13 +1286,34 @@ std::string DistributedEngine::applyAiAnnotationImport(const Json &jsCmd) {
             }
         }
         // 规范化来源快照：仅结构化事件字段，不含 rationale/证据/模型正文；沿用正式事件
-        // 同一归一化（null 成员省略、note 首版为空）。
-        const Json jsSourceEvent = {{"kind", strKind},
-                                    {"label_id", strLabelId},
-                                    {"start_us", u64Start},
-                                    {"end_us", u64End},
-                                    {"attrs", jsAttrs},
-                                    {"note", ""}};
+        // 同一归一化（null 成员省略）。note 若存在则进入事件与摘要；有 label_id 但缺
+        // note 时用该标签固化名称补齐。既无 label_id 又无非空 note 的候选拒绝。
+        const bool bHasNote = jsItem.contains("note");
+        std::string strNote;
+        if (bHasNote) {
+            const Json &jsNote = jsItem["note"];
+            if (!jsNote.is_string()) {
+                return applyResult(false, "ai_invalid_result", "候选 note 不是字符串",
+                                   Json::object());
+            }
+            strNote = jsNote.get<std::string>();
+        }
+        if (strLabelId.empty()) {
+            if (!bHasNote || !hasNonBlankNoteText(strNote)) {
+                return applyResult(false, "ai_invalid_result",
+                                   "候选既没有标签也没有非空 note", Json::object());
+            }
+        } else if (!bHasNote) {
+            strNote = mapActiveLabelNames.at(strLabelId);
+        }
+        Json jsSourceEvent = {{"kind", strKind},
+                              {"start_us", u64Start},
+                              {"end_us", u64End},
+                              {"attrs", jsAttrs},
+                              {"note", strNote}};
+        if (!strLabelId.empty()) {
+            jsSourceEvent["label_id"] = strLabelId;
+        }
         const std::string strEventId =
             sha256Hex(canonicalJson(Json{{"project_id", strProjectId},
                                          {"package_id", strPackageId},
@@ -1535,7 +1603,20 @@ std::string DistributedEngine::applyPutAnnotationDraftAi(const Json &jsCmd) {
             setDraftEventIds.insert(stringOrEmpty(jsEvent, "event_id"));
         }
     }
-    for (const Json &jsSource : jsSources) {
+    // 提升片段标签会让项目标签 revision 前进：仅当本次保存为**该来源事件**提供了非空编辑
+    // 理由、且该事件引用的标签仍然启用时，才把该来源冻结的标签 revision 重新对齐到当前值。
+    // 提交/标注摘要基准的失配、缺少逐来源理由的漂移、以及使来源自身标签失效的变更仍然拒绝。
+    std::set<std::string> setActiveLabelIds;
+    bool bActiveLabelsLoaded = false;
+    const auto fnActiveLabels = [&]() -> bool {
+        if (bActiveLabelsLoaded) return true;
+        if (!currentActiveAnnotationLabelIds(*m_meta, strProjectId, setActiveLabelIds)) {
+            return false;
+        }
+        bActiveLabelsLoaded = true;
+        return true;
+    };
+    for (Json &jsSource : jsSources) {
         if (!jsSource.is_object() || !jsSource.contains("baseline_target")) {
             return applyStorageFailureResult("AI 来源条目缺少基准");
         }
@@ -1546,13 +1627,35 @@ std::string DistributedEngine::applyPutAnnotationDraftAi(const Json &jsCmd) {
         }
         std::string strBaselineCode;
         std::string strBaselineMessage;
+        bool bLabelRevisionDrift = false;
         if (!aiSourceBaselineMatchesCurrent(*m_meta, strProjectId, strPackageId, u64EpisodeIndex,
                                              jsSource["baseline_target"], strBaselineCode,
-                                             strBaselineMessage)) {
+                                             strBaselineMessage, &bLabelRevisionDrift)) {
             if (strBaselineCode == "database_unavailable") {
                 return applyStorageFailureResult(strBaselineMessage);
             }
-            return applyResult(false, strBaselineCode, strBaselineMessage, Json::object());
+            const std::string strSourceEventId = stringOrEmpty(jsSource, "event_id");
+            const bool bHasOwnReason = jsEditReasons.is_object() &&
+                jsEditReasons.contains(strSourceEventId) &&
+                jsEditReasons[strSourceEventId].is_string() &&
+                !jsEditReasons[strSourceEventId].get<std::string>().empty();
+            std::string strEventLabelId;
+            for (const Json &jsEvent : jsEvents) {
+                if (jsEvent.is_object() &&
+                    stringOrEmpty(jsEvent, "event_id") == strSourceEventId) {
+                    strEventLabelId = stringOrEmpty(jsEvent, "label_id");
+                    break;
+                }
+            }
+            const bool bOwnLabelStillActive = strEventLabelId.empty() ||
+                (fnActiveLabels() && setActiveLabelIds.count(strEventLabelId) > 0);
+            uint64_t u64CurrentLabelRevision = 0;
+            if (!bLabelRevisionDrift || !bHasOwnReason || !bOwnLabelStillActive ||
+                !currentAnnotationLabelRevision(*m_meta, strProjectId,
+                                                u64CurrentLabelRevision)) {
+                return applyResult(false, strBaselineCode, strBaselineMessage, Json::object());
+            }
+            jsSource["baseline_target"]["label_revision"] = u64CurrentLabelRevision;
         }
     }
     const ai::AiProvenanceReconciliation reconciliation =
@@ -1770,6 +1873,24 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     Json jsAiAdoptionSources = Json::object();
     std::string strAiSourcesDigest;
     std::string strAiOldDigest;
+    // cv45：精确 CV45 提交必须先证明 marker 当前存在，再允许幂等回放；否则旧回执会把
+    // "无 marker 的 CV45 提交"伪装成成功。低 CV 历史回执仍先回放以保持历史结果。
+    // 每条路径只做一次严格 gate 读取：CV45 在回放前，低 CV 在回放后。
+    const uint64_t u64SubmitCv = commandVersionOf(jsCmd);
+    lineage::AtomicOutboxGateState lineageGate;
+    bool bGateRead = false;
+    if (u64SubmitCv >= cmd::kAtomicOutboxCommandVersion) {
+        std::string strGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strGateError)) {
+            return applyStorageFailureResult(strGateError);
+        }
+        bGateRead = true;
+        if (!lineageGate.m_bMarker) {
+            return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                               "原子 outbox 尚未激活，拒绝 cv45 标注提交",
+                               Json::object());
+        }
+    }
     if (workflow::enabled(*m_meta) || bQualityMode) {
         if (!workflowActorAllowed(strProjectId, jsCmd.value("actor_id", ""), jsCmd.value("session_digest", ""), "annotation.edit", jsCmd.value("now_ms", int64_t{0})))
             return applyResult(false, "forbidden", "标注权限或登录已改变", Json::object());
@@ -1792,6 +1913,20 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
             }
             return applyResult(true, "ok", "", jsCached);
         }
+    }
+    // 历史幂等回执已经在上方返回；走到这里的 pre-26 新命令在 marker 激活后同样必须
+    // 拒绝，不能因为版本旧就绕过 producer 边界。marker 缺失时保持历史 pre-26 语义。
+    if (!bGateRead) {
+        std::string strGateError;
+        if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strGateError)) {
+            return applyStorageFailureResult(strGateError);
+        }
+        bGateRead = true;
+    }
+    if (lineageGate.m_bMarker && u64SubmitCv < cmd::kAtomicOutboxCommandVersion) {
+        return applyResult(false, lineage::kAtomicOutboxRequiredCode,
+                           "原子 outbox 已激活，标注提交必须使用精确 cv45",
+                           Json::object());
     }
     if (const std::string strWorkflowError = workflow::submitError(*m_meta, jsCmd); !strWorkflowError.empty())
         return applyResult(false, "workflow_conflict", strWorkflowError, Json::object());
@@ -1960,15 +2095,26 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
                      {"evidence_refs", jsSource.value("evidence_refs", Json::array())}};
         }
         // 基准复核：只读当前标签 revision 与当前流程，不依赖 AI 任务是否存在。
+        std::set<std::string> setDraftEventIds;
+        for (const Json &jsEvent : jsDraft) {
+            if (jsEvent.is_object()) {
+                setDraftEventIds.insert(stringOrEmpty(jsEvent, "event_id"));
+            }
+        }
         for (const Json &jsSource : jsSources) {
             if (!jsSource.is_object() || !jsSource.contains("baseline_target")) {
                 return applyStorageFailureResult("AI 来源条目缺少基准");
+            }
+            // 事件已不在草稿中表示只是删除/保留墓碑：允许在基准过期后仍移除陈旧来源。
+            // 同一 event_id 重新出现（撤销）仍会走基准复核，避免用陈旧来源恢复。
+            if (!setDraftEventIds.contains(stringOrEmpty(jsSource, "event_id"))) {
+                continue;
             }
             std::string strBaselineCode;
             std::string strBaselineMessage;
             if (!aiSourceBaselineMatchesCurrent(*m_meta, strProjectId, strPackageId,
                                                  u64EpisodeIndex, jsSource["baseline_target"],
-                                                 strBaselineCode, strBaselineMessage)) {
+                                                 strBaselineCode, strBaselineMessage, nullptr)) {
                 if (strBaselineCode == "database_unavailable") {
                     return applyStorageFailureResult(strBaselineMessage);
                 }
@@ -2179,13 +2325,10 @@ std::string DistributedEngine::applySubmitAnnotationEpisode(const Json &jsCmd) {
     // JSONL 首行提取的紧凑配方；事实在此处按**实际分配**的新版本/Manifest/父版本与
     // 已核验 Blob 摘要组装，并与业务写同批进 outbox。历史 cv7/cv10 命令不进入本段。
     Json jsLineageOutbox = Json();
-    if (commandVersionOf(jsCmd) == cmd::kStateConsistencyCommandVersion || bAiSubmit) {
+    if (u64SubmitCv >= cmd::kStateConsistencyCommandVersion || bAiSubmit) {
         lineage::LineageStore lineageStore(*m_meta);
-        lineage::FeatureState lineageFeature;
-        if (!lineageStore.readFeature(lineageFeature)) {
-            return applyStorageFailureResult("血缘功能状态读取失败");
-        }
-        if (lineageFeature.m_bEnabled) {
+        // §11.1：enabled=false 时不产生新事实/不累积 outbox；marker 只决定 CV45 门控。
+        if (lineageGate.m_bEnabled) {
             const Json jsRecipe = jsCmd.value("lineage_recipe", Json());
             if (!jsRecipe.is_object()) {
                 return applyResult(false, "invalid_annotation",

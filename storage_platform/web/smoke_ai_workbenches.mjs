@@ -339,7 +339,7 @@ try {
   await annotation.locator("h1").waitFor();
 
   // ---- AI 标注：显式确认 → 合成 HTTP 结果 → 原生时间轴可编辑盒子 → 删除 ----
-  const startAnnotation = annotation.getByRole("button", { name: /开始 AI 标注/ });
+  const startAnnotation = annotation.getByRole("button", { name: /AI 标注/ });
   await startAnnotation.waitFor({ state: "visible" });
   assert.equal(tasks.length, 0, "确认前不得创建任何 AI 任务");
   await startAnnotation.click();

@@ -1,9 +1,9 @@
 // AI 标注面板与 AI 分段 QC 面板的展示契约测试。
 //
 // 覆盖：
-// - 标注面板：非 ready 无运行按钮；ready 但无注入入口不伪造按钮；一次显式外发确认
-//   含 host/model/modalities/range；running/failed/stale/result 生命周期；结果只展示
-//   可编辑草稿、added/ignored 计数与来源，不出现插入确认或正式提交按钮。
+// - 标注控制（工具栏按钮 + 一行紧凑状态）：非 ready/无入口时按钮禁用；一次显式外发
+//   确认列出 scope/host/model/modalities+相机/整集 range/结果边界/费用；running 时
+//   aria-busy；failed/stale/result 只经 role=status 活区呈现，不再有来源清单或草稿行。
 // - QC 面板：消费 buildSegmentQcView 的投影行；中文状态；当前/已过期；支持/问题/
 //   证据不足/未检查/超时互不混同；建议清洗；证据定位走注入回调而非拼 URL；无审批
 //   动作；规则 QA 独立说明；loading/error/empty 可访问。
@@ -231,6 +231,18 @@ const buttonByText = (tree, strText) =>
   nodeByName(tree, "button").find((n) => pageText(n).trim() === strText);
 const buttonContaining = (tree, strText) =>
   nodeByName(tree, "button").find((n) => pageText(n).includes(strText));
+const buttonByAriaLabel = (tree, strLabel) =>
+  nodeByName(tree, "button").find((n) => n.props?.["aria-label"] === strLabel);
+function nodeByRole(node, strRole, out = []) {
+  if (node === null || node === undefined || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    node.forEach((x) => nodeByRole(x, strRole, out));
+    return out;
+  }
+  if (node.props?.role === strRole) out.push(node);
+  nodeByRole(node.props?.children, strRole, out);
+  return out;
+}
 
 const hexId = (n) => n.toString(16).padStart(2, "0").repeat(16);
 const mkDraftItem = (n) => {
@@ -264,14 +276,16 @@ const kReadyProfile = {
   frozen_revision: "ann-rev-7",
   host: "api.r4.codes",
   model: "gpt-5",
-  modalities: ["图像", "状态"],
-  range: { start_us: 1_000_000, end_us: 2_000_000 },
+  // hook 把相机键并入图像模态（「图像（相机：…）」），授权框必须原样展示。
+  modalities: ["图像（相机：head）", "状态"],
+  // 整集范围：0 .. 权威 episode 时长（非整秒），与 hook 的新范围行为一致。
+  range: { start_us: 0, end_us: 15_949_000 },
 };
 
 // ============================================================================
-// 1. 标注面板：非 ready / 无注入入口时不伪造运行按钮
+// 1. 标注控制：紧凑按钮 + role=status 状态行；未就绪/无入口时按钮禁用
 // ============================================================================
-console.log("标注面板：未就绪与无运行入口");
+console.log("标注控制：未就绪与无运行入口");
 {
   const { React, runtime } = createHooks();
   const { load } = makeLoader(React);
@@ -281,23 +295,32 @@ console.log("标注面板：未就绪与无运行入口");
     lifecycle: { kind: "idle" },
     readiness: { kind: "not_ready", reason: "需要 READY 数据包与写入权限" },
   });
-  check(pageText(tree).includes("需要 READY 数据包与写入权限"), "未就绪原因可见");
-  check(buttonByText(tree, "开始 AI 标注…") === undefined, "未 ready 不显示运行按钮");
+  const jsDisabled = buttonByAriaLabel(tree, "AI 标注");
+  check(jsDisabled !== undefined, "工具栏按钮的可访问名为 AI 标注");
+  check(jsDisabled?.props.disabled === true, "未 ready 时按钮禁用");
   check(buttonByText(tree, "确认并开始") === undefined, "未 ready 不显示确认按钮");
+  const vDisabledStatus = nodeByRole(tree, "status");
+  check(vDisabledStatus.length === 1 &&
+        pageText(vDisabledStatus[0]).includes("需要 READY 数据包与写入权限"),
+    "状态行以 role=status 展示未就绪原因");
 
   tree = renderComponent(AiAnnotationPanel, runtime, {
     lifecycle: { kind: "idle" },
     readiness: { kind: "ready", profile: kReadyProfile },
   });
-  check(pageText(tree).includes("运行入口由调用方接入后才会出现"),
-    "ready 但无注入入口时说明等待调用方");
-  check(buttonByText(tree, "开始 AI 标注…") === undefined, "没有注入入口时不伪造运行按钮");
+  const jsNoEntry = buttonByAriaLabel(tree, "AI 标注");
+  check(jsNoEntry !== undefined && jsNoEntry.props.disabled === true,
+    "ready 但无注入入口时按钮保持禁用");
+  const vNoEntryStatus = nodeByRole(tree, "status");
+  check(vNoEntryStatus.length === 1 &&
+        pageText(vNoEntryStatus[0]).includes("运行入口由调用方接入后才会出现"),
+    "状态行说明运行入口未接入，不伪造请求");
 }
 
 // ============================================================================
 // 2. 标注面板：一次显式外发确认
 // ============================================================================
-console.log("标注面板：一次显式外发确认");
+console.log("标注控制：一次显式外发确认");
 {
   const { React, runtime } = createHooks();
   const { load } = makeLoader(React);
@@ -311,29 +334,39 @@ console.log("标注面板：一次显式外发确认");
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, props);
-  const jsStart = buttonByText(tree, "开始 AI 标注…");
-  check(jsStart !== undefined, "权威 ready 且有入口时显示运行按钮");
-  check(pageText(tree).includes("api.r4.codes") && pageText(tree).includes("gpt-5"),
-    "ready 摘要展示 expected host/model");
-  check(pageText(tree).includes("图像、状态") && pageText(tree).includes("1.000 s"),
-    "ready 摘要展示 modalities/range");
-  check(pageText(tree).includes("运行可能产生 provider 费用"),
-    "运行按钮附近提示可能产生 provider 费用");
+  const jsStart = buttonByAriaLabel(tree, "AI 标注");
+  check(jsStart !== undefined, "权威 ready 且有入口时显示 AI 标注按钮");
+  check(jsStart?.props.disabled === false, "可授权时按钮可点");
+  check(jsStart?.props["aria-busy"] === false, "空闲时 aria-busy=false");
+  check(pageText(jsStart).includes("AI 标注"), "按钮可见文字包含 AI 标注");
+  // UI 压缩后，端点/模型/模态/范围不再常驻工具栏，只出现在授权对话框里。
+  check(!pageText(tree).includes("api.r4.codes") && !pageText(tree).includes("gpt-5"),
+    "ready 时工具栏不再展示端点/模型摘要");
+  check(!pageText(tree).includes("0.000 s") && !pageText(tree).includes("15.949 s"),
+    "ready 时工具栏不再展示范围摘要");
 
   jsStart.props.onClick();
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, props);
   check(pageText(tree).includes("首次外发授权"), "运行前出现一次显式外发确认");
   check(pageText(tree).includes("确认并开始"), "确认按钮存在");
-  check(pageText(tree).includes("api.r4.codes") && pageText(tree).includes("gpt-5") &&
-        pageText(tree).includes("图像、状态") && pageText(tree).includes("2.000 s"),
-    "确认对话框列出 host/model/modalities/range");
+  const vDetailLabels = nodeByName(tree, "dt").map((n) => pageText(n).trim());
+  check(vDetailLabels.length === 7 &&
+        ["Scope", "冻结 revision", "端点", "模型", "授权输入", "结果边界", "可能费用"]
+          .every((label) => vDetailLabels.includes(label)),
+    "确认对话框保留全部七个明细行");
+  check(pageText(tree).includes("api.r4.codes") && pageText(tree).includes("gpt-5"),
+    "确认对话框列出端点/模型");
+  check(pageText(tree).includes("图像（相机：head）") && pageText(tree).includes("状态"),
+    "确认对话框列出模态并带出相机");
+  check(pageText(tree).includes("范围 0.000 s–15.949 s"),
+    "确认对话框列出完整整集范围 0.000 s–15.949 s");
   check(pageText(tree).includes("scope-ann-1") && pageText(tree).includes("ann-rev-7"),
     "确认对话框列出 scope 与冻结 revision");
   check(pageText(tree).includes("授权输入") && pageText(tree).includes("结果边界") &&
         pageText(tree).includes("可能产生 provider 费用"),
     "确认框明确授权输入、结果边界与可能费用");
-  check(nRun === 0, "确认前不调用运行入口");
+  check(nRun === 0, "确认前不调用运行入口（不创建任何外发任务）");
 
   buttonByText(tree, "确认并开始").props.onClick();
   await settle();
@@ -342,9 +375,10 @@ console.log("标注面板：一次显式外发确认");
   check(jsConfirmed !== null && jsConfirmed.consent_scope_id === "scope-ann-1" &&
         jsConfirmed.frozen_revision === "ann-rev-7" &&
         jsConfirmed.host === "api.r4.codes" && jsConfirmed.model === "gpt-5" &&
-        jsConfirmed.range.start_us === 1_000_000 &&
-        jsConfirmed.modalities.join(",") === "图像,状态",
-    "回调收到确认时冻结的完整 scope");
+        jsConfirmed.range.start_us === 0 &&
+        jsConfirmed.range.end_us === 15_949_000 &&
+        jsConfirmed.modalities.join(",") === "图像（相机：head）,状态",
+    "回调收到确认时冻结的完整 scope（含整集范围与相机）");
   check(jsConfirmed !== null && Object.isFrozen(jsConfirmed) &&
         Object.isFrozen(jsConfirmed.modalities) && Object.isFrozen(jsConfirmed.range),
     "回调 scope 及其嵌套字段被冻结");
@@ -367,7 +401,7 @@ console.log("标注面板：确认期间 profile 变化 fail closed");
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, propsA);
-  buttonByText(tree, "开始 AI 标注…").props.onClick();
+  buttonByAriaLabel(tree, "AI 标注").props.onClick();
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, propsA);
 
@@ -385,6 +419,46 @@ console.log("标注面板：确认期间 profile 变化 fail closed");
   check(nRun === 0, "确认期间 profile 变化时不调用下游运行入口");
   check(pageText(tree).includes("运行条件在确认期间已变化"),
     "profile 变化后显示 fail-closed 错误");
+  const vProfileAlert = nodeByRole(tree, "alert");
+  check(vProfileAlert.length === 1 &&
+        pageText(vProfileAlert[0]).includes("运行条件在确认期间已变化"),
+    "fail-closed 错误作为 role=alert 第二行展示");
+}
+
+// ============================================================================
+// 2b-b. 标注面板：确认期间整集范围变化 -> fail closed
+// ============================================================================
+console.log("标注面板：确认期间整集范围变化 fail closed");
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const { AiAnnotationPanel } = load("ai/AiAnnotationPanel.tsx");
+  let nRun = 0;
+  const fnRun = () => { nRun += 1; };
+  const propsA = {
+    lifecycle: { kind: "idle" },
+    readiness: { kind: "ready", profile: kReadyProfile },
+    onAuthorizeRun: fnRun,
+  };
+  let tree = renderComponent(AiAnnotationPanel, runtime, propsA);
+  buttonByAriaLabel(tree, "AI 标注").props.onClick();
+  await settle();
+  tree = renderComponent(AiAnnotationPanel, runtime, propsA);
+
+  const propsB = {
+    ...propsA,
+    readiness: {
+      kind: "ready",
+      profile: { ...kReadyProfile, range: { start_us: 0, end_us: 20_000_000 } },
+    },
+  };
+  tree = renderComponent(AiAnnotationPanel, runtime, propsB);
+  buttonByText(tree, "确认并开始").props.onClick();
+  await settle();
+  tree = renderComponent(AiAnnotationPanel, runtime, propsB);
+  check(nRun === 0, "确认期间整集范围变化时不调用下游运行入口");
+  check(pageText(tree).includes("运行条件在确认期间已变化"),
+    "整集范围变化后显示 fail-closed 错误");
 }
 
 // ============================================================================
@@ -403,7 +477,7 @@ console.log("标注面板：重复确认与取消");
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, props);
-  const jsStart = buttonByText(tree, "开始 AI 标注…");
+  const jsStart = buttonByAriaLabel(tree, "AI 标注");
   jsStart.props.onClick();
   jsStart.props.onClick();
   await settle();
@@ -415,7 +489,9 @@ console.log("标注面板：重复确认与取消");
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, props);
   check(nRun === 0, "取消确认不调用下游运行入口");
-  check(pageText(tree).includes("开始 AI 标注…"), "取消后仍可重新发起确认");
+  const jsAfterCancel = buttonByAriaLabel(tree, "AI 标注");
+  check(jsAfterCancel !== undefined && jsAfterCancel.props.disabled === false,
+    "取消后按钮仍可点，可重新发起确认");
 }
 
 // ============================================================================
@@ -434,7 +510,7 @@ console.log("标注面板：确认期间 lifecycle/callback 变化 fail closed")
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, propsA);
-  buttonByText(tree, "开始 AI 标注…").props.onClick();
+  buttonByAriaLabel(tree, "AI 标注").props.onClick();
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, propsA);
 
@@ -462,7 +538,7 @@ console.log("标注面板：确认期间 lifecycle/callback 变化 fail closed")
     onAuthorizeRun: fnA,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, propsA);
-  buttonByText(tree, "开始 AI 标注…").props.onClick();
+  buttonByAriaLabel(tree, "AI 标注").props.onClick();
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, propsA);
 
@@ -488,7 +564,7 @@ console.log("标注面板：确认期间 lifecycle/callback 变化 fail closed")
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiAnnotationPanel, runtime, propsA);
-  buttonByText(tree, "开始 AI 标注…").props.onClick();
+  buttonByAriaLabel(tree, "AI 标注").props.onClick();
   await settle();
   tree = renderComponent(AiAnnotationPanel, runtime, propsA);
 
@@ -506,9 +582,9 @@ console.log("标注面板：确认期间 lifecycle/callback 变化 fail closed")
 }
 
 // ============================================================================
-// 3. 标注面板：running/failed/stale
+// 3. 标注控制：running/failed/stale 只经 role=status 活区呈现
 // ============================================================================
-console.log("标注面板：running/failed/stale 生命周期");
+console.log("标注控制：running/failed/stale 生命周期");
 {
   const { React, runtime } = createHooks();
   const { load } = makeLoader(React);
@@ -518,30 +594,40 @@ console.log("标注面板：running/failed/stale 生命周期");
     lifecycle: { kind: "running", message: "正在分析 3 个窗口" },
     readiness: { kind: "ready", profile: kReadyProfile },
   });
-  check(pageText(tree).includes("正在分析 3 个窗口"), "running 展示进度说明");
-  check(nodeByName(tree, "p").some((n) => n.props.role === "status"), "running 有可访问状态");
-  check(buttonByText(tree, "开始 AI 标注…") === undefined, "running 不重复显示运行按钮");
+  const jsRunning = buttonByAriaLabel(tree, "AI 标注");
+  check(jsRunning !== undefined && jsRunning.props["aria-busy"] === true,
+    "running 时按钮 aria-busy=true");
+  check(jsRunning?.props.disabled === true, "running 时按钮禁用，不重复发起");
+  const vRunningStatus = nodeByRole(tree, "status");
+  check(vRunningStatus.length === 1 &&
+        pageText(vRunningStatus[0]).includes("正在分析 3 个窗口"),
+    "running 状态行展示进度说明");
+  check(vRunningStatus[0].props["aria-live"] === "polite", "状态行是 polite 活区");
 
   tree = renderComponent(AiAnnotationPanel, runtime, {
     lifecycle: { kind: "failed", message: "上游超时" },
     readiness: { kind: "ready", profile: kReadyProfile },
   });
-  check(pageText(tree).includes("AI 标注失败") && pageText(tree).includes("上游超时"),
-    "failed 如实展示错误");
-  check(nodeByName(tree, "p").some((n) => n.props.role === "alert"), "failed 使用 alert");
+  const vFailedStatus = nodeByRole(tree, "status");
+  check(vFailedStatus.length === 1 &&
+        pageText(vFailedStatus[0]).includes("AI 标注失败：上游超时"),
+    "failed 经状态行如实展示「AI 标注失败：<message>」");
+  check(nodeByRole(tree, "alert").length === 0, "普通失败不伪装成确认 fail-closed");
 
   tree = renderComponent(AiAnnotationPanel, runtime, {
     lifecycle: { kind: "stale", reason: "任务来源版本已变化" },
     readiness: { kind: "ready", profile: kReadyProfile },
   });
-  check(pageText(tree).includes("已过期") && pageText(tree).includes("不会加入当前草稿"),
-    "stale 明确不会加入当前草稿");
+  const vStaleStatus = nodeByRole(tree, "status");
+  check(vStaleStatus.length === 1 &&
+        pageText(vStaleStatus[0]).includes("AI 结果已过期：任务来源版本已变化"),
+    "stale 经状态行展示「AI 结果已过期：<reason>」");
 }
 
 // ============================================================================
-// 4. 标注面板：result 只展示可编辑草稿，无插入/正式提交动作
+// 4. 标注控制：result 只在状态行报告计数，不再占位来源/逐条草稿
 // ============================================================================
-console.log("标注面板：result 草稿摘要与来源");
+console.log("标注控制：result 计数与无插入动作");
 {
   const { React, runtime } = createHooks();
   const { load } = makeLoader(React);
@@ -551,19 +637,21 @@ console.log("标注面板：result 草稿摘要与来源");
     lifecycle: { kind: "result", items: vItems, ignored_count: 2 },
     readiness: { kind: "ready", profile: kReadyProfile },
   });
-  check(pageText(tree).includes("已加入草稿 7 条 · 忽略 2 条"), "added/ignored 计数可见");
-  check(pageText(tree).includes("可直接在时间轴编辑、删除或撤销"), "指明原生编辑/删除/撤销");
-  check(pageText(tree).includes("不会自动提交正式标注"), "明确不会自动正式提交");
-  check(pageText(tree).includes("label-1") && pageText(tree).includes("label-5"),
-    "草稿项列表有界展示前 5 条");
-  check(!pageText(tree).includes("label-6") && !pageText(tree).includes("label-7"),
-    "超出上限的草稿项不在列表展开");
-  check(pageText(tree).includes("另有 2 条草稿"), "超限草稿有有界提示");
-  check(pageText(tree).includes("来源") && pageText(tree).includes("task-1"),
-    "展示来源映射");
-  check(pageText(tree).includes("等 4 个来源"), "来源列表有界");
-  check(nodeByName(tree, "button").length === 0,
+  const vResultStatus = nodeByRole(tree, "status");
+  check(vResultStatus.length === 1 &&
+        pageText(vResultStatus[0]).includes("已加入草稿 7 条 · 忽略 2 条"),
+    "result 状态行展示 added/ignored 计数");
+  check(!pageText(tree).includes("label-1") && !pageText(tree).includes("task-1") &&
+        !pageText(tree).includes("另有 2 条草稿") && !pageText(tree).includes("等 4 个来源"),
+    "不再渲染来源清单与逐条草稿行");
+  check(buttonByText(tree, "确认并开始") === undefined &&
+        !nodeByName(tree, "button").some((n) => /提交/.test(pageText(n))),
     "result 没有插入确认或正式提交按钮");
+  const vResultButtons = nodeByName(tree, "button");
+  check(vResultButtons.length === 1 &&
+        vResultButtons[0].props["aria-label"] === "AI 标注" &&
+        vResultButtons[0].props.disabled === true,
+    "result 仅保留一个禁用的 AI 标注按钮");
 }
 
 // ============================================================================
@@ -624,9 +712,10 @@ console.log("QC 面板：中文状态、建议与证据定位");
     rows,
     onSeekEvidence: (nTime) => { nSeek = nTime; },
   });
-  check(pageText(tree).includes("AI 分段检查") && pageText(tree).includes("QC_SEGMENT_REVIEW v2"),
-    "展示 AI 分段检查与 v2 契约标识");
-  check(pageText(tree).includes("规则 QA 结果独立"), "说明规则 QA 独立");
+  check(pageText(tree).includes("AI 分段质检") &&
+        !pageText(tree).includes("QC_SEGMENT_REVIEW v2"),
+    "展示用户向标题，不显示内部 prompt 版本");
+  check(!pageText(tree).includes("规则 QA 结果独立"), "移除重复的功能边界说明段落");
   check(pageText(tree).includes("支持") && pageText(tree).includes("发现问题") &&
         pageText(tree).includes("证据不足") && pageText(tree).includes("检查超时") &&
         pageText(tree).includes("未检查"),
@@ -657,7 +746,7 @@ console.log("QC 面板：loading/error/empty");
   const { AiSegmentQcPanel, toAiSegmentQcPanelRows } = load("ai/AiSegmentQcPanel.tsx");
 
   let tree = renderComponent(AiSegmentQcPanel, runtime, { rows: [], loading: true });
-  check(pageText(tree).includes("正在读取 AI 分段检查"), "loading 文案可见");
+  check(pageText(tree).includes("正在读取检查结果"), "loading 文案可见");
   check(nodeByName(tree, "p").some((n) => n.props.role === "status"), "loading 有可访问状态");
 
   tree = renderComponent(AiSegmentQcPanel, runtime, {
@@ -668,7 +757,16 @@ console.log("QC 面板：loading/error/empty");
   check(nodeByName(tree, "p").some((n) => n.props.role === "alert"), "error 使用 alert");
 
   tree = renderComponent(AiSegmentQcPanel, runtime, { rows: [] });
-  check(pageText(tree).includes("尚未检查任何固定分段"), "empty 文案可见");
+  check(pageText(tree).includes("尚未运行分段质检"), "empty 文案简洁可见");
+  tree = renderComponent(AiSegmentQcPanel, runtime, {
+    rows: [],
+    runReadiness: { kind: "not_ready", reason: "AI 能力未启用", hint: "管理员需激活项目 QC" },
+    onAuthorizeRun: () => {},
+  });
+  const jsBlockedStart = buttonByText(tree, "AI 质检未就绪");
+  check(jsBlockedStart !== undefined && jsBlockedStart.props.disabled === true,
+    "未就绪时启动按钮显示明确阻塞状态且不可点击");
+  check(pageText(tree).includes("管理员需激活项目 QC"), "未就绪仍给出下一步提示");
 
   const row = {
     event_id: "e1",
@@ -721,12 +819,11 @@ console.log("QC 面板：启动入口与冻结上下文");
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiSegmentQcPanel, runtime, props);
-  const jsStart = buttonByText(tree, "启动 AI 分段检查…");
-  check(jsStart !== undefined, "QC ready 且有入口时显示启动按钮");
-  check(pageText(tree).includes("冻结 submission sub-1") &&
-        pageText(tree).includes("round 2") &&
-        pageText(tree).includes("运行可能产生 provider 费用"),
-    "QC 摘要展示冻结 submission/round 与费用提示");
+  const jsStart = buttonByText(tree, "启动 AI 质检");
+  check(jsStart !== undefined, "QC ready 时面板内显示启动按钮");
+  check(!pageText(tree).includes("api.r4.codes") &&
+        !pageText(tree).includes("deepseek-v4.1-flash"),
+    "结果面板不重复列出外发配置");
 
   jsStart.props.onClick();
   await settle();
@@ -764,7 +861,7 @@ console.log("QC 面板：确认期间上下文变化 fail closed");
     onAuthorizeRun: fnRun,
   };
   let tree = renderComponent(AiSegmentQcPanel, runtime, propsA);
-  buttonByText(tree, "启动 AI 分段检查…").props.onClick();
+  buttonByText(tree, "启动 AI 质检").props.onClick();
   await settle();
   tree = renderComponent(AiSegmentQcPanel, runtime, propsA);
 
@@ -796,7 +893,7 @@ console.log("QC 面板：重复启动只打开一个确认");
     onAuthorizeRun: () => { nRun += 1; },
   };
   let tree = renderComponent(AiSegmentQcPanel, runtime, props);
-  const jsStart = buttonByText(tree, "启动 AI 分段检查…");
+  const jsStart = buttonByText(tree, "启动 AI 质检");
   jsStart.props.onClick();
   jsStart.props.onClick();
   await settle();

@@ -30,7 +30,12 @@ inline bool internalMayRun(const std::string &strOp) {
     return strOp == "lineage_ingest" || strOp == "lineage_outbox_ack" ||
            strOp == "lineage_backfill_task" || strOp == "lineage_rebuild" ||
            strOp == "lineage_review_drain" || strOp == "lineage_import_state" ||
-           strOp == "lineage_maintenance_v1";
+           strOp == "lineage_maintenance_v1" ||
+           strOp == "lineage_report_blob_retire" ||
+           strOp == "lineage_report_blob_retire_complete" ||
+           strOp == "lineage_report_blob_adopt_scan" ||
+           strOp == "lineage_report_blob_retire_scan" ||
+           strOp == "lineage_projection_v1";
 }
 
 /**
@@ -41,15 +46,28 @@ inline bool internalMayRun(const std::string &strOp) {
  */
 inline std::string requiredPermissionFor(const std::string &strOp) {
     if (strOp == "lineage_admin") return "admin";
+    // cv45：独立激活 op 是全局管理动作；不进入 internal 白名单。
+    if (strOp == "lineage_atomic_outbox_activate_v1") return "admin";
     if (strOp == "lineage_import_commit") return "data.manage";
     if (strOp == "lineage_conflict_resolve") return "data.manage";
     if (strOp == "lineage_query_publish") return "data.read";
+    // cv47 Phase A：stage/chunk-commit/publish 是只读 trace/impact 的副作用，沿用现有
+    // trace 的 data.read 授权语义；不得借发布动作抬到 data.manage。gate 激活是全局管理
+    // 动作；逻辑 purge 保持 data.manage。
+    if (strOp == "lineage_report_blob_stage_v1") return "data.read";
+    if (strOp == "lineage_report_blob_chunk_commit_v1") return "data.read";
+    if (strOp == "lineage_report_blob_publish_v1") return "data.read";
+    if (strOp == "lineage_report_blob_purge_v1") return "data.manage";
+    if (strOp == "lineage_report_blob_gate_activate_v1") return "admin";
+    if (strOp == "lineage_report_blob_retire_gate_activate_v1") return "admin";
     if (strOp == "lineage_query_purge") return "data.manage";
     if (strOp == "lineage_query_purge_v2") return "data.manage";
     if (strOp == "lineage_import_transition") return "data.manage";
     // 创建补登记/重建：外部须管理权限；internal 走白名单（后台执行已登记任务）。
     if (strOp == "lineage_backfill_task") return "data.manage";
     if (strOp == "lineage_rebuild") return "admin";
+    // CV46：公开重建 API 以管理员权限启动；维护续跑走 internal 白名单。
+    if (strOp == "lineage_projection_v1") return "admin";
     return std::string();
 }
 

@@ -224,6 +224,35 @@ for (const vReq of vEmpty) {
         `${vReq.method} user 为空 → 不发 X-User-ID`);
 }
 
+console.log("敏感请求：模型目录密钥只通过 HTTPS/回环发送，不缓存、不跟随重定向");
+{
+  const calls = [];
+  globalThis.location = { href: "https://admin.example/settings" };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return { ok: true, status: 200, json: async () => ({ models: [] }) };
+  };
+  const apiSensitive = new ApiClient({
+    endpoint: "https://storage.example", project: "p", user: "u", csrfToken: "csrf",
+    onCsrfFailed() {}, onUnauthorized() {},
+  });
+  await apiSensitive.send("POST", "/v1/admin/ai/openai-models", {
+    json: { base_url: "https://api.openai.com/v1", api_key: "sk-temporary" },
+    sensitive: true,
+  });
+  check(calls.length === 1 && calls[0].init.redirect === "error" &&
+        calls[0].init.cache === "no-store",
+    "敏感请求关闭重定向与缓存");
+  check(calls[0].init.body.includes("sk-temporary"), "敏感请求体可完成本次模型查询");
+
+  globalThis.location = { href: "http://admin.example/settings" };
+  await assert.rejects(apiSensitive.send("POST", "/v1/admin/ai/openai-models", {
+    json: { base_url: "https://api.openai.com/v1", api_key: "sk-temporary" },
+    sensitive: true,
+  }), TypeError);
+  check(calls.length === 1, "非 HTTPS 且非回环页面发请求前被拒绝");
+}
+
 console.log("请求头绑定：不走 request() 的裸 fetch 也必须绑定同一项目");
 // 为什么：预览索引与通用 Blob 读取各自 fetch，若不带头就会跟着会话当前项目跑，
 // 同一页面出现"普通接口按 P1 读、裸 fetch 按 P2 读"的错位。

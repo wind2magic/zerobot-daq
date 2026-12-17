@@ -312,7 +312,7 @@ EngineResult DistributedEngine::webLogin(const std::string &strUsername,
 }
 
 EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
-                                           const std::string &strProjectId) {
+                                           const std::string &strProjectId, bool bTouch) {
     if (!ensureFreshRead()) {
         return authError(503, "service_unavailable", "元数据未跟上 Leader，请重试");
     }
@@ -336,12 +336,26 @@ EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
         // 终态 generic 403：损坏/撤销/账户不符统一，不泄露具体状态。
         return authError(403, "forbidden", "专用会话无效");
     }
-    const auto optRaw = m_meta->getGeneric(MetaState::cfMeta(), keyWebSession(strSessionDigest));
-    if (!optRaw.has_value()) {
-        return authError(401, "unauthorized", "会话无效");
+    // no-touch 调用方（CV45 原子激活）必须区分缺键与真实读取失败；普通续期路径保持
+    // 既有语义：读取异常上抛，缺键/损坏按 401。
+    std::optional<WebSessionRecord> optSession;
+    try {
+        const auto optRaw =
+            m_meta->getGeneric(MetaState::cfMeta(), keyWebSession(strSessionDigest));
+        if (!optRaw.has_value()) {
+            return authError(401, "unauthorized", "会话无效");
+        }
+        optSession = decodeWebSession(*optRaw);
+    } catch (const std::exception &) {
+        if (!bTouch) {
+            return authError(503, "service_unavailable", "会话元数据读取失败，请重试");
+        }
+        throw;
     }
-    const auto optSession = decodeWebSession(*optRaw);
     if (!optSession.has_value()) {
+        if (!bTouch) {
+            return authError(503, "service_unavailable", "会话记录损坏，请重试");
+        }
         return authError(401, "unauthorized", "会话无效");
     }
     // - 已移除的客户端会话类别不能获得浏览器或程序会话权限。
@@ -376,21 +390,23 @@ EngineResult DistributedEngine::webSession(const std::string &strSessionDigest,
     // - 避免写放大）。
     // - 刷新也是会话存活证据的一部分：提交失败不能被吞掉后继续返回 200，
     // 否则活跃会话会在旧last_seen_at 上被 GC，客户端却完全不知道续期没有落盘。
-    const auto optTouch = commit(cmd::encodeTouchWebSession(strSessionDigest, i64Now));
-    if (!optTouch.has_value()) {
-        return authError(503, "service_unavailable", "会话续期未提交，请重试");
-    }
-    try {
-        const Json jsTouch = parseJsonStrict(*optTouch, "touch_web_session 结果");
-        if (!jsTouch.value("ok", false)) {
-            const std::string strTouchCode = stringOrEmpty(jsTouch, "code");
-            if (strTouchCode == "unauthorized") {
-                return authError(401, "unauthorized", "会话无效");
-            }
-            return authError(503, "service_unavailable", "会话续期失败，请重试");
+    if (bTouch) {
+        const auto optTouch = commit(cmd::encodeTouchWebSession(strSessionDigest, i64Now));
+        if (!optTouch.has_value()) {
+            return authError(503, "service_unavailable", "会话续期未提交，请重试");
         }
-    } catch (const std::exception &) {
-        return authError(503, "service_unavailable", "会话续期结果不可解析，请重试");
+        try {
+            const Json jsTouch = parseJsonStrict(*optTouch, "touch_web_session 结果");
+            if (!jsTouch.value("ok", false)) {
+                const std::string strTouchCode = stringOrEmpty(jsTouch, "code");
+                if (strTouchCode == "unauthorized") {
+                    return authError(401, "unauthorized", "会话无效");
+                }
+                return authError(503, "service_unavailable", "会话续期失败，请重试");
+            }
+        } catch (const std::exception &) {
+            return authError(503, "service_unavailable", "会话续期结果不可解析，请重试");
+        }
     }
     WebSessionRecord record = *optSession;
     if (!strProjectId.empty()) {

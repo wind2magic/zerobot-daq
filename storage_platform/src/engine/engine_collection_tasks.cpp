@@ -44,6 +44,7 @@
 #include "engine/collection_plan_feedback.h"
 #include "engine/collection_plan_source.h"
 #include "engine/command.h"
+#include "engine/recollection_commitment.h"
 #include "engine/engine_internal.h"
 #include "engine/keycodec.h"
 #include "engine/metastate.h"
@@ -97,6 +98,7 @@ const std::set<std::string> &ctReadOperations() {
         "capability", "list", "get", "revision-list", "closure-export",
         "observation-export", "order-revision-list", "plan-feedback-template",
         "plan-feedback-get", "assignment-differences", "handover-get", "return-get",
+        "handover-list", "return-list",
         "collection-trace"};
     return s_setOperations;
 }
@@ -166,6 +168,8 @@ int ctHttpStatus(const std::string &strCode) {
         {"cancel_requested", 409},
         {"cancel_conflict", 409},
         {"order_superseded", 409},
+        {"recollection_conflict", 409},
+        {"recollection_quota_exceeded", 409},
         {"attribution_resolve_not_enabled", 409},
         {"subject_missing", 404},
         {"content_conflict", 409},
@@ -476,15 +480,17 @@ std::string ctAuditKey(const std::string &strProject, const std::string &strOper
 // transfer_id 固化“清单文件实际 SHA”，与 HTTP 幂等键无关。
 // transfer_id 在项目+方向上全局唯一，而不是任务内局部编号：同一项目里两个任务
 // 使用同一 transfer_id 必须冲突，不能各自形成互不相干的“同名交接”。
+std::string ctTransferPrefix(const std::string &strProject, bool bReturn) {
+    return std::string(bReturn ? "collection-task/handover-in/" : "collection-task/handover-out/") +
+           ctSeg(strProject) + "/";
+}
 std::string ctHandoverOutKey(const std::string &strProject,
                              const std::string &strTransferId) {
-    return "collection-task/handover-out/" + ctSeg(strProject) + "/" +
-           ctSeg(strTransferId);
+    return ctTransferPrefix(strProject, false) + ctSeg(strTransferId);
 }
 std::string ctReturnInKey(const std::string &strProject,
                           const std::string &strTransferId) {
-    return "collection-task/handover-in/" + ctSeg(strProject) + "/" +
-           ctSeg(strTransferId);
+    return ctTransferPrefix(strProject, true) + ctSeg(strTransferId);
 }
 // pending_reference 回流的暂存记录与最终回执分开保存：缺失的出站交接到达后，
 // 最终回执写入 handover-in，暂存记录保持不可变，供审计与首次声明重放。
@@ -731,6 +737,15 @@ bool ctTaskAcceptsDeliveryFacts(const Json &jsState) {
     return strStatus == "in_progress" || strStatus == "pending_acceptance";
 }
 
+// 进行中/待验收始终允许取消确认；cv>=49 后已结束（completed/cancelled）任务也
+// 允许补齐未确认执行单的持久化取消请求/确认回执，旧 <=48 命令维持历史拒绝语义。
+bool ctTaskAcceptsOrderCancel(const Json &jsState, bool bStrictRecollection) {
+    if (ctTaskAcceptsDeliveryFacts(jsState)) return true;
+    if (!bStrictRecollection) return false;
+    const std::string strStatus = ctStringField(jsState, "status");
+    return strStatus == "completed" || strStatus == "cancelled";
+}
+
 bool ctLifecycleWriteBlocked(const Json &jsState) {
     return ctTaskStatusPendingAcceptance(jsState) || ctTaskStatusCancelled(jsState);
 }
@@ -970,11 +985,195 @@ bool ctOrderCanRequestCancel(const Json &jsOrder) {
            (strStatus == "cancelled" && strDisposition == "cancel_unconfirmed");
 }
 
+// ---- 复采承诺（cv41） ----
+//
+// 承诺行由主动学习计划确认在同一项目下按任务 × 场景写入；采集任务只在草稿创建时
+// 只读核对容量，确认时把本任务目标原子累加进承诺行。没有承诺行且来源不是提案
+// 计划的旧任务完全不进入这些分支，保持 cv17/18/19/23 历史语义。
+
+bool ctExactFixedRef(const Json &jsActual, const Json &jsExpected);
+
+using CtRecollectionGuardFn = std::function<bool(const std::string &, const Json &)>;
+
+// 承诺行只有仍与计划确认版正文一致、且剩余目标或同范围未处置工作尚未结清时才
+// 允许继续占用/派工；记录损坏与已关闭都按冲突失败关闭。
+CtOutcome ctCheckRecollectionOpen(MetaState &meta, const Json &jsRow,
+                                  const CtRecollectionGuardFn &fnGuard,
+                                  bool bStrictOrderScope = true) {
+    bool bOpen = false;
+    if (!readRecollectionCommitmentOpen(meta, jsRow, fnGuard, bOpen,
+                                        bStrictOrderScope)) {
+        return CtOutcome::failure("recollection_conflict",
+                                  "复采承诺记录与计划不一致");
+    }
+    if (!bOpen) {
+        return CtOutcome::failure("recollection_conflict",
+                                  "复采承诺已结清或已关闭");
+    }
+    return CtOutcome::success(Json::object());
+}
+
+bool ctValidRecollectionMarker(const Json &jsMarker) {
+    if (!jsMarker.is_object()) return false;
+    const Json jsPlanRef = ctObjectField(jsMarker, "plan_ref");
+    if (!jsPlanRef.is_object()) return false;
+    const std::string strPlanId = ctStringField(jsPlanRef, "plan_id");
+    if (strPlanId.empty() || strPlanId.size() > kCtMaxIdBytes ||
+        ctUnsignedField(jsPlanRef, "revision") == 0 ||
+        !ctIsSha256(ctStringField(jsPlanRef, "sha256")) ||
+        !ctIsSha256(ctStringField(jsMarker, "proposal_digest"))) {
+        return false;
+    }
+    const uint64_t u64Target = ctUnsignedField(jsMarker, "target_count");
+    return u64Target > 0 && u64Target <= kCtMaxEpisodes;
+}
+
+CtOutcome ctRecollectionConflict(const std::string &strMessage,
+                                 Json jsDetails = Json::object()) {
+    return CtOutcome::failure("recollection_conflict", strMessage,
+                              std::move(jsDetails));
+}
+
+// 执行新派工（分配执行单、替换执行单、签发交接）或重新开启前，确认任务当前仍是
+// 承诺范围内仍有效的所有者。无承诺行且无任务标记时保持旧任务原样。
+CtOutcome ctCheckRecollectionOwner(MetaState &meta, const std::string &strProject,
+                                   const Json &jsState,
+                                   const CtRecollectionGuardFn &fnGuard,
+                                   bool bStrictOrderScope = true) {
+    const std::string strTaskId = ctStringField(jsState, "task_id");
+    const std::string strSceneId = ctStringField(jsState, "scene_id");
+    Json jsRow;
+    if (!readRecollectionCommitment(meta, strProject, strTaskId, strSceneId, jsRow)) {
+        return ctRecollectionConflict("复采承诺记录不可读");
+    }
+    const bool bHasMarker = jsState.contains("recollection_allocation");
+    if (jsRow.is_null()) {
+        if (bHasMarker) {
+            return ctRecollectionConflict("任务标记的复采承诺记录缺失");
+        }
+        return CtOutcome::success(Json::object());
+    }
+    if (!bHasMarker) {
+        bool bOpen = false;
+        if (!readRecollectionCommitmentOpen(meta, jsRow, fnGuard, bOpen,
+                                            bStrictOrderScope) ||
+            bOpen) {
+            return ctRecollectionConflict("该任务范围已被复采承诺占用");
+        }
+        return CtOutcome::success(Json::object());
+    }
+    const Json jsMarker = jsState["recollection_allocation"];
+    if (!ctValidRecollectionMarker(jsMarker)) {
+        return ctRecollectionConflict("任务复采额度标记损坏");
+    }
+    const Json jsMarkerPlanRef = ctObjectField(jsMarker, "plan_ref");
+    if (!ctExactFixedRef(jsMarkerPlanRef, ctObjectField(jsRow, "plan_ref")) ||
+        ctStringField(jsMarker, "proposal_digest") !=
+            ctStringField(jsRow, "proposal_digest")) {
+        return ctRecollectionConflict("任务复采额度与当前承诺不一致");
+    }
+    if (ctUnsignedField(jsMarker, "target_count") >
+        ctUnsignedField(jsRow, "allocated_count")) {
+        return ctRecollectionConflict("任务复采额度未计入当前承诺");
+    }
+    const CollectionPlanSource source = resolveCollectionPlanSource(
+        meta, strProject, jsMarkerPlanRef, strTaskId, strSceneId);
+    if (!source.m_bOk || !source.m_bCurrentConfirmed ||
+        !ctExactFixedRef(source.m_jsPlanRef, jsMarkerPlanRef)) {
+        return ctRecollectionConflict("复采承诺所属计划已失效或已被取代",
+                                      {{"plan_id", ctStringField(jsMarkerPlanRef,
+                                                                 "plan_id")},
+                                       {"revision", ctUnsignedField(jsMarkerPlanRef,
+                                                                    "revision")}});
+    }
+    return ctCheckRecollectionOpen(meta, jsRow, fnGuard, bStrictOrderScope);
+}
+
+// 建草稿时只读核对：来源必须与开放承诺的精确计划引用一致，指令逐字相同，
+// 目标不超过承诺剩余额度；不写承诺行，因此允许多份并发草稿。
+CtOutcome ctCheckRecollectionQuota(MetaState &meta, const std::string &strProject,
+                                    const CollectionPlanSource &source,
+                                    const Json &jsState, Json &jsRow,
+                                    const CtRecollectionGuardFn &fnGuard,
+                                    bool bStrictOrderScope = true) {
+    const std::string strTaskId = ctStringField(jsState, "task_id");
+    const std::string strSceneId = ctStringField(jsState, "scene_id");
+    const std::string strInstruction = ctStringField(jsState, "instruction");
+    const uint64_t u64Target = ctUnsignedField(jsState, "target_count");
+    if (!readRecollectionCommitment(meta, strProject, strTaskId, strSceneId, jsRow)) {
+        return ctRecollectionConflict("复采承诺记录不可读");
+    }
+    if (!source.m_bProposalBound) {
+        if (!jsRow.is_null()) {
+            bool bOpen = false;
+            if (!readRecollectionCommitmentOpen(meta, jsRow, fnGuard, bOpen,
+                                                bStrictOrderScope) ||
+                bOpen) {
+                return ctRecollectionConflict("该任务范围已被复采承诺占用");
+            }
+        }
+        jsRow = nullptr;
+        return CtOutcome::success(Json::object());
+    }
+    if (!source.m_bCurrentConfirmed || jsRow.is_null() ||
+        !ctExactFixedRef(source.m_jsPlanRef, ctObjectField(jsRow, "plan_ref"))) {
+        return ctRecollectionConflict("任务来源与当前复采承诺计划不一致");
+    }
+    if (strInstruction != ctStringField(jsRow, "instruction")) {
+        return ctRecollectionConflict("采集指令与已占用承诺不一致");
+    }
+    CtOutcome open = ctCheckRecollectionOpen(meta, jsRow, fnGuard, bStrictOrderScope);
+    if (!open.m_bOk) return open;
+    const uint64_t u64Allocated = ctUnsignedField(jsRow, "allocated_count");
+    const uint64_t u64CommittedTarget = ctUnsignedField(jsRow, "target_count");
+    const uint64_t u64Remaining = u64CommittedTarget - u64Allocated;
+    if (u64Target > u64Remaining) {
+        return CtOutcome::failure(
+            "recollection_quota_exceeded", "累计采集目标超过承诺额度",
+            {{"target_count", u64CommittedTarget},
+             {"allocated_count", u64Allocated},
+             {"remaining_target", u64Remaining},
+             {"requested_target", u64Target}});
+    }
+    return CtOutcome::success(Json::object());
+}
+
+// 已占用复采额度任务的修订正文只能改 owner/reason 等非额度字段；任务、场景、
+// 指令与目标在提交前和激活时都必须与当前状态及不可变标记逐字一致。
+CtOutcome ctValidateAllocatedRevisionFields(const Json &jsState,
+                                            const Json &jsActiveBody,
+                                            const Json &jsBody) {
+    if (!jsState.contains("recollection_allocation")) {
+        return CtOutcome::success(Json::object());
+    }
+    const Json jsMarker = jsState["recollection_allocation"];
+    if (!ctValidRecollectionMarker(jsMarker)) {
+        return ctRecollectionConflict("任务复采额度标记损坏");
+    }
+    if (ctStringField(jsBody, "task_id") != ctStringField(jsActiveBody, "task_id") ||
+        ctStringField(jsBody, "scene_id") !=
+            ctStringField(jsActiveBody, "scene_id") ||
+        ctStringField(jsBody, "instruction") !=
+            ctStringField(jsActiveBody, "instruction") ||
+        ctUnsignedField(jsBody, "target_count") !=
+            ctUnsignedField(jsActiveBody, "target_count") ||
+        ctUnsignedField(jsBody, "target_count") !=
+            ctUnsignedField(jsMarker, "target_count")) {
+        return ctRecollectionConflict(
+            "已占用复采额度的任务不能改变任务、场景、指令或目标");
+    }
+    if (jsBody.value("source", Json()) != jsActiveBody.value("source", Json())) {
+        return ctRecollectionConflict("已占用复采额度的任务不能切换计划来源");
+    }
+    return CtOutcome::success(Json::object());
+}
+
 // ---- 任务来源（cv19） ----
 
 CtOutcome ctResolveTaskSource(MetaState &meta, const std::string &strProject,
                               const Json &jsInput, const std::string &strTaskId,
-                              const std::string &strSceneId, Json &jsSourceOut) {
+                              const std::string &strSceneId, Json &jsSourceOut,
+                              CollectionPlanSource &source) {
     jsSourceOut = Json();
     if (!jsInput.contains("source")) return CtOutcome::success(Json::object());
     const Json &jsSource = jsInput["source"];
@@ -990,9 +1189,8 @@ CtOutcome ctResolveTaskSource(MetaState &meta, const std::string &strProject,
     if (ctStringField(jsSource, "kind") != "active_learning") {
         return CtOutcome::failure("invalid_request", "source.kind 必须是 active_learning");
     }
-    const CollectionPlanSource source =
-        resolveCollectionPlanSource(meta, strProject, jsSource.value("plan_ref", Json()),
-                                    strTaskId, strSceneId);
+    source = resolveCollectionPlanSource(meta, strProject, jsSource.value("plan_ref", Json()),
+                                         strTaskId, strSceneId);
     if (!source.m_bOk) {
         return CtOutcome::failure(source.m_strCode, source.m_strMessage,
                                   source.m_jsDetails);
@@ -2510,6 +2708,18 @@ Json ctBuildDetail(const Json &jsState, const CtCollections &collections,
         jsOut["revision_status"] = strRevisionStatus;
         jsOut["revision_created_at"] = jsReq.value("created_at", Json(nullptr));
     }
+    // 复采额度标记是任务级不可变事实；只在当前生效修订视图暴露，避免历史修订
+    // 视图把后来的额度误认为该修订自己的目标。
+    if (jsState.contains("recollection_allocation") &&
+        (!bScoped || u64ViewRevision == ctActiveRevision(jsState))) {
+        jsOut["recollection_allocation"] = jsState["recollection_allocation"];
+    }
+    // 结算记录是任务级终态事实；只在当前生效修订视图暴露，取消/缺额结项后客户端
+    // 可直接核对 released_count 与 mode，不必从审计记录反推。
+    if (jsState.contains("recollection_settlement") &&
+        (!bScoped || u64ViewRevision == ctActiveRevision(jsState))) {
+        jsOut["recollection_settlement"] = jsState["recollection_settlement"];
+    }
     return jsOut;
 }
 
@@ -2748,6 +2958,12 @@ struct CtContext {
     // true 当命令经 cv23 collection_task_completion_v1 提交：允许 pending_reference
     // 暂存、原子提升，并执行完成生命周期语义。
     bool m_bCompletionV1 = false;
+    // true 当命令经 cv42 collection_task_recollection_settlement_v1 提交：
+    // close 允许显式缺额结项，cancel 走复采额度结算；旧 cv17/18/23 语义不变。
+    bool m_bRecollectionSettlement = false;
+    // true 当命令版本 >= cv49（kRecollectionStrictCloseCommandVersion）：启用严格复采
+    // 结项校验、completed/cancelled 取消恢复与严格范围锁定；<=48 保留历史语义。
+    bool m_bStrictRecollectionClose = false;
     uint64_t m_u64ActiveRevision = 1;
     Json m_jsActiveRevisionBody = Json::object();
 };
@@ -3492,15 +3708,21 @@ CtOutcome ctHandleCreate(CtContext &ctx, const Json &jsInput,
                                   {{"collection_task_id", strCollectionTaskId}});
     }
     Json jsSource;
+    CollectionPlanSource source;
     if (jsInput.contains("source")) {
         if (!ctx.m_bPlanCommand) {
             return CtOutcome::failure(
                 "invalid_request", "带 source 的创建必须使用 collection_task_plan_v1");
         }
         CtOutcome sourceOutcome = ctResolveTaskSource(
-            ctx.m_meta, ctx.m_strProject, jsInput, strTaskId, strSceneId, jsSource);
+            ctx.m_meta, ctx.m_strProject, jsInput, strTaskId, strSceneId, jsSource, source);
         if (!sourceOutcome.m_bOk) return sourceOutcome;
     }
+    Json jsCommitment;
+    CtOutcome recollection = ctCheckRecollectionQuota(
+        ctx.m_meta, ctx.m_strProject, source, jsInput, jsCommitment, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
     Json jsState = {{"schema_version", 1},
                     {"project_id", ctx.m_strProject},
                     {"collection_task_id", strCollectionTaskId},
@@ -3561,10 +3783,11 @@ CtOutcome ctHandleConfirm(CtContext &ctx, const Json &jsInput,
         return CtOutcome::failure("invalid_state", "只有草稿任务可以确认",
                                   {{"status", ctStringField(jsState, "status")}});
     }
+    CollectionPlanSource source;
     if (jsState.contains("source")) {
         // 确认时重新冻结来源：计划修订必须仍是已确认、同项目、分组存在且目标为正。
         const Json jsSource = jsState["source"];
-        const CollectionPlanSource source = resolveCollectionPlanSource(
+        source = resolveCollectionPlanSource(
             ctx.m_meta, ctx.m_strProject, jsSource.value("plan_ref", Json()),
             ctStringField(jsState, "task_id"), ctStringField(jsState, "scene_id"));
         if (!source.m_bOk) {
@@ -3575,6 +3798,23 @@ CtOutcome ctHandleConfirm(CtContext &ctx, const Json &jsInput,
             return CtOutcome::failure("reference_mismatch",
                                       "冻结计划引用与当前已确认正文不一致");
         }
+    }
+    Json jsCommitment;
+    CtOutcome recollection = ctCheckRecollectionQuota(
+        ctx.m_meta, ctx.m_strProject, source, jsState, jsCommitment, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
+    if (!jsCommitment.is_null()) {
+        const uint64_t u64Target = ctUnsignedField(jsState, "target_count");
+        jsCommitment["allocated_count"] = ctUnsignedField(jsCommitment, "allocated_count") + u64Target;
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(),
+            recollectionCommitmentKey(ctx.m_strProject, ctStringField(jsState, "task_id"),
+                                     ctStringField(jsState, "scene_id")),
+            dumpJson(jsCommitment)));
+        jsState["recollection_allocation"] = {{"plan_ref", jsCommitment["plan_ref"]},
+                                               {"proposal_digest", jsCommitment["proposal_digest"]},
+                                               {"target_count", u64Target}};
     }
     jsState["ref"] = ctBuildTaskRef(jsState);
     jsState["status"] = "confirmed";
@@ -3602,6 +3842,10 @@ CtOutcome ctHandleAssign(CtContext &ctx, const Json &jsInput,
         return CtOutcome::failure("invalid_state", "任务确认后才能分配执行单",
                                   {{"status", strStatus}});
     }
+    CtOutcome recollection = ctCheckRecollectionOwner(
+        ctx.m_meta, ctx.m_strProject, jsState, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
     if (collections.m_vOrders.size() >= kCtMaxOrders) {
         return CtOutcome::failure("capacity_exceeded", "执行单数量超过上限");
     }
@@ -4117,6 +4361,10 @@ CtOutcome ctHandleIssue(CtContext &ctx, const Json &jsInput,
         return CtOutcome::failure("invalid_state", "只有进行中的任务可以签发交接",
                                   {{"status", ctStringField(jsState, "status")}});
     }
+    CtOutcome recollection = ctCheckRecollectionOwner(
+        ctx.m_meta, ctx.m_strProject, jsState, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
     CtCollections collections;
     if (!ctLoadCollections(ctx.m_meta, ctx.m_strProject, strTaskId, collections)) {
         return CtOutcome::failure("database_unavailable", "采集任务记录读取不完整");
@@ -5038,6 +5286,9 @@ CtOutcome ctHandleRevise(CtContext &ctx, const Json &jsInput,
     if (!bAnyField) {
         return CtOutcome::failure("no_changes", "修订未包含任何实际变化");
     }
+    CtOutcome recollection = ctValidateAllocatedRevisionFields(
+        jsState, jsActiveBody, jsBase);
+    if (!recollection.m_bOk) return recollection;
     if (jsActiveBody.contains("source")) {
         const Json jsGroup = ctObjectField(jsActiveBody["source"], "group");
         if (ctStringField(jsBase, "task_id") != ctStringField(jsGroup, "task_id") ||
@@ -5130,6 +5381,19 @@ CtOutcome ctHandleActivate(CtContext &ctx, const Json &jsInput,
     const std::string strReason = ctStringField(jsInput, "reason");
     if (!ctValidText(strReason, kCtMaxReasonBytes, true)) {
         return CtOutcome::failure("invalid_request", "激活原因必填");
+    }
+    CtOutcome recollection = ctCheckRecollectionOwner(
+        ctx.m_meta, ctx.m_strProject, jsState, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
+    recollection = ctValidateAllocatedRevisionFields(jsState, jsState, *optBody);
+    if (!recollection.m_bOk) return recollection;
+    if (ctStringField(*optBody, "task_id") != ctStringField(jsState, "task_id") ||
+        ctStringField(*optBody, "scene_id") != ctStringField(jsState, "scene_id")) {
+        recollection = ctCheckRecollectionOwner(
+            ctx.m_meta, ctx.m_strProject, *optBody, ctx.m_fnGuard,
+            ctx.m_bStrictRecollectionClose);
+        if (!recollection.m_bOk) return recollection;
     }
     // 当前修订只改生命周期元数据；旧正文/旧结项/旧返回证据保持不可变。
     Json jsOldMeta = ctReadRevisionMeta(ctx.m_meta, ctx.m_strProject, strTaskId, u64Active)
@@ -5298,6 +5562,10 @@ CtOutcome ctHandleOrderRevise(CtContext &ctx, const Json &jsInput,
     if (ctStringField(jsState, "status") != "in_progress") {
         return CtOutcome::failure("invalid_state", "只有进行中的任务可以替换执行单");
     }
+    CtOutcome recollection = ctCheckRecollectionOwner(
+        ctx.m_meta, ctx.m_strProject, jsState, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
     const std::string strTaskId = ctStringField(jsState, "collection_task_id");
     const std::string strOldOrderId = ctStringField(jsInput, "execution_order_id");
     const Json jsOldRef = jsInput.value("execution_order_ref", Json());
@@ -5435,9 +5703,9 @@ CtOutcome ctHandleCancelRequest(CtContext &ctx, const Json &jsInput,
     CtCollections collections;
     CtOutcome loaded = ctLoadStateForWrite(ctx, jsInput, jsState, collections);
     if (!loaded.m_bOk) return loaded;
-    if (!ctTaskAcceptsDeliveryFacts(jsState)) {
+    if (!ctTaskAcceptsOrderCancel(jsState, ctx.m_bStrictRecollectionClose)) {
         return CtOutcome::failure("invalid_state",
-                                  "只有进行中或待验收的任务可以请求取消执行单");
+                                  "当前任务状态不允许请求取消执行单");
     }
     const std::string strTaskId = ctStringField(jsState, "collection_task_id");
     const std::string strOrderId = ctStringField(jsInput, "execution_order_id");
@@ -5552,9 +5820,9 @@ CtOutcome ctHandleCancelConfirm(CtContext &ctx, const Json &jsInput,
     CtCollections collections;
     CtOutcome loaded = ctLoadStateForWrite(ctx, jsInput, jsState, collections);
     if (!loaded.m_bOk) return loaded;
-    if (!ctTaskAcceptsDeliveryFacts(jsState)) {
+    if (!ctTaskAcceptsOrderCancel(jsState, ctx.m_bStrictRecollectionClose)) {
         return CtOutcome::failure("invalid_state",
-                                  "只有进行中或待验收的任务可以确认取消执行单");
+                                  "当前任务状态不允许确认取消执行单");
     }
     const std::string strTaskId = ctStringField(jsState, "collection_task_id");
     const std::string strOrderId = ctStringField(jsInput, "execution_order_id");
@@ -7163,6 +7431,272 @@ CtOutcome ctApplyObservations(CtContext &ctx, Json &jsState, CtCollections &coll
     return CtOutcome::success(Json::object());
 }
 
+// ---- 复采额度结算（cv42） ----
+//
+// 结算只处理提案计划分配的采集任务：标记与当前承诺行必须逐字匹配 plan_ref/
+// proposal_digest，任务状态版本由命令携带做 CAS。取消/缺额结项与承诺递减、审计、
+// 幂等结果同批落盘，任一步失败都不留下部分释放。
+
+enum class CtPendingReturnScan { kNone, kSome, kError };
+
+CtPendingReturnScan ctScanPendingReturns(MetaState &meta, const std::string &strProject,
+                                         const std::string &strTaskId) {
+    std::vector<Json> vPending;
+    if (!ctScanRecords(meta, ctReturnPendingPrefix(strProject, strTaskId),
+                       "collection pending return", kCtMaxPendingReturns, vPending)) {
+        return CtPendingReturnScan::kError;
+    }
+    bool bUnresolved = false;
+    for (const Json &jsPending : vPending) {
+        if (ctStringField(jsPending, "project_id") != strProject ||
+            ctStringField(jsPending, "collection_task_id") != strTaskId) {
+            return CtPendingReturnScan::kError;
+        }
+        const std::string strTransferId =
+            ctStringField(jsPending, "transfer_id");
+        if (!ctValidTransferId(strTransferId)) return CtPendingReturnScan::kError;
+        // pending 键在提升后仍不可变保留；存在同 transfer_id 的最终回流回执时
+        // 该声明已经提升，不再算未决证据。最终记录损坏按扫描失败处理。
+        const auto optFinalRaw = meta.getGeneric(
+            MetaState::cfMeta(), ctReturnInKey(strProject, strTransferId));
+        if (!optFinalRaw.has_value()) {
+            bUnresolved = true;
+            continue;
+        }
+        try {
+            const Json jsFinal = parseJsonStrict(*optFinalRaw,
+                                                "collection return transfer");
+            if (!jsFinal.is_object() ||
+                ctStringField(jsFinal, "project_id") != strProject ||
+                ctStringField(jsFinal, "transfer_id") != strTransferId ||
+                ctStringField(jsFinal, "collection_task_id") != strTaskId) {
+                return CtPendingReturnScan::kError;
+            }
+        } catch (const std::exception &) {
+            return CtPendingReturnScan::kError;
+        }
+    }
+    return bUnresolved ? CtPendingReturnScan::kSome : CtPendingReturnScan::kNone;
+}
+
+// cancelled 必须来自持久化 cancel-request + cancel-confirm 回执，不能只凭执行单
+// 正文里的自由文本 status/disposition 释放额度。
+bool ctOrderCancelConfirmationPersisted(MetaState &meta, const std::string &strProject,
+                                        const std::string &strTaskId,
+                                        const Json &jsOrder) {
+    if (ctStringField(jsOrder, "status") != "cancelled" ||
+        ctStringField(jsOrder, "disposition") != "cancel_confirmed") {
+        return false;
+    }
+    const std::string strOrderId = ctStringField(jsOrder, "execution_order_id");
+    const std::string strRequestId = ctStringField(jsOrder, "cancel_request_id");
+    const std::string strRecordId = ctStringField(jsOrder, "cancel_record_id");
+    if (!ctValidTransferId(strRequestId) || strRecordId.empty()) return false;
+    const auto optState = ctReadCancelState(meta, strProject, strTaskId, strOrderId);
+    if (!optState.has_value() || ctStringField(*optState, "status") != "confirmed" ||
+        ctStringField(*optState, "request_id") != strRequestId ||
+        ctStringField(*optState, "cancel_record_id") != strRecordId) {
+        return false;
+    }
+    const auto optConfirm = ctReadCancelConfirm(meta, strProject, strTaskId, strOrderId,
+                                                strRequestId);
+    if (!optConfirm.has_value() ||
+        ctStringField(*optConfirm, "cancel_record_id") != strRecordId) {
+        return false;
+    }
+    return true;
+}
+
+bool ctOrderSafelySettled(MetaState &meta, const std::string &strProject,
+                          const std::string &strTaskId, const Json &jsOrder) {
+    const std::string strStatus = ctStringField(jsOrder, "status");
+    const std::string strDisposition = ctStringField(jsOrder, "disposition");
+    if (strStatus == "closed" && strDisposition == "reported_done") return true;
+    if (strStatus == "cancelled") {
+        return ctOrderCancelConfirmationPersisted(meta, strProject, strTaskId, jsOrder);
+    }
+    return false;
+}
+
+CtOutcome ctValidateSettlementOrders(MetaState &meta, const std::string &strProject,
+                                     const std::string &strTaskId,
+                                     const std::vector<Json> &vOrders) {
+    for (const Json &jsOrder : vOrders) {
+        if (ctOrderSafelySettled(meta, strProject, strTaskId, jsOrder)) continue;
+        const std::string strStatus = ctStringField(jsOrder, "status");
+        const std::string strDisposition = ctStringField(jsOrder, "disposition");
+        if (strStatus == "cancelled") {
+            return CtOutcome::failure(
+                "invalid_state",
+                "执行单取消尚未确认，必须先取得持久化 cancel-confirmed 回执",
+                {{"execution_order_id",
+                  ctStringField(jsOrder, "execution_order_id")},
+                 {"status", strStatus},
+                 {"disposition", strDisposition},
+                 {"cancel_request_id",
+                  jsOrder.value("cancel_request_id", Json(nullptr))}});
+        }
+        return CtOutcome::failure(
+            "invalid_state", "仍有未安全结束的执行单，不能结算复采额度",
+            {{"execution_order_id",
+              ctStringField(jsOrder, "execution_order_id")},
+             {"status", strStatus},
+             {"disposition", strDisposition.empty() ? Json(nullptr)
+                                                    : Json(strDisposition)}});
+    }
+    return CtOutcome::success(Json::object());
+}
+
+// 统一结项执行单检查（HTTP 预检与 Raft apply 共用）：
+// - 缺额结算（bSettlement）与所有带 recollection_allocation 的复采任务均要求每条执行单
+//   通过 ctOrderSafelySettled（reported_done 或持久化 cancel-confirmed）；
+// - 非复采任务在严格生命周期模型下同时阻断 open+cancel_unconfirmed 与未确认 cancelled。
+CtOutcome ctValidateCloseOrders(MetaState &meta, const std::string &strProject,
+                                 const std::string &strTaskId, const Json &jsState,
+                                 const std::vector<Json> &vOrders, bool bSettlement,
+                                 bool bLifecycleStrict,
+                                 bool bStrictRecollectionClose) {
+    if (bSettlement ||
+        (bStrictRecollectionClose && jsState.contains("recollection_allocation"))) {
+        return ctValidateSettlementOrders(meta, strProject, strTaskId, vOrders);
+    }
+    const std::set<std::string> setSupersededOrders = ctSupersededOrderIds(vOrders);
+    for (const Json &jsOrder : vOrders) {
+        const std::string strOrderId = ctStringField(jsOrder, "execution_order_id");
+        const std::string strStatus = ctStringField(jsOrder, "status");
+        const std::string strDisposition = ctStringField(jsOrder, "disposition");
+        // 没有登记任何处置的 open 单一律阻止结项，历史旧单也不能被静默忽略。
+        if (strStatus == "open" && strDisposition.empty()) {
+            return CtOutcome::failure(
+                "invalid_state", "仍有未处置的执行单（含历史/被替换的旧单）",
+                {{"execution_order_id", strOrderId},
+                 {"order_revision", ctOrderRevision(jsOrder)},
+                 {"superseded", setSupersededOrders.contains(strOrderId)}});
+        }
+        // 严格生命周期下，cancel_unconfirmed 不管落在 open 还是 cancelled 上都不得充当已停止。
+        if (bLifecycleStrict &&
+            ((strStatus == "open" && strDisposition != "reported_done") ||
+             (strStatus == "cancelled" && strDisposition != "cancel_confirmed"))) {
+            return CtOutcome::failure(
+                "invalid_state", "执行单取消尚未确认，需使用 cancel-confirm 回执",
+                {{"execution_order_id", strOrderId},
+                 {"order_revision", ctOrderRevision(jsOrder)},
+                 {"superseded", setSupersededOrders.contains(strOrderId)},
+                 {"disposition", strDisposition}});
+        }
+    }
+    return CtOutcome::success(Json::object());
+}
+
+// 逐字核对任务不可变标记与当前承诺行；不要求计划仍为 confirmed/cancelled 的特定
+// 状态，但任何缺失、损坏或不同版本都失败关闭。
+CtOutcome ctLoadSettlementAllocation(MetaState &meta, const std::string &strProject,
+                                     const Json &jsState, Json &jsMarker,
+                                     Json &jsCommitment) {
+    jsMarker = Json::object();
+    jsCommitment = Json(nullptr);
+    if (!jsState.contains("recollection_allocation")) {
+        return ctRecollectionConflict("任务没有复采额度分配");
+    }
+    jsMarker = jsState["recollection_allocation"];
+    if (!ctValidRecollectionMarker(jsMarker)) {
+        return ctRecollectionConflict("任务复采额度标记损坏");
+    }
+    const std::string strTaskId = ctStringField(jsState, "task_id");
+    const std::string strSceneId = ctStringField(jsState, "scene_id");
+    Json jsRow;
+    if (!readRecollectionCommitment(meta, strProject, strTaskId, strSceneId, jsRow)) {
+        return ctRecollectionConflict("复采承诺记录不可读");
+    }
+    if (jsRow.is_null()) {
+        return ctRecollectionConflict("任务标记的复采承诺记录缺失");
+    }
+    if (ctStringField(jsRow, "project_id") != strProject ||
+        ctStringField(jsRow, "task_id") != strTaskId ||
+        ctStringField(jsRow, "scene_id") != strSceneId ||
+        !ctExactFixedRef(ctObjectField(jsRow, "plan_ref"),
+                         ctObjectField(jsMarker, "plan_ref")) ||
+        ctStringField(jsRow, "proposal_digest") !=
+            ctStringField(jsMarker, "proposal_digest") ||
+        ctUnsignedField(jsMarker, "target_count") >
+            ctUnsignedField(jsRow, "allocated_count")) {
+        return ctRecollectionConflict("任务复采额度与当前承诺不一致");
+    }
+    jsCommitment = std::move(jsRow);
+    return CtOutcome::success(Json::object());
+}
+
+Json ctSettlementReleaseWrite(const std::string &strProject, const Json &jsCommitment,
+                              uint64_t u64Release) {
+    Json jsRow = jsCommitment;
+    jsRow["allocated_count"] =
+        ctUnsignedField(jsCommitment, "allocated_count") - u64Release;
+    return {{"row", std::move(jsRow)},
+            {"key", recollectionCommitmentKey(strProject,
+                                              ctStringField(jsCommitment, "task_id"),
+                                              ctStringField(jsCommitment, "scene_id"))}};
+}
+
+Json ctBuildSettlementRecord(const CtContext &ctx, const Json &jsState,
+                             const Json &jsMarker, const std::string &strMode,
+                             uint64_t u64Qualified, uint64_t u64Released,
+                             const Json &jsClosure = Json::object()) {
+    Json jsSettlement = {
+        {"schema_version", 1},
+        {"kind", "recollection_settlement"},
+        {"project_id", ctx.m_strProject},
+        {"collection_task_id", ctStringField(jsState, "collection_task_id")},
+        {"plan_ref", jsMarker.value("plan_ref", Json::object())},
+        {"proposal_digest", ctStringField(jsMarker, "proposal_digest")},
+        {"target_count", ctUnsignedField(jsMarker, "target_count")},
+        {"qualified_count", u64Qualified},
+        {"released_count", u64Released},
+        {"mode", strMode},
+        {"created_at", ctx.m_strCreatedAt},
+        {"created_by", ctx.m_strActor},
+        {"state_version", ctUnsignedField(jsState, "state_version")}};
+    if (!jsClosure.empty()) {
+        jsSettlement["closure_id"] = ctStringField(jsClosure, "closure_id");
+        jsSettlement["closure_seq"] = ctUnsignedField(jsClosure, "closure_seq");
+    }
+    return jsSettlement;
+}
+
+bool ctSettlementRecordValid(const Json &jsState, const Json &jsMarker,
+                             const std::string &strProject,
+                             std::string &strModeOut, uint64_t &u64ReleasedOut) {
+    strModeOut.clear();
+    u64ReleasedOut = 0;
+    const auto iterSettlement = jsState.find("recollection_settlement");
+    if (iterSettlement == jsState.end()) return true;
+    if (!iterSettlement->is_object()) return false;
+    const Json &jsSettlement = *iterSettlement;
+    uint64_t u64Released = 0;
+    if (ctUnsignedField(jsSettlement, "schema_version") != 1 ||
+        ctStringField(jsSettlement, "kind") != "recollection_settlement" ||
+        ctStringField(jsSettlement, "project_id") != strProject ||
+        ctStringField(jsSettlement, "collection_task_id") !=
+            ctStringField(jsState, "collection_task_id") ||
+        !ctExactFixedRef(ctObjectField(jsSettlement, "plan_ref"),
+                         ctObjectField(jsMarker, "plan_ref")) ||
+        ctStringField(jsSettlement, "proposal_digest") !=
+            ctStringField(jsMarker, "proposal_digest") ||
+        ctUnsignedField(jsSettlement, "target_count") !=
+            ctUnsignedField(jsMarker, "target_count") ||
+        !ctJsonUnsigned(jsSettlement.value("released_count", Json()), u64Released) ||
+        u64Released > ctUnsignedField(jsMarker, "target_count")) {
+        return false;
+    }
+    const std::string strMode = ctStringField(jsSettlement, "mode");
+    if (strMode != "cancel" && strMode != "partial_close" &&
+        strMode != "full_close") {
+        return false;
+    }
+    strModeOut = strMode;
+    u64ReleasedOut = u64Released;
+    return true;
+}
+
 CtOutcome ctHandleRefresh(CtContext &ctx, const Json &jsInput,
                           std::vector<MetaState::RawWrite> &vWrites) {
     Json jsState;
@@ -7285,45 +7819,52 @@ CtOutcome ctHandleClose(CtContext &ctx, const Json &jsInput,
         return CtOutcome::failure("invalid_state",
                                   "只有进行中或待验收的任务可以结项");
     }
+    const bool bSettlement = ctx.m_bRecollectionSettlement;
+    Json jsSettlementMarker;
+    Json jsSettlementCommitment;
+    uint64_t u64SettlementRelease = 0;
+    if (bSettlement) {
+        if (!ctBoolField(jsInput, "accept_shortfall")) {
+            return CtOutcome::failure(
+                "invalid_request", "复采缺额结项必须显式 accept_shortfall=true");
+        }
+        if (jsState.contains("recollection_settlement")) {
+            return ctRecollectionConflict("任务复采额度已经结算，不能重复释放");
+        }
+        CtOutcome allocation = ctLoadSettlementAllocation(
+            ctx.m_meta, ctx.m_strProject, jsState, jsSettlementMarker,
+            jsSettlementCommitment);
+        if (!allocation.m_bOk) return allocation;
+        const CtPendingReturnScan ePending =
+            ctScanPendingReturns(ctx.m_meta, ctx.m_strProject,
+                                 ctStringField(jsState, "collection_task_id"));
+        if (ePending == CtPendingReturnScan::kError) {
+            return CtOutcome::failure("database_unavailable",
+                                      "pending 回流记录不可读");
+        }
+        if (ePending == CtPendingReturnScan::kSome) {
+            return CtOutcome::failure(
+                "invalid_state", "存在尚未提升的 pending_reference 回流，不能结算");
+        }
+    }
     CtCollections activeCollections;
     CtCollections &activeRef = ctx.m_bV2 ? activeCollections : collections;
     if (ctx.m_bV2) {
         activeCollections = ctFilterCollectionsForRevision(collections,
                                                             ctx.m_u64ActiveRevision);
     }
-    const std::set<std::string> setSupersededOrders =
-        ctSupersededOrderIds(collections.m_vOrders);
     if (collections.m_vOrders.empty()) {
         return CtOutcome::failure("invalid_state", "任务没有执行单，不能结项");
     }
     // 结项闸门覆盖全部修订（含被替换/历史旧单），而不是只看当前修订；旧单必须用
-    // 既有 dispose/cancel 工作流显式登记结束或未确认取消，避免历史任务死锁。
+    // 既有 dispose/cancel 工作流显式登记结束或确认取消，避免历史任务死锁。
     const bool bLifecycleStrict =
         ctx.m_bV2 || ctUnsignedField(jsState, "order_lifecycle_model") >= 2;
-    for (const Json &jsOrder : collections.m_vOrders) {
-        const std::string strOrderId = ctStringField(jsOrder, "execution_order_id");
-        const std::string strStatus = ctStringField(jsOrder, "status");
-        const std::string strDisposition = ctStringField(jsOrder, "disposition");
-        // 没有登记任何处置的 open 单一律阻止结项，历史旧单也不能被静默忽略。
-        if (strStatus == "open" && strDisposition.empty()) {
-            return CtOutcome::failure(
-                "invalid_state", "仍有未处置的执行单（含历史/被替换的旧单）",
-                {{"execution_order_id", strOrderId},
-                 {"order_revision", ctOrderRevision(jsOrder)},
-                 {"superseded", setSupersededOrders.contains(strOrderId)}});
-        }
-        // 迁移任务里 cancelled 必须来自持久化取消确认；自由文本 cancel_unconfirmed
-        // 只作为 open + 显式处置保留，不得被当成已停止。
-        if (bLifecycleStrict && strStatus == "cancelled" &&
-            strDisposition != "cancel_confirmed") {
-            return CtOutcome::failure(
-                "invalid_state", "执行单取消尚未确认，需使用 cancel-confirm 回执",
-                {{"execution_order_id", strOrderId},
-                 {"order_revision", ctOrderRevision(jsOrder)},
-                 {"superseded", setSupersededOrders.contains(strOrderId)},
-                 {"disposition", strDisposition}});
-        }
-    }
+    CtOutcome orders = ctValidateCloseOrders(
+        ctx.m_meta, ctx.m_strProject, ctStringField(jsState, "collection_task_id"),
+        jsState, collections.m_vOrders, bSettlement, bLifecycleStrict,
+        ctx.m_bStrictRecollectionClose);
+    if (!orders.m_bOk) return orders;
     if (collections.m_vClosures.size() >= kCtMaxClosures) {
         return CtOutcome::failure("capacity_exceeded", "结项记录数量超过上限");
     }
@@ -7370,10 +7911,29 @@ CtOutcome ctHandleClose(CtContext &ctx, const Json &jsInput,
         : ctUnsignedField(jsState, "target_count");
     Json jsCounts = ctComputeCounts(jsState, activeRef.m_vOrders, vEffectiveEpisodes,
                                     u64EffectiveRevision, u64CloseTarget);
-    if (ctUnsignedField(jsCounts, "qualified_count") <
-        ctUnsignedField(jsCounts, "target_count")) {
+    const uint64_t u64Qualified = ctUnsignedField(jsCounts, "qualified_count");
+    const bool bTargetMet = u64Qualified >= ctUnsignedField(jsCounts, "target_count");
+    if (!bTargetMet && !bSettlement) {
         return CtOutcome::failure("target_not_met", "重新核验后仍未达到目标",
                                   {{"counts", jsCounts}});
+    }
+    if (bSettlement) {
+        if (ctUnsignedField(jsSettlementMarker, "target_count") != u64CloseTarget) {
+            return ctRecollectionConflict("任务目标与复采额度标记不一致");
+        }
+        if (ctUnsignedField(jsCounts, "pending_count") > 0 ||
+            ctUnsignedField(jsCounts, "delivery_pending_count") > 0) {
+            return CtOutcome::failure(
+                "invalid_state", "仍有待处理或未交付的 Episode，不能缺额结项",
+                {{"counts", jsCounts}});
+        }
+        if (!bTargetMet) {
+            u64SettlementRelease = u64CloseTarget - u64Qualified;
+        }
+        if (u64SettlementRelease > ctUnsignedField(jsSettlementCommitment,
+                                                   "allocated_count")) {
+            return ctRecollectionConflict("释放额度超过当前承诺分配");
+        }
     }
     const uint64_t u64ClosureSeq = ctUnsignedField(jsState, "closure_seq") + 1;
     const std::string strClosureId =
@@ -7382,13 +7942,15 @@ CtOutcome ctHandleClose(CtContext &ctx, const Json &jsInput,
             .substr(0, 32);
     jsState["status"] = "completed";
     jsState["closure_seq"] = u64ClosureSeq;
-    jsState["qualified_count"] = ctUnsignedField(jsCounts, "qualified_count");
-    jsState["target_met"] = uint64_t{1};
+    jsState["qualified_count"] = u64Qualified;
+    jsState["target_met"] = bTargetMet ? uint64_t{1} : uint64_t{0};
     jsState["last_full_observed_at"] = ctx.m_strCreatedAt;
     jsState["observation_complete"] = true;
     jsState["observation_status"] = "complete";
     jsState["updated_at"] = ctx.m_strCreatedAt;
     jsState["state_version"] = ctUnsignedField(jsState, "state_version") + 1;
+    const std::set<std::string> setSupersededOrders =
+        ctSupersededOrderIds(collections.m_vOrders);
     Json jsRemaining = Json::array();
     for (const Json &jsOrder : collections.m_vOrders) {
         const std::string strOrderId = ctStringField(jsOrder, "execution_order_id");
@@ -7429,12 +7991,27 @@ CtOutcome ctHandleClose(CtContext &ctx, const Json &jsInput,
         {"at", ctx.m_strCreatedAt},
         {"observed_at", ctx.m_strCreatedAt},
         {"counts", jsCounts},
-        {"target_met", true},
+        {"target_met", bTargetMet},
         {"attribution_overlay_recheck_failed", bAnyOverlayInvalid},
         {"state_version", ctUnsignedField(jsState, "state_version")},
         {"episode_evidence_count", static_cast<uint64_t>(jsEpisodeEvidence.size())},
         {"episode_evidence_sha256", sha256Hex(canonicalJson(jsEpisodeEvidence))},
         {"remaining_order_dispositions", jsRemaining}};
+    if (bSettlement) {
+        const Json jsSettlement = ctBuildSettlementRecord(
+            ctx, jsState, jsSettlementMarker,
+            bTargetMet ? "full_close" : "partial_close", u64Qualified,
+            u64SettlementRelease, jsClosure);
+        jsClosure["recollection_settlement"] = jsSettlement;
+        jsState["recollection_settlement"] = jsSettlement;
+    }
+    if (bSettlement && u64SettlementRelease > 0) {
+        const Json jsRelease = ctSettlementReleaseWrite(
+            ctx.m_strProject, jsSettlementCommitment, u64SettlementRelease);
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(), ctStringField(jsRelease, "key"),
+            dumpJson(jsRelease["row"])));
+    }
     collections.m_vClosures.push_back(jsClosure);
     if (ctx.m_bV2) activeRef.m_vClosures.push_back(jsClosure);
     vWrites.push_back(MetaState::rawPut(
@@ -7455,6 +8032,11 @@ CtOutcome ctHandleClose(CtContext &ctx, const Json &jsInput,
                    {"reason", strReason},
                    {"counts", jsCounts},
                    {"revision", ctx.m_bV2 ? ctx.m_u64ActiveRevision : uint64_t{1}},
+                   {"target_met", bTargetMet},
+                   {"recollection_released_count", u64SettlementRelease},
+                   {"recollection_settlement_mode",
+                    bSettlement ? Json(bTargetMet ? "full_close" : "partial_close")
+                                : Json(nullptr)},
                    {"state_version", ctUnsignedField(jsState, "state_version")}});
     if (ctx.m_bV2) {
         return CtOutcome::success(ctBuildDetailWithOverlays(
@@ -7475,6 +8057,26 @@ CtOutcome ctHandleReopen(CtContext &ctx, const Json &jsInput,
     if (ctStringField(jsState, "status") != "completed") {
         return CtOutcome::failure("invalid_state", "只有已结项任务可以重新开启");
     }
+    if (jsState.contains("recollection_settlement")) {
+        std::string strMode;
+        uint64_t u64Released = 0;
+        if (!ctSettlementRecordValid(jsState, jsState.value("recollection_allocation",
+                                                            Json::object()),
+                                     ctx.m_strProject, strMode, u64Released)) {
+            return ctRecollectionConflict("任务复采结算记录损坏");
+        }
+        // 结算即终态：cancel/partial_close/full_close（含未释放额度的达标结项）都不得
+        // 重开。若允许重开，后续登记/回流/反馈会在原计划仍生效时继续累积信用并突破目标。
+        return CtOutcome::failure(
+            "recollection_conflict", "task_settled",
+            {{"reason", "task_settled"},
+             {"mode", strMode},
+             {"released_count", u64Released}});
+    }
+    CtOutcome recollection = ctCheckRecollectionOwner(
+        ctx.m_meta, ctx.m_strProject, jsState, ctx.m_fnGuard,
+        ctx.m_bStrictRecollectionClose);
+    if (!recollection.m_bOk) return recollection;
     const std::string strReason = ctStringField(jsInput, "reason");
     if (!ctValidText(strReason, kCtMaxReasonBytes, true)) {
         return CtOutcome::failure("invalid_request", "重新开启原因必填");
@@ -7604,6 +8206,144 @@ CtOutcome ctHandleCancel(CtContext &ctx, const Json &jsInput,
                   {{"status", "cancelled"},
                    {"reason", strReason},
                    {"counts", jsCounts},
+                   {"equipment_status_asserted", false},
+                   {"late_facts_credit", false},
+                   {"state_version", ctUnsignedField(jsState, "state_version")}});
+    return CtOutcome::success(ctBuildDetailForContext(ctx, jsState, collections));
+}
+
+// ---- 复采额度取消结算（cv42） ----
+//
+// 正常人工取消仍走 cv23；仅带复采额度标记的任务改走本处理器。取消只允许在所有
+// 执行单已安全结束/持久化确认取消且没有合格或待处理交付时执行，并一次性释放
+// 本任务全部未使用额度。confirmed 且无执行单/Episode 的任务可直接取消；已取消
+// 但尚无结算记录的旧任务也允许在同一 CAS 下补做释放。
+CtOutcome ctHandleRecollectionCancel(CtContext &ctx, const Json &jsInput,
+                                     std::vector<MetaState::RawWrite> &vWrites) {
+    Json jsState;
+    CtCollections collections;
+    CtOutcome loaded = ctLoadStateForWrite(ctx, jsInput, jsState, collections);
+    if (!loaded.m_bOk) return loaded;
+    const std::string strStatus = ctStringField(jsState, "status");
+    const bool bRepairCancelled = strStatus == "cancelled";
+    const bool bConfirmedWithoutDispatch = strStatus == "confirmed" &&
+                                           collections.m_vOrders.empty() &&
+                                           collections.m_vEpisodes.empty();
+    if (!bRepairCancelled && !ctTaskAcceptsDeliveryFacts(jsState) &&
+        !(ctx.m_bRecollectionSettlement && bConfirmedWithoutDispatch)) {
+        return CtOutcome::failure("invalid_state",
+                                  "只有进行中或待验收的任务可以取消",
+                                  {{"status", strStatus}});
+    }
+    if (jsState.contains("recollection_settlement")) {
+        return CtOutcome::failure("invalid_state", "任务复采额度已经结算",
+                                  {{"status", strStatus}});
+    }
+    Json jsMarker;
+    Json jsCommitment;
+    CtOutcome allocation = ctLoadSettlementAllocation(
+        ctx.m_meta, ctx.m_strProject, jsState, jsMarker, jsCommitment);
+    if (!allocation.m_bOk) return allocation;
+    const std::string strTaskId = ctStringField(jsState, "collection_task_id");
+    const CtPendingReturnScan ePending =
+        ctScanPendingReturns(ctx.m_meta, ctx.m_strProject, strTaskId);
+    if (ePending == CtPendingReturnScan::kError) {
+        return CtOutcome::failure("database_unavailable", "pending 回流记录不可读");
+    }
+    if (ePending == CtPendingReturnScan::kSome) {
+        return CtOutcome::failure(
+            "invalid_state", "存在尚未提升的 pending_reference 回流，不能取消");
+    }
+    CtOutcome orders = ctValidateSettlementOrders(
+        ctx.m_meta, ctx.m_strProject, strTaskId, collections.m_vOrders);
+    if (!orders.m_bOk) return orders;
+    // 生效归属覆盖行可能形成当前信用；取消无法重新核验覆盖证据，要求改走缺额结项。
+    std::vector<Json> vOverlays;
+    if (!ctLoadAttributionOverlays(ctx.m_meta, ctx.m_strProject, strTaskId,
+                                   vOverlays)) {
+        return CtOutcome::failure("database_unavailable", "归属覆盖行读取不完整");
+    }
+    if (std::any_of(vOverlays.begin(), vOverlays.end(), [](const Json &jsOverlay) {
+            return ctStringField(jsOverlay, "status") == "resolved";
+        })) {
+        return CtOutcome::failure(
+            "invalid_state", "存在生效归属覆盖行，请使用缺额结项完成复核与结算");
+    }
+    // 取消不得静默丢弃仍可能入账的交付：已交付但未排除/拒绝，或保存后尚未交付，
+    // 都必须先经重新核验的缺额结项或正常结项。
+    for (const Json &jsEpisode : collections.m_vEpisodes) {
+        const std::string strEpisodeId = ctStringField(jsEpisode, "episode_id");
+        const bool bDelivered = ctBoolField(jsEpisode, "delivered");
+        if (!bDelivered) {
+            if (ctStringField(jsEpisode, "recording_status") == "saved") {
+                return CtOutcome::failure(
+                    "invalid_state", "存在已保存但未交付的 Episode，不能取消",
+                    {{"episode_id", strEpisodeId},
+                     {"status", "delivery_pending"}});
+            }
+            continue;
+        }
+        const std::string strQualification =
+            ctStringField(jsEpisode, "qualification");
+        if (strQualification != "rejected" && strQualification != "excluded") {
+            return CtOutcome::failure(
+                "invalid_state", "存在合格或待处理交付，不能取消",
+                {{"episode_id", strEpisodeId},
+                 {"status", "pending_delivery"},
+                 {"qualification", strQualification}});
+        }
+    }
+    const std::string strReason = ctStringField(jsInput, "reason");
+    if (!ctValidText(strReason, kCtMaxReasonBytes, true)) {
+        return CtOutcome::failure("invalid_request", "取消原因必填");
+    }
+    const uint64_t u64Target = ctUnsignedField(jsMarker, "target_count");
+    if (u64Target > ctUnsignedField(jsCommitment, "allocated_count")) {
+        return ctRecollectionConflict("释放额度超过当前承诺分配");
+    }
+    const uint64_t u64Qualified = ctUnsignedField(
+        ctComputeCounts(jsState, collections.m_vOrders, collections.m_vEpisodes,
+                        ctx.m_bV2 ? ctx.m_u64ActiveRevision : 0,
+                        ctx.m_bV2
+                            ? ctUnsignedField(ctx.m_jsActiveRevisionBody,
+                                              "target_count", u64Target)
+                            : u64Target),
+        "qualified_count");
+    if (!bRepairCancelled) {
+        jsState["cancelled_at"] = ctx.m_strCreatedAt;
+        jsState["cancelled_by"] = ctx.m_strActor;
+    }
+    jsState["completion_lifecycle_model"] = uint64_t{1};
+    jsState["status"] = "cancelled";
+    jsState["cancel_reason"] = strReason;
+    jsState["cancel_counts"] =
+        ctComputeCountsForContext(ctx, jsState, collections);
+    jsState["cancel_observed_at"] = ctx.m_strCreatedAt;
+    jsState["qualified_count"] = u64Qualified;
+    jsState["target_met"] = uint64_t{0};
+    jsState["equipment_status_asserted"] = false;
+    jsState["updated_at"] = ctx.m_strCreatedAt;
+    jsState["state_version"] = ctUnsignedField(jsState, "state_version") + 1;
+    jsState["cancel_state_version"] =
+        ctUnsignedField(jsState, "state_version");
+    const Json jsSettlement = ctBuildSettlementRecord(
+        ctx, jsState, jsMarker, "cancel", u64Qualified, u64Target);
+    jsState["recollection_settlement"] = jsSettlement;
+    if (u64Target > 0) {
+        const Json jsRelease = ctSettlementReleaseWrite(
+            ctx.m_strProject, jsCommitment, u64Target);
+        vWrites.push_back(MetaState::rawPut(
+            MetaState::cfMeta(), ctStringField(jsRelease, "key"),
+            dumpJson(jsRelease["row"])));
+    }
+    vWrites.push_back(MetaState::rawPut(
+        MetaState::cfMeta(), ctStateKey(ctx.m_strProject, strTaskId), dumpJson(jsState)));
+    ctAppendAudit(vWrites, ctx, strTaskId,
+                  {{"status", "cancelled"},
+                   {"reason", strReason},
+                   {"counts", jsState["cancel_counts"]},
+                   {"recollection_released_count", u64Target},
+                   {"recollection_settlement_mode", "cancel"},
                    {"equipment_status_asserted", false},
                    {"late_facts_credit", false},
                    {"state_version", ctUnsignedField(jsState, "state_version")}});
@@ -8659,7 +9399,458 @@ EngineResult ctCollectionTraceRead(MetaState &meta, const std::string &strProjec
 
 }  // namespace
 
-// ---- 能力 ----
+bool readOpenCollectionScopes(MetaState &meta, const std::string &strProject,
+                              std::set<std::pair<std::string, std::string>> &setScopes,
+                              const Json *pPlanRef, bool bStrictOrderScope) {
+    constexpr std::size_t kTaskScanPageSize = 128;
+    const std::string strPrefix = ctStatePrefix(strProject);
+    std::string strCursor;
+    while (true) {
+        const MetaState::ScanPage page = meta.scanGenericWithKeysFrom(
+            MetaState::cfMeta(), strPrefix, strCursor, kTaskScanPageSize);
+        if (page.m_bError) return false;
+        for (const MetaState::RawEntry &entry : page.m_vEntries) {
+            Json jsState;
+            try {
+                jsState = parseJsonStrict(entry.m_strValue, "collection task state");
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!jsState.is_object() || ctStringField(jsState, "project_id") != strProject) {
+                return false;
+            }
+            if (pPlanRef != nullptr &&
+                !ctExactFixedRef(ctObjectField(ctObjectField(jsState,
+                                                             "recollection_allocation"),
+                                              "plan_ref"), *pPlanRef)) {
+                strCursor = entry.m_strKey;
+                continue;
+            }
+            const std::string strStatus = ctStringField(jsState, "status");
+            if (strStatus == "draft" || (!bStrictOrderScope && strStatus == "completed")) {
+                strCursor = entry.m_strKey;
+                continue;
+            }
+            // cv>=49（及只读严格核对）：无论已结项还是已取消，只要存在未安全结清的
+            // 执行单或 pending 回流，都不得释放该（任务, 场景）采集范围。
+            // 历史 <=48 重放保持旧语义（忽略 completed；cancelled 只按可否请求取消判）。
+            if (strStatus == "completed" || strStatus == "cancelled") {
+                const std::string strCollectionTaskId =
+                    ctStringField(jsState, "collection_task_id");
+                if (strCollectionTaskId.empty()) return false;
+                const CtPendingReturnScan ePending =
+                    ctScanPendingReturns(meta, strProject, strCollectionTaskId);
+                if (ePending == CtPendingReturnScan::kError) return false;
+                if (ePending == CtPendingReturnScan::kNone) {
+                    std::vector<Json> vOrders;
+                    if (!ctScanRecords(meta,
+                                       ctOrderPrefix(strProject, strCollectionTaskId),
+                                       "collection task order", kCtMaxOrders, vOrders)) {
+                        return false;
+                    }
+                    const bool bSettled = bStrictOrderScope
+                        ? std::all_of(
+                              vOrders.begin(), vOrders.end(), [&](const Json &jsOrder) {
+                                  return ctOrderSafelySettled(meta, strProject,
+                                                              strCollectionTaskId, jsOrder);
+                              })
+                        : std::none_of(
+                              vOrders.begin(), vOrders.end(), [&](const Json &jsOrder) {
+                                  return ctOrderCanRequestCancel(jsOrder);
+                              });
+                    if (bSettled) {
+                        strCursor = entry.m_strKey;
+                        continue;
+                    }
+                }
+            }
+            const std::string strTaskId = ctStringField(jsState, "task_id");
+            const std::string strSceneId = ctStringField(jsState, "scene_id");
+            if (strTaskId.empty() || strSceneId.empty()) return false;
+            setScopes.emplace(strTaskId, strSceneId);
+            strCursor = entry.m_strKey;
+        }
+        if (!page.m_bTruncated) break;
+        if (page.m_vEntries.empty()) return false;
+    }
+    return true;
+}
+
+// ---- 计划取消前的采集结算核对（cv42） ----
+//
+// 只读扫描该项目下绑定精确 plan_ref 的采集任务。任何绑定该计划的活跃任务、未处置
+// 执行单、pending 回流、待处理交付、没有最终反馈回执的合格批次，以及没有安全释放
+// 的取消任务都视为未结清。扫描/记录损坏一律返回 false，由调用方失败关闭。
+namespace {
+
+bool ctSettlementCreditRecordMatches(MetaState &meta, const std::string &strProject,
+                                     const std::string &strTaskId,
+                                     const Json &jsPlanRef, const Json &jsClosure,
+                                     const std::string &strBatchId,
+                                     const std::vector<Json> &vExpectedEpisodes,
+                                     const Json &jsReceipt, bool &bUnsettled) {
+    uint64_t u64RecordSeq = 0;
+    const uint64_t u64PlanRevision = ctUnsignedField(jsPlanRef, "revision");
+    const std::string strPlanId = ctStringField(jsPlanRef, "plan_id");
+    if (!ctJsonUnsigned(jsReceipt.value("record_seq", Json()), u64RecordSeq) ||
+        u64RecordSeq == 0 || u64PlanRevision == 0 || strPlanId.empty()) {
+        return false;
+    }
+    const std::string strRecordKey =
+        "active-learning/record/" + ctSeg(strProject) + "/" + ctSeg(strPlanId) + "/" +
+        ctPad20(u64PlanRevision) + "/" + ctPad20(u64RecordSeq);
+    const auto optAlRecord = ctReadRecord(meta, strRecordKey, "active learning recollection record");
+    if (!optAlRecord.has_value()) return false;
+    const Json jsOrigin = optAlRecord->value("collection_feedback_origin", Json::object());
+    const Json jsCredit = optAlRecord->value("credit", Json::object());
+    const Json jsCredited = jsCredit.value("credited", Json::array());
+    const Json jsPreparedRecord = optAlRecord->value("record", Json::object());
+    const uint64_t u64TaskRevision = ctRevisionOfRef(
+        jsClosure.value("task_ref", Json()), 1);
+    if (ctStringField(*optAlRecord, "project_id") != strProject ||
+        ctStringField(*optAlRecord, "plan_id") != strPlanId ||
+        ctUnsignedField(*optAlRecord, "revision") != u64PlanRevision ||
+        ctStringField(*optAlRecord, "kind") != "recollection" ||
+        !ctBoolField(*optAlRecord, "counts_toward_target") ||
+        ctStringField(jsOrigin, "collection_task_id") != strTaskId ||
+        ctUnsignedField(jsOrigin, "collection_task_revision") != u64TaskRevision ||
+        ctStringField(jsOrigin, "closure_id") != ctStringField(jsClosure, "closure_id") ||
+        ctStringField(jsOrigin, "collection_batch_id") != strBatchId ||
+        ctStringField(jsPreparedRecord, "result_id") !=
+            ctStringField(jsReceipt, "result_id") ||
+        ctUnsignedField(jsPreparedRecord, "revision") !=
+            ctUnsignedField(jsReceipt, "result_revision") ||
+        !jsCredited.is_array() ||
+        !ctSameFixedArtifact(ctObjectField(jsPreparedRecord, "artifact"),
+                             ctObjectField(jsReceipt, "artifact"))) {
+        return false;
+    }
+    std::map<std::string, Json> mapCredited;
+    for (const Json &jsEntry : jsCredited) {
+        const std::string strEpisodeId = ctStringField(jsEntry, "episode_id");
+        if (strEpisodeId.empty() || mapCredited.contains(strEpisodeId)) return false;
+        mapCredited[strEpisodeId] = jsEntry;
+    }
+    if (mapCredited.size() != vExpectedEpisodes.size()) {
+        bUnsettled = true;
+        return true;
+    }
+    for (const Json &jsEpisode : vExpectedEpisodes) {
+        const std::string strEpisodeId = ctStringField(jsEpisode, "episode_id");
+        const auto iterCredit = mapCredited.find(strEpisodeId);
+        if (iterCredit == mapCredited.end() ||
+            ctStringField(iterCredit->second, "source_group_id") !=
+                ctStringField(jsEpisode, "source_group_id") ||
+            ctStringField(iterCredit->second, "collection_batch_id") != strBatchId ||
+            ctStringField(iterCredit->second, "task_id") != ctStringField(jsEpisode, "task_id") ||
+            ctStringField(iterCredit->second, "scene_id") != ctStringField(jsEpisode, "scene_id") ||
+            ctStringField(iterCredit->second, "started_at") !=
+                ctStringField(jsEpisode, "started_at") ||
+            ctStringField(iterCredit->second, "result_id") != ctStringField(jsReceipt, "result_id") ||
+            ctUnsignedField(iterCredit->second, "result_revision") !=
+                ctUnsignedField(jsReceipt, "result_revision") ||
+            !ctBoolField(iterCredit->second, "counts_toward_target")) {
+            bUnsettled = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool ctSettlementClosureReceiptsSettled(MetaState &meta, const std::string &strProject,
+                                        const std::string &strTaskId,
+                                        const Json &jsPlanRef, const Json &jsClosure,
+                                        bool &bUnsettled) {
+    const std::string strClosureId = ctStringField(jsClosure, "closure_id");
+    const uint64_t u64ClosureSeq = ctUnsignedField(jsClosure, "closure_seq");
+    if (!ctIsTaskId(strClosureId) || u64ClosureSeq == 0) return false;
+    const auto optEvidence = ctReadRecord(
+        meta, ctClosureEvidenceKey(strProject, strTaskId, u64ClosureSeq),
+        "collection closure evidence");
+    if (!optEvidence.has_value()) return false;
+    const Json jsEpisodes = optEvidence->value("episodes", Json());
+    if (!jsEpisodes.is_array() ||
+        sha256Hex(canonicalJson(jsEpisodes)) !=
+            ctStringField(jsClosure, "episode_evidence_sha256")) {
+        return false;
+    }
+    const uint64_t u64Revision = ctRevisionOfRef(
+        jsClosure.value("task_ref", Json()), 1);
+    std::map<std::string, std::vector<Json>> mapQualifiedByBatch;
+    for (const Json &jsEpisode : jsEpisodes) {
+        if (!jsEpisode.is_object()) return false;
+        const bool bDelivered = ctBoolField(jsEpisode, "delivered");
+        if (!bDelivered) {
+            if (ctStringField(jsEpisode, "recording_status") == "saved") {
+                bUnsettled = true;
+            }
+            continue;
+        }
+        const std::string strQualification =
+            ctStringField(jsEpisode, "qualification");
+        if (strQualification == "rejected" || strQualification == "excluded") {
+            continue;
+        }
+        if (strQualification != "qualified") {
+            bUnsettled = true;
+            continue;
+        }
+        const std::string strBatchId =
+            ctStringField(jsEpisode, "collection_batch_id");
+        if (strBatchId.empty()) {
+            bUnsettled = true;
+            continue;
+        }
+        mapQualifiedByBatch[strBatchId].push_back(jsEpisode);
+    }
+    for (const auto &[strBatchId, vExpectedEpisodes] : mapQualifiedByBatch) {
+        const auto optReceipt = ctReadRecord(
+            meta,
+            ctPlanFeedbackReceiptKey(strProject, strTaskId, u64Revision,
+                                     strClosureId, strBatchId),
+            "collection plan feedback receipt");
+        if (!optReceipt.has_value()) {
+            bUnsettled = true;
+            continue;
+        }
+        if (ctStringField(*optReceipt, "project_id") != strProject ||
+            ctStringField(*optReceipt, "collection_task_id") != strTaskId ||
+            ctStringField(*optReceipt, "closure_id") != strClosureId ||
+            ctStringField(*optReceipt, "batch_id") != strBatchId ||
+            ctStringField(*optReceipt, "status") != "accepted" ||
+            !ctExactFixedRef(ctObjectField(*optReceipt, "plan_ref"), jsPlanRef)) {
+            return false;
+        }
+        if (!ctSettlementCreditRecordMatches(meta, strProject, strTaskId,
+                                             jsPlanRef, jsClosure, strBatchId,
+                                             vExpectedEpisodes, *optReceipt,
+                                             bUnsettled)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ctUnsettledTaskHasUnsafeDeliveries(const CtCollections &collections) {
+    for (const Json &jsEpisode : collections.m_vEpisodes) {
+        if (!ctBoolField(jsEpisode, "delivered")) {
+            if (ctStringField(jsEpisode, "recording_status") == "saved") return true;
+            continue;
+        }
+        const std::string strQualification =
+            ctStringField(jsEpisode, "qualification");
+        if (strQualification != "rejected" && strQualification != "excluded") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ctUnsettledTaskScan(MetaState &meta, const std::string &strProject,
+                         const Json &jsPlanRef, const Json &jsState,
+                         bool &bUnsettled) {
+    const std::string strTaskId = ctStringField(jsState, "collection_task_id");
+    const std::string strStatus = ctStringField(jsState, "status");
+    if (!ctIsTaskId(strTaskId)) return false;
+    const Json jsMarker = jsState.value("recollection_allocation", Json());
+    if (!ctValidRecollectionMarker(jsMarker) ||
+        !ctExactFixedRef(ctObjectField(jsMarker, "plan_ref"), jsPlanRef)) {
+        return false;
+    }
+    switch (ctScanPendingReturns(meta, strProject, strTaskId)) {
+        case CtPendingReturnScan::kError:
+            return false;
+        case CtPendingReturnScan::kSome:
+            bUnsettled = true;
+            break;
+        case CtPendingReturnScan::kNone:
+            break;
+    }
+    if (strStatus == "draft") return false;
+    if (strStatus == "confirmed" || strStatus == "in_progress" ||
+        strStatus == "pending_acceptance") {
+        bUnsettled = true;
+        return true;
+    }
+    CtCollections collections;
+    if (!ctLoadCollections(meta, strProject, strTaskId, collections)) return false;
+    for (const Json &jsOrder : collections.m_vOrders) {
+        if (!ctOrderSafelySettled(meta, strProject, strTaskId, jsOrder)) {
+            bUnsettled = true;
+        }
+    }
+    if (strStatus == "cancelled") {
+        std::string strMode;
+        uint64_t u64Released = 0;
+        const bool bHasSettlement = jsState.contains("recollection_settlement");
+        if (!ctSettlementRecordValid(jsState, jsMarker, strProject, strMode,
+                                     u64Released)) {
+            return false;
+        }
+        if (!bHasSettlement) {
+            // 旧正常取消没有释放额度；必须由 cv42 结算修复后才能取消计划。
+            bUnsettled = true;
+        } else if (strMode != "cancel" ||
+                   u64Released != ctUnsignedField(jsMarker, "target_count")) {
+            return false;
+        }
+        if (ctUnsettledTaskHasUnsafeDeliveries(collections)) bUnsettled = true;
+        return true;
+    }
+    if (strStatus != "completed") return false;
+    std::string strMode;
+    uint64_t u64Released = 0;
+    if (!ctSettlementRecordValid(jsState, jsMarker, strProject, strMode,
+                                 u64Released)) {
+        return false;
+    }
+    if (jsState.contains("recollection_settlement") && strMode == "cancel") {
+        return false;
+    }
+    if (ctUnsignedField(jsState, "target_met") == 0 &&
+        !jsState.contains("recollection_settlement")) {
+        return false;
+    }
+    if (collections.m_vClosures.empty()) return false;
+    for (const Json &jsClosure : collections.m_vClosures) {
+        if (!ctSettlementClosureReceiptsSettled(meta, strProject, strTaskId,
+                                                jsPlanRef, jsClosure,
+                                                bUnsettled)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool readUnsettledRecollectionTasks(MetaState &meta, const std::string &strProject,
+                                    const Json &jsPlanRef, bool &bUnsettled) {
+    bUnsettled = false;
+    const std::string strPlanId = ctStringField(jsPlanRef, "plan_id");
+    if (!ctValidText(strPlanId, kCtMaxIdBytes, false) ||
+        ctUnsignedField(jsPlanRef, "revision") == 0 ||
+        !ctIsSha256(ctStringField(jsPlanRef, "sha256"))) {
+        return false;
+    }
+    const std::string strPrefix = ctStatePrefix(strProject);
+    std::string strCursor;
+    while (true) {
+        const MetaState::ScanPage page = meta.scanGenericWithKeysFrom(
+            MetaState::cfMeta(), strPrefix, strCursor, 128);
+        if (page.m_bError) return false;
+        for (const MetaState::RawEntry &entry : page.m_vEntries) {
+            Json jsState;
+            try {
+                jsState = parseJsonStrict(entry.m_strValue, "collection task state");
+            } catch (const std::exception &) {
+                return false;
+            }
+            strCursor = entry.m_strKey;
+            if (!jsState.is_object() || ctStringField(jsState, "project_id") != strProject) {
+                return false;
+            }
+            if (!jsState.contains("recollection_allocation")) continue;
+            const Json jsMarker = jsState.value("recollection_allocation", Json());
+            if (!ctValidRecollectionMarker(jsMarker)) return false;
+            if (!ctExactFixedRef(ctObjectField(jsMarker, "plan_ref"), jsPlanRef)) {
+                continue;
+            }
+            if (!ctUnsettledTaskScan(meta, strProject, jsPlanRef, jsState, bUnsettled)) {
+                return false;
+            }
+        }
+        if (!page.m_bTruncated) return true;
+        if (page.m_vEntries.empty()) return false;
+    }
+}
+
+bool readRecollectionTaskSummary(MetaState &meta, const std::string &strProject,
+                                const Json &jsPlanRef, Json &jsSummary) {
+    jsSummary = Json::object();
+    const std::string strPlanId = ctStringField(jsPlanRef, "plan_id");
+    if (!ctValidText(strProject, kCtMaxIdBytes, false) ||
+        !ctIsTaskId(strPlanId) || ctUnsignedField(jsPlanRef, "revision") == 0 ||
+        !ctIsSha256(ctStringField(jsPlanRef, "sha256"))) {
+        return false;
+    }
+    constexpr std::size_t kMaxSummaryItems = 128;
+    Json jsItems = Json::array();
+    std::uint64_t u64MatchingTasks = 0;
+    std::uint64_t u64SettledTasks = 0;
+    std::uint64_t u64UnsettledTasks = 0;
+    bool bUnsettled = false;
+    const std::string strPrefix = ctStatePrefix(strProject);
+    std::string strCursor;
+    while (true) {
+        const MetaState::ScanPage page = meta.scanGenericWithKeysFrom(
+            MetaState::cfMeta(), strPrefix, strCursor, 128);
+        if (page.m_bError) return false;
+        for (const MetaState::RawEntry &entry : page.m_vEntries) {
+        Json jsState;
+        try {
+            jsState = parseJsonStrict(entry.m_strValue, "collection task state");
+        } catch (const std::exception &) {
+            return false;
+        }
+        strCursor = entry.m_strKey;
+        if (!jsState.is_object() || ctStringField(jsState, "project_id") != strProject) return false;
+        if (!jsState.contains("recollection_allocation")) continue;
+        const Json jsMarker = jsState.value("recollection_allocation", Json());
+        if (!ctValidRecollectionMarker(jsMarker)) return false;
+        if (!ctExactFixedRef(ctObjectField(jsMarker, "plan_ref"), jsPlanRef)) continue;
+        ++u64MatchingTasks;
+        bUnsettled = false;
+        if (!ctUnsettledTaskScan(meta, strProject, jsPlanRef, jsState, bUnsettled)) {
+            return false;
+        }
+        if (bUnsettled) {
+            ++u64UnsettledTasks;
+        } else {
+            ++u64SettledTasks;
+        }
+        if (jsItems.size() >= kMaxSummaryItems) continue;
+        CtCollections collections;
+        if (!ctLoadCollections(meta, strProject,
+                               ctStringField(jsState, "collection_task_id"), collections)) {
+            return false;
+        }
+        Json jsClosures = Json::array();
+        for (const Json &jsClosure : collections.m_vClosures) {
+            jsClosures.push_back({
+                {"closure_id", ctStringField(jsClosure, "closure_id")},
+                {"at", ctStringField(jsClosure, "at")},
+                {"target_met", ctBoolField(jsClosure, "target_met")},
+                {"counts", jsClosure.value("counts", Json::object())},
+                {"recollection_settlement",
+                 jsClosure.value("recollection_settlement", Json(nullptr))}});
+        }
+        jsItems.push_back({
+            {"collection_task_id", ctStringField(jsState, "collection_task_id")},
+            {"task_id", ctStringField(jsState, "task_id")},
+            {"scene_id", ctStringField(jsState, "scene_id")},
+            {"status", ctStringField(jsState, "status")},
+            {"target_count", ctUnsignedField(jsMarker, "target_count")},
+            {"allocation", jsMarker},
+            {"settlement", jsState.value("recollection_settlement", Json(nullptr))},
+            {"unsettled", bUnsettled},
+            {"closures", std::move(jsClosures)}});
+        }
+        if (!page.m_bTruncated) break;
+        if (page.m_vEntries.empty()) return false;
+    }
+    const bool bTruncated = u64MatchingTasks > kMaxSummaryItems;
+    jsSummary = {
+        {"status", "available"},
+        {"plan_ref", jsPlanRef},
+        {"task_count", u64MatchingTasks},
+        {"settled_task_count", u64SettledTasks},
+        {"unsettled_task_count", u64UnsettledTasks},
+        {"items", std::move(jsItems)},
+        {"truncated", bTruncated},
+        {"max_items", static_cast<std::uint64_t>(kMaxSummaryItems)}};
+    return true;
+}
 
 bool DistributedEngine::collectionTaskEnabled() {
     if (m_meta == nullptr || m_raft == nullptr) return false;
@@ -8753,6 +9944,32 @@ EngineResult DistributedEngine::collectionTaskRequest(
         return ctError(503, "database_unavailable", "元数据尚未跟上主节点，请重试");
     }
     const int64_t i64Now = epochMsNow();
+    const auto fnRecollectionSettlementEnabled = [&]() -> bool {
+        if (m_meta == nullptr || m_raft == nullptr || !m_raft->isVoter()) return false;
+        // 复用 cv23 完成生命周期的门控，再叠加 cv42 的版本与在途成员检查。
+        if (!collectionTaskCompletionV1Enabled()) return false;
+        if (onCommandVersion() < cmd::kRecollectionSettlementCommandVersion) return false;
+        const RaftNode::LineageAppendContext context = m_raft->lineageAppendContext();
+        if (context.m_u64ConfPendingIndex != 0) return false;
+        if (!m_raft->isLeader() &&
+            m_meta->maxCommandVersion() >= cmd::kRecollectionSettlementCommandVersion) {
+            return true;
+        }
+        return commandVersionAcceptedByPeers(
+            cmd::kRecollectionSettlementCommandVersion);
+    };
+    const auto fnRecollectionStrictCloseEnabled = [&]() -> bool {
+        if (!fnRecollectionSettlementEnabled()) return false;
+        if (onCommandVersion() < cmd::kRecollectionStrictCloseCommandVersion) return false;
+        const RaftNode::LineageAppendContext context = m_raft->lineageAppendContext();
+        if (context.m_u64ConfPendingIndex != 0) return false;
+        if (!m_raft->isLeader() &&
+            m_meta->maxCommandVersion() >= cmd::kRecollectionStrictCloseCommandVersion) {
+            return true;
+        }
+        return commandVersionAcceptedByPeers(
+            cmd::kRecollectionStrictCloseCommandVersion);
+    };
     const bool bWrite = ctWriteOperations().contains(strCanonical);
     const bool bCanManage =
         workflowActorAllowed(strProjectId, strUserId, strSessionDigest, "data.manage", i64Now);
@@ -8808,6 +10025,10 @@ EngineResult DistributedEngine::collectionTaskRequest(
                   collectionTaskEnabled() && collectionTaskCompletionV1Enabled()},
                  {"observation_export_enabled",
                   collectionTaskEnabled() && collectionTaskCompletionV1Enabled()},
+                 // 复采结算（cv42）：取消/缺额结项与额度释放。沿用完成生命周期
+                 // 门控并额外要求当前命令版本、在途成员与实际成员能力均支持 cv42。
+                 {"recollection_settlement_enabled",
+                  fnRecollectionSettlementEnabled()},
                  {"limits",
                   {{"max_return_episodes", static_cast<uint64_t>(kCtMaxReturnEpisodes)},
                    {"max_return_files", static_cast<uint64_t>(kCtMaxReturnFiles)},
@@ -8822,6 +10043,107 @@ EngineResult DistributedEngine::collectionTaskRequest(
         }
         if (strCanonical == "collection-trace") {
             return ctCollectionTraceRead(*m_meta, strProjectId, jsInput);
+        }
+        if (strCanonical == "handover-list" || strCanonical == "return-list") {
+            const bool bReturn = strCanonical == "return-list";
+            const std::string strTaskId = ctStringField(jsInput, "collection_task_id");
+            const uint64_t u64Limit = jsInput.contains("limit")
+                ? ctUnsignedField(jsInput, "limit") : kCtDefaultListLimit;
+            if (u64Limit == 0 || u64Limit > kCtMaxListLimit) {
+                return ctError(400, "invalid_request", "limit 必须在 1..200 之间");
+            }
+            const std::string strBinding = sha256Hex(
+                strProjectId + "/" + strTaskId + "/" + strCanonical) + ":";
+            unsigned nPhase = 0;
+            std::string strAfterId;
+            const std::string strCursor = ctStringField(jsInput, "cursor");
+            if (!strCursor.empty()) {
+                std::string strRaw;
+                if (!base64UrlDecode(strCursor, strRaw) ||
+                    !strRaw.starts_with(strBinding) || strRaw.size() <= strBinding.size()) {
+                    return ctError(400, "invalid_request", "cursor 无效或与当前任务列表不匹配");
+                }
+                const char chPhase = strRaw[strBinding.size()];
+                strAfterId = strRaw.substr(strBinding.size() + 1);
+                if ((chPhase != '0' && !(bReturn && chPhase == '1')) ||
+                    (!strAfterId.empty() && !ctValidTransferId(strAfterId))) {
+                    return ctError(400, "invalid_request", "cursor 无效");
+                }
+                nPhase = chPhase == '0' ? 0U : 1U;
+            }
+            const auto snapshot = m_meta->beginReadSnapshot();
+            std::string strValue;
+            using Lookup = MetaStateReadSnapshot::LookupStatus;
+            const auto eTask = snapshot.get(MetaState::cfMeta(),
+                                            ctStateKey(strProjectId, strTaskId), strValue);
+            if (eTask == Lookup::kAbsent) {
+                return ctError(404, "not_found", "采集任务不存在");
+            }
+            const auto fnReadError = [] {
+                return ctError(503, "database_unavailable", "交接记录读取不完整");
+            };
+            if (eTask != Lookup::kOk) return fnReadError();
+            try {
+                const Json jsTask = parseJsonStrict(strValue, "collection task state");
+                if (!jsTask.is_object() ||
+                    ctStringField(jsTask, "project_id") != strProjectId ||
+                    ctStringField(jsTask, "collection_task_id") != strTaskId) {
+                    return fnReadError();
+                }
+            } catch (const std::exception &) {
+                return fnReadError();
+            }
+            const auto fnPage = [&](Json jsItems, bool bMore) {
+                Json jsNext = bMore ? Json(base64UrlEncode(
+                    strBinding + std::to_string(nPhase) + strAfterId)) : Json();
+                EngineResult result{200, {{"items", std::move(jsItems)},
+                                          {"next_cursor", std::move(jsNext)}}};
+                result.m_vHeaders.emplace_back("Cache-Control", "private, no-store");
+                return result;
+            };
+            Json jsItems = Json::array();
+            for (; nPhase <= (bReturn ? 1U : 0U); ++nPhase, strAfterId.clear()) {
+                const bool bPending = nPhase == 1;
+                const std::string strPrefix = bPending ? ctReturnPendingPrefix(strProjectId, strTaskId)
+                    : ctTransferPrefix(strProjectId, bReturn);
+                const auto page = snapshot.scan(MetaState::cfMeta(), strPrefix,
+                    strAfterId.empty() ? std::string() : strPrefix + ctSeg(strAfterId), 256);
+                if (!page.m_bOk) return fnReadError();
+                for (const auto &entry : page.m_vEntries) {
+                    if (jsItems.size() == u64Limit) return fnPage(std::move(jsItems), true);
+                    try {
+                        const Json jsRecord = parseJsonStrict(entry.m_strValue, "collection transfer");
+                        const std::string strId = ctStringField(jsRecord, "transfer_id");
+                        if (ctStringField(jsRecord, "project_id") != strProjectId ||
+                            !ctValidTransferId(strId) || entry.m_strKey != strPrefix + ctSeg(strId)) {
+                            return fnReadError();
+                        }
+                        strAfterId = strId;
+                        if (ctStringField(jsRecord, "collection_task_id") != strTaskId) continue;
+                        if (bPending) {
+                            const auto eFinal = snapshot.get(MetaState::cfMeta(),
+                                ctReturnInKey(strProjectId, strId), strValue);
+                            if (eFinal == Lookup::kError) return fnReadError();
+                            if (eFinal == Lookup::kOk) continue;
+                        }
+                        Json jsItem = {{"transfer_id", strId},
+                                       {"manifest_sha256", ctStringField(jsRecord, "manifest_sha256")}};
+                        if (bReturn) {
+                            jsItem["status"] = bPending ? "pending_reference"
+                                : ctStringField(jsRecord.value("response", Json::object()), "status");
+                            jsItem["received_at"] = ctStringField(jsRecord, "received_at");
+                        } else {
+                            jsItem["execution_order_id"] = ctStringField(jsRecord, "execution_order_id");
+                            jsItem["created_at"] = ctStringField(jsRecord, "created_at");
+                        }
+                        jsItems.push_back(std::move(jsItem));
+                    } catch (const std::exception &) {
+                        return fnReadError();
+                    }
+                }
+                if (page.m_bTruncated) return fnPage(std::move(jsItems), true);
+            }
+            return fnPage(std::move(jsItems), false);
         }
         if (strCanonical == "handover-get" || strCanonical == "return-get") {
             const std::string strTaskId = ctStringField(jsInput, "collection_task_id");
@@ -9837,11 +11159,25 @@ EngineResult DistributedEngine::collectionTaskRequest(
     bool bUseAttributionV2Op = false;
     bool bUseOrderReportOp = false;
     bool bUseCompletionOp = false;
+    bool bUseSettlementOp = false;
+    bool bUseStrictRecollectionCv49 = false;
+    const auto fnHasRecollectionScope = [&](const Json &jsState) -> bool {
+        if (jsState.contains("recollection_allocation")) return true;
+        Json jsRow;
+        return !readRecollectionCommitment(*m_meta, strProjectId,
+                                           ctStringField(jsState, "task_id"),
+                                           ctStringField(jsState, "scene_id"), jsRow) ||
+               !jsRow.is_null();
+    };
     if (strCanonical == "create") {
         const std::string strTaskId =
             ctDeriveId(strProjectId, "create", strScopedKey);
         jsCommandInput["collection_task_id"] = strTaskId;
         if (jsInput.contains("source")) bUsePlanOp = true;
+        if (fnRecollectionStrictCloseEnabled() &&
+            (bUsePlanOp || fnHasRecollectionScope(jsInput))) {
+            bUseStrictRecollectionCv49 = true;
+        }
     } else if (strCanonical == "confirm") {
         const auto optState = fnLoadState();
         if (!optState.has_value()) {
@@ -9850,6 +11186,10 @@ EngineResult DistributedEngine::collectionTaskRequest(
         bUseV2 = ctTaskMigrated(*optState);
         if (const auto optFailure = fnVersionAndState(*optState, "draft", "invalid_state")) {
             return *optFailure;
+        }
+        if (fnRecollectionStrictCloseEnabled() &&
+            (optState->contains("source") || fnHasRecollectionScope(*optState))) {
+            bUseStrictRecollectionCv49 = true;
         }
     } else if (strCanonical == "assign") {
         const auto optState = fnLoadState();
@@ -9869,6 +11209,9 @@ EngineResult DistributedEngine::collectionTaskRequest(
         const std::string strTaskId = ctStringField(*optState, "collection_task_id");
         jsCommandInput["execution_order_id"] =
             ctDeriveId(strProjectId, "order|" + strTaskId, strScopedKey);
+        if (fnRecollectionStrictCloseEnabled() && fnHasRecollectionScope(*optState)) {
+            bUseStrictRecollectionCv49 = true;
+        }
     } else if (strCanonical == "register") {
         const auto optState = fnLoadState();
         if (!optState.has_value()) {
@@ -10063,6 +11406,24 @@ EngineResult DistributedEngine::collectionTaskRequest(
             return ctError(404, "not_found", "采集任务不存在");
         }
         bUseV2 = ctTaskMigrated(*optState);
+        const bool bAcceptShortfall = ctBoolField(jsInput, "accept_shortfall");
+        if (bAcceptShortfall) {
+            if (!fnRecollectionSettlementEnabled()) {
+                return ctError(503, "cluster_version_too_old",
+                               "复采缺额结项需要全部成员支持 cv42");
+            }
+            if (!optState->contains("recollection_allocation")) {
+                return ctError(409, "recollection_conflict",
+                               "缺额结项只适用于已分配复采额度的任务");
+            }
+            bUseSettlementOp = true;
+        } else if (optState->contains("recollection_allocation")) {
+            if (!fnRecollectionStrictCloseEnabled()) {
+                return ctError(503, "cluster_version_too_old",
+                               "复采任务严格结项核对需要全部成员支持 cv49");
+            }
+            bUseStrictRecollectionCv49 = true;
+        }
         CtOutcome versionOutcome;
         if (!ctExpectedVersion(jsInput, *optState, versionOutcome)) {
             return fnFail(versionOutcome);
@@ -10080,13 +11441,15 @@ EngineResult DistributedEngine::collectionTaskRequest(
         if (bUseV2 &&
             ctHasActiveResolvedOverlay(*m_meta, strProjectId, strTaskId,
                                        jsActiveTaskRef)) {
-            // 含生效覆盖行的结项必须走 cv21；旧 cv18 节点无法解析
-            // attribution_overlay_rechecks，不能降级提交。
-            bUseAttributionV2Op = true;
-            if (!collectionTaskAttributionV2Enabled()) {
-                return ctError(
-                    503, "cluster_version_too_old",
-                    "归属覆盖行复核需要全部成员支持 cv21，暂不能结项");
+            // 含生效覆盖行的结项必须携带复核结果；cv42 缺额结项复用同一复核输入，
+            // 旧 cv18/cv21 路径保持原有能力门控。
+            if (!bUseSettlementOp) {
+                bUseAttributionV2Op = true;
+                if (!collectionTaskAttributionV2Enabled()) {
+                    return ctError(
+                        503, "cluster_version_too_old",
+                        "归属覆盖行复核需要全部成员支持 cv21，暂不能结项");
+                }
             }
         }
         CtCollections activeCollections;
@@ -10108,27 +11471,10 @@ EngineResult DistributedEngine::collectionTaskRequest(
         }
         const bool bLifecycleStrict =
             bUseV2 || ctUnsignedField(*optState, "order_lifecycle_model") >= 2;
-        for (const Json &jsOrder : collections.m_vOrders) {
-            const std::string strOrderId =
-                ctStringField(jsOrder, "execution_order_id");
-            const std::string strStatus = ctStringField(jsOrder, "status");
-            const std::string strDisposition =
-                ctStringField(jsOrder, "disposition");
-            if (strStatus == "open" && strDisposition.empty()) {
-                return ctError(
-                    409, "invalid_state", "仍有未处置的执行单（含历史/被替换的旧单）",
-                    {{"execution_order_id", strOrderId},
-                     {"order_revision", ctOrderRevision(jsOrder)}});
-            }
-            if (bLifecycleStrict && strStatus == "cancelled" &&
-                strDisposition != "cancel_confirmed") {
-                return ctError(
-                    409, "invalid_state", "执行单取消尚未确认，需使用 cancel-confirm 回执",
-                    {{"execution_order_id", strOrderId},
-                     {"order_revision", ctOrderRevision(jsOrder)},
-                     {"disposition", strDisposition}});
-            }
-        }
+        CtOutcome orders = ctValidateCloseOrders(
+            *m_meta, strProjectId, strTaskId, *optState, collections.m_vOrders,
+            bUseSettlementOp, bLifecycleStrict, bUseStrictRecollectionCv49);
+        if (!orders.m_bOk) return fnFail(orders);
         if (bUseV2) {
             Json jsOverlayRechecks =
                 fnBuildOverlayRechecks(strTaskId, jsActiveTaskRef);
@@ -10205,7 +11551,8 @@ EngineResult DistributedEngine::collectionTaskRequest(
                                        bUseV2 ? u64ActiveRevision : 0,
                                        bUseV2 ? u64ActiveTarget : 0);
             if (ctUnsignedField(jsCounts, "qualified_count") <
-                ctUnsignedField(jsCounts, "target_count")) {
+                    ctUnsignedField(jsCounts, "target_count") &&
+                !bUseSettlementOp) {
                 return ctError(409, "target_not_met", "重新核验后仍未达到目标",
                                {{"counts", jsCounts}});
             }
@@ -10222,6 +11569,9 @@ EngineResult DistributedEngine::collectionTaskRequest(
         if (const auto optFailure =
                 fnVersionAndState(*optState, "completed", "invalid_state")) {
             return *optFailure;
+        }
+        if (fnRecollectionStrictCloseEnabled() && fnHasRecollectionScope(*optState)) {
+            bUseStrictRecollectionCv49 = true;
         }
     } else if (ctRevisionOperation(strCanonical)) {
         bUseV2 = true;
@@ -10255,6 +11605,9 @@ EngineResult DistributedEngine::collectionTaskRequest(
                     return ctError(409, "invalid_state",
                                    "只有确认或进行中的任务可以激活修订");
                 }
+                if (fnRecollectionStrictCloseEnabled() && fnHasRecollectionScope(*optState)) {
+                    bUseStrictRecollectionCv49 = true;
+                }
             }
         }
         jsCommandInput["collection_task_id"] =
@@ -10274,9 +11627,25 @@ EngineResult DistributedEngine::collectionTaskRequest(
                 return ctError(409, "invalid_state",
                                "只有进行中的任务可以替换执行单");
             }
-        } else if (!ctTaskAcceptsDeliveryFacts(*optState)) {
-            return ctError(409, "invalid_state",
-                           "只有进行中或待验收的任务可以变更执行单取消状态");
+            if (fnRecollectionStrictCloseEnabled() && fnHasRecollectionScope(*optState)) {
+                bUseStrictRecollectionCv49 = true;
+            }
+        } else {
+            if (!ctTaskAcceptsDeliveryFacts(*optState)) {
+                const std::string strStatus = ctStringField(*optState, "status");
+                if (strStatus == "completed" || strStatus == "cancelled") {
+                    if (!fnRecollectionStrictCloseEnabled()) {
+                        return ctError(
+                            503, "cluster_version_too_old",
+                            "已完成/已取消任务的执行单取消恢复需要全部成员支持 cv49");
+                    }
+                    bUseStrictRecollectionCv49 = true;
+                }
+            }
+            if (!ctTaskAcceptsOrderCancel(*optState, bUseStrictRecollectionCv49)) {
+                return ctError(409, "invalid_state",
+                               "当前任务状态不允许变更执行单取消状态");
+            }
         }
         const std::string strTaskId = ctStringField(*optState, "collection_task_id");
         CtCollections collections;
@@ -10559,19 +11928,32 @@ EngineResult DistributedEngine::collectionTaskRequest(
         jsCommandInput["collection_task_id"] = strTaskId;
     } else if (strCanonical == "pending-acceptance" ||
                strCanonical == "resume" || strCanonical == "cancel") {
-        if (!collectionTaskCompletionV1Enabled()) {
-            return ctError(503, "cluster_version_too_old",
-                           "完成生命周期需要全部成员支持 cv23");
-        }
         const auto optState = fnLoadState();
         if (!optState.has_value()) {
             return ctError(404, "not_found", "采集任务不存在");
         }
-        if (const auto optFailure = fnVersionAndState(
-                *optState, std::string(), "version_conflict")) {
-            return *optFailure;
+        if (strCanonical == "cancel" &&
+            optState->contains("recollection_allocation")) {
+            if (!fnRecollectionSettlementEnabled()) {
+                return ctError(503, "cluster_version_too_old",
+                               "复采取消结算需要全部成员支持 cv42");
+            }
+            if (const auto optFailure = fnVersionAndState(
+                    *optState, std::string(), "version_conflict")) {
+                return *optFailure;
+            }
+            bUseSettlementOp = true;
+        } else {
+            if (!collectionTaskCompletionV1Enabled()) {
+                return ctError(503, "cluster_version_too_old",
+                               "完成生命周期需要全部成员支持 cv23");
+            }
+            if (const auto optFailure = fnVersionAndState(
+                    *optState, std::string(), "version_conflict")) {
+                return *optFailure;
+            }
+            bUseCompletionOp = true;
         }
-        bUseCompletionOp = true;
     } else if (strCanonical == "issue") {
         const std::string strTaskId = ctStringField(jsInput, "collection_task_id");
         const std::string strOrderId = ctStringField(jsInput, "execution_order_id");
@@ -10627,6 +12009,9 @@ EngineResult DistributedEngine::collectionTaskRequest(
         jsCommandInput["collection_task_id"] = strTaskId;
         jsCommandInput["execution_order_id"] = strOrderId;
         jsCommandInput["transfer_id"] = strTransferId;
+        if (fnRecollectionStrictCloseEnabled() && fnHasRecollectionScope(*optState)) {
+            bUseStrictRecollectionCv49 = true;
+        }
     } else if (strCanonical == "return-import") {
         const std::string strTaskId = ctStringField(jsInput, "collection_task_id");
         const Json jsArtifact = jsInput.value("artifact", Json::object());
@@ -10947,7 +12332,7 @@ EngineResult DistributedEngine::collectionTaskRequest(
 
     // 已标记完成生命周期的任务：所有常规写入改走 cv23，旧 cv17/18/22 命令在 apply
     // 侧被拒绝，避免延迟到达的旧语义绕过 pending/取消闸门。
-    if (!bUseCompletionOp && strCanonical != "create" &&
+    if (!bUseCompletionOp && !bUseSettlementOp && strCanonical != "create" &&
         strCanonical != "plan-feedback" &&
         strCanonical != "record-attribution-difference" &&
         strCanonical != "record-attribution-correction") {
@@ -10961,8 +12346,27 @@ EngineResult DistributedEngine::collectionTaskRequest(
             bUseCompletionOp = true;
         }
     }
+    const uint64_t u64CmdCv = bUseStrictRecollectionCv49
+        ? cmd::kRecollectionStrictCloseCommandVersion
+        : (bUseSettlementOp
+               ? cmd::kRecollectionSettlementCommandVersion
+               : (bUseCompletionOp
+                      ? cmd::kCollectionTaskCompletionCommandVersion
+                      : (bUseOrderReportOp
+                             ? cmd::kCollectionTaskOrderReportCommandVersion
+                             : (bUseAttributionV2Op
+                                    ? cmd::kCollectionTaskAttributionV2CommandVersion
+                                    : (bUseAttributionOp
+                                           ? cmd::kCollectionTaskAttributionCommandVersion
+                                           : (bUsePlanOp
+                                                  ? cmd::kCollectionTaskPlanCommandVersion
+                                                  : (bUseV2
+                                                         ? cmd::kCollectionTaskV2CommandVersion
+                                                         : cmd::kCollectionTaskCommandVersion)))))));
     Json jsCmd = {
-        {"op", bUseCompletionOp
+        {"op", bUseSettlementOp
+                   ? cmd::kCollectionTaskRecollectionSettlementV1
+                   : (bUseCompletionOp
                    ? cmd::kCollectionTaskCompletionV1
                    : (bUseOrderReportOp
                    ? cmd::kCollectionTaskOrderReportV1
@@ -10973,20 +12377,8 @@ EngineResult DistributedEngine::collectionTaskRequest(
                                  : (bUsePlanOp
                                         ? cmd::kCollectionTaskPlanV1
                                         : (bUseV2 ? cmd::kCollectionTaskV2
-                                                  : cmd::kCollectionTaskV1)))))},
-        {"cv", bUseCompletionOp
-                   ? cmd::kCollectionTaskCompletionCommandVersion
-                   : (bUseOrderReportOp
-                   ? cmd::kCollectionTaskOrderReportCommandVersion
-                   : (bUseAttributionV2Op
-                          ? cmd::kCollectionTaskAttributionV2CommandVersion
-                          : (bUseAttributionOp
-                                 ? cmd::kCollectionTaskAttributionCommandVersion
-                                 : (bUsePlanOp
-                                        ? cmd::kCollectionTaskPlanCommandVersion
-                                        : (bUseV2
-                                               ? cmd::kCollectionTaskV2CommandVersion
-                                               : cmd::kCollectionTaskCommandVersion)))))},
+                                                  : cmd::kCollectionTaskV1))))))},
+        {"cv", u64CmdCv},
                   {"operation", strCanonical},
                   {"project_id", strProjectId},
                   {"actor_id", strUserId},
@@ -11105,6 +12497,8 @@ std::string DistributedEngine::applyCollectionTaskCommand(const Json &jsCmd) {
                   [this](const std::string &strGuardProject, const Json &jsGuards) {
                       return activeLearningEvidenceGuardsCurrent(strGuardProject, jsGuards);
                   }};
+    ctx.m_bStrictRecollectionClose =
+        commandVersionOf(jsCmd) >= cmd::kRecollectionStrictCloseCommandVersion;
     std::vector<MetaState::RawWrite> vWrites;
     CtOutcome outcome;
     if (strOperation == "create") {
@@ -11145,7 +12539,9 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
     if (m_meta == nullptr) return applyStorageFailureResult("状态机不可用");
     const std::string strCommandOp = stringOrEmpty(jsCmd, "op");
     const bool bCompletion = strCommandOp == cmd::kCollectionTaskCompletionV1;
-    if (strCommandOp != cmd::kCollectionTaskV2 && !bCompletion) {
+    const bool bSettlement =
+        strCommandOp == cmd::kCollectionTaskRecollectionSettlementV1;
+    if (strCommandOp != cmd::kCollectionTaskV2 && !bCompletion && !bSettlement) {
         return applyResult(false, "invalid_request", "命令类型不匹配", Json::object());
     }
     const std::string strProject = stringOrEmpty(jsCmd, "project_id");
@@ -11158,12 +12554,17 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
         return applyResult(false, "invalid_request", "命令缺少项目/操作者/操作",
                            Json::object());
     }
+    if (bSettlement && strOperation != "close" && strOperation != "cancel") {
+        return applyResult(false, "invalid_request",
+                           "复采结算命令只允许 close/cancel", Json::object());
+    }
     if (strOperation == "create") {
         return applyResult(false, "invalid_request",
                            "创建仍使用 collection_task_v1", Json::object());
     }
-    if (!bCompletion && (strOperation == "pending-acceptance" ||
-                         strOperation == "resume" || strOperation == "cancel")) {
+    if (!bCompletion && !bSettlement &&
+        (strOperation == "pending-acceptance" || strOperation == "resume" ||
+         strOperation == "cancel")) {
         return applyResult(false, "invalid_request",
                            "完成生命周期操作只允许 collection_task_completion_v1",
                            Json::object());
@@ -11186,7 +12587,7 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
     if (!jsInput.is_object()) {
         return applyResult(false, "invalid_request", "input 必须是对象", Json::object());
     }
-    if (!bCompletion) {
+    if (!bCompletion && !bSettlement) {
         const auto optLegacyState = ctReadState(
             *m_meta, strProject,
             stringOrEmpty(jsInput, "collection_task_id"));
@@ -11218,6 +12619,9 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
     // cv23 以前驱 cv22 为门控；回流清单的 reported_done 汇总可在完成生命周期命令中
     // 正常校验，旧 cv18 仍保持不支持。
     ctx.m_bOrderReportV1 = bCompletion;
+    ctx.m_bRecollectionSettlement = bSettlement;
+    ctx.m_bStrictRecollectionClose =
+        commandVersionOf(jsCmd) >= cmd::kRecollectionStrictCloseCommandVersion;
     const auto optState = ctReadState(*m_meta, strProject,
                                       stringOrEmpty(jsInput, "collection_task_id"));
     const bool bMigrated = optState.has_value() && ctTaskMigrated(*optState);
@@ -11229,7 +12633,7 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
         if (!optState.has_value()) {
             return applyResult(false, "not_found", "采集任务不存在", Json::object());
         }
-        if (!bCompletion && !bMigrated &&
+        if (!bCompletion && !bSettlement && !bMigrated &&
             !(strOperation == "return-import" && bOrderLifecycleModel)) {
             return applyResult(false, "task_not_migrated",
                                "任务尚未进入修订模型", Json::object());
@@ -11255,7 +12659,8 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
     // 旧 cv18 命令若忽略 attribution_overlay_rechecks，会让生效覆盖行绕过固定字节
     // 复核直接结项/刷新。只要任务存在当前生效 resolved overlay，就必须 fail-stop，
     // 由 cv21 `collection_task_attribution_v2` 携带复核记录重新提交。
-    if (!bCompletion && (strOperation == "refresh" || strOperation == "close") &&
+    if (!bCompletion && !bSettlement &&
+        (strOperation == "refresh" || strOperation == "close") &&
         optState.has_value() && ctTaskMigrated(*optState) &&
         ctHasActiveResolvedOverlay(
             *m_meta, strProject, stringOrEmpty(jsInput, "collection_task_id"),
@@ -11302,7 +12707,8 @@ std::string DistributedEngine::applyCollectionTaskV2Command(const Json &jsCmd) {
     } else if (strOperation == "resume") {
         outcome = ctHandleResume(ctx, jsInput, vWrites);
     } else if (strOperation == "cancel") {
-        outcome = ctHandleCancel(ctx, jsInput, vWrites);
+        outcome = bSettlement ? ctHandleRecollectionCancel(ctx, jsInput, vWrites)
+                              : ctHandleCancel(ctx, jsInput, vWrites);
     } else {
         return applyResult(false, "invalid_request", "未知采集任务操作", Json::object());
     }
@@ -11374,6 +12780,8 @@ std::string DistributedEngine::applyCollectionTaskPlanCommand(const Json &jsCmd)
                       return activeLearningEvidenceGuardsCurrent(strGuardProject, jsGuards);
                   }};
     ctx.m_bPlanCommand = true;
+    ctx.m_bStrictRecollectionClose =
+        commandVersionOf(jsCmd) >= cmd::kRecollectionStrictCloseCommandVersion;
     if (strOperation == "plan-feedback") {
         const auto optState = ctReadState(*m_meta, strProject,
                                           stringOrEmpty(jsInput, "collection_task_id"));
@@ -11510,6 +12918,8 @@ std::string DistributedEngine::applyCollectionTaskAttributionV2Command(const Jso
                   }};
     // cv21 的 refresh/close/correction 都只作用于当前生效修订；补齐修订上下文，
     // 保证计数/目标与详情同口径。
+    ctx.m_bStrictRecollectionClose =
+        commandVersionOf(jsCmd) >= cmd::kRecollectionStrictCloseCommandVersion;
     const auto optState =
         ctReadState(*m_meta, strProject,
                     stringOrEmpty(jsInput, "collection_task_id"));

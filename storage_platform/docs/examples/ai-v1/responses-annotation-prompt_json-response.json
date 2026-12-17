@@ -13,7 +13,7 @@
       "content": [
         {
           "type": "output_text",
-          "text": "{\"schema_version\": 1, \"task_kind\": \"ANNOTATION_CANDIDATE\", \"episode_id\": \"0\", \"window_id\": \"77777777777777777777777777777777\", \"items\": [{\"kind\": \"interval\", \"label_id\": \"99999999999999999999999999999999\", \"start_us\": 1250000, \"end_us\": 2680000, \"attrs\": {\"arm\": \"left\", \"object_id\": null}, \"evidence_ids\": [\"88888888888888888888888888888888\"], \"rationale\": \"合成片段中的抓取候选，需人工核对。\", \"confidence\": 0.71}], \"limitations\": [\"SPARSE_FRAMES\", \"STATE_UNKNOWN\"]}",
+          "text": "{\"schema_version\": 1, \"task_kind\": \"ANNOTATION_CANDIDATE\", \"episode_id\": \"0\", \"window_id\": \"77777777777777777777777777777777\", \"items\": [{\"kind\": \"interval\", \"label_id\": \"99999999999999999999999999999999\", \"start_us\": 1250000, \"end_us\": 2680000, \"attrs\": {\"arm\": \"left\", \"object_id\": null}, \"evidence_ids\": [\"88888888888888888888888888888888\"], \"note\": \"左夹爪接近并夹持插排，随后抬起。\", \"rationale\": \"合成片段中的抓取候选，需人工核对。\", \"confidence\": 0.71}], \"limitations\": [\"SPARSE_FRAMES\", \"STATE_UNKNOWN\"]}",
           "annotations": []
         }
       ]

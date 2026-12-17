@@ -1108,6 +1108,203 @@ void testCv26RenewedLeaseCompletion(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// #4/#5：竞争领取与过期终结的确定性围栏回归。
+//   - 两个执行者基于同一观察 epoch/revision 领取，只有先施加的一次能推进 epoch；
+//   - 租约过期后新一次成功接管推进 epoch，旧尝试不能再追加批次或落终态。
+// 时间全部作为命令数据注入（now_ms / completed_at / 租约截止），不读时钟。
+void testCv26CompetingClaimAndStaleCompletion(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-cv26-competing-claim");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "cv26 竞争领取：引擎启动");
+    waitEngineLeader(engine, "cv26 竞争领取");
+    // 停后台扫描：测试只用携带显式时间的命令直驱，避免 2s 轮询插入额外领取。
+    stopEngineBackgroundForTest(engine);
+    stopLineageImportWorkerForTest(engine);
+
+    // 已知 apply 顺序：竞争命令按显式索引投喂，先后关系不依赖线程调度。
+    const auto fnApplyAt = [&](const std::string &strCommand, uint64_t u64Index) -> Json {
+        Json jsCommand = sp::parseJsonStrict(strCommand, "cv26 ordered command");
+        jsCommand[sp::engine::lineage::kAuthField] = sp::engine::lineage::makeAuth(
+            kCv26ProjectA, sp::engine::lineage::kActorInternal, std::string(), std::string(),
+            std::string(), 0, 0);
+        return sp::parseJsonStrict(
+            applyCommandForTest(engine, sp::dumpJson(jsCommand), u64Index),
+            "cv26 ordered result");
+    };
+
+    const std::string strImport(32, 'd');
+    const Json jsEnqueue = {{"import_id", strImport},
+                            {"project_id", kCv26ProjectA},
+                            {"revision", 1},
+                            {"state", "QUEUED"},
+                            {"attempt", 0},
+                            {"max_attempts", 3},
+                            {"created_at", "2026-11-30T00:00:00Z"}};
+    check(fnApplyAt(sp::engine::cmd::encodeLineageImportState(
+                        kCv26ProjectA, strImport, "enqueue", jsEnqueue, Json(), Json(), 0,
+                        sp::engine::cmd::kStateConsistencyCommandVersion),
+                    1001)
+              .value("ok", false),
+          "cv26 竞争领取：任务入队");
+
+    const std::string strTaskKey =
+        "lineage/import/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" + strImport;
+    const std::string strMetaKey =
+        "lineage/import_meta/" + sp::engine::encodeSegment(kCv26ProjectA) + "/" + strImport;
+
+    // 两个执行者都观察到 epoch=1、revision=1；只有先施加的领取能胜出。
+    const Json jsClaimFirst = {{"import_id", strImport},
+                               {"project_id", kCv26ProjectA},
+                               {"revision", 1},
+                               {"state", "RUNNING"},
+                               {"attempt", 0},
+                               {"now_ms", uint64_t{1000000}},
+                               {"started_at", "2026-11-30T00:00:01Z"}};
+    Json jsClaimSecond = jsClaimFirst;
+    jsClaimSecond["now_ms"] = uint64_t{1000001};
+    jsClaimSecond["started_at"] = "2026-11-30T00:00:02Z";
+    check(fnApplyAt(sp::engine::cmd::encodeLineageImportState(
+                        kCv26ProjectA, strImport, "claim", jsClaimFirst, Json(), Json(), 1,
+                        sp::engine::cmd::kStateConsistencyCommandVersion),
+                    1002)
+              .value("ok", false),
+          "cv26 竞争领取：先到领取成功");
+    const Json jsClaimLose = fnApplyAt(
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImport, "claim", jsClaimSecond, Json(), Json(), 1,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        1003);
+    check(!jsClaimLose.value("ok", false) &&
+              jsClaimLose.value("code", "") == "lineage_invalid_state" &&
+              jsClaimLose["response"].value("current_epoch", uint64_t{0}) == 2,
+          "cv26 竞争领取：同观察 epoch 的后到领取被拒");
+    Json jsTask = cv26ReadMeta(engine, strTaskKey);
+    Json jsMeta = cv26ReadMeta(engine, strMetaKey);
+    check(jsTask.value("state", "") == "RUNNING" &&
+              jsTask.value("attempt", uint64_t{0}) == 1 &&
+              jsTask.value("revision", uint64_t{0}) == 2,
+          "cv26 竞争领取：只有一次领取推进任务 revision/attempt");
+    check(jsMeta.value("epoch", uint64_t{0}) == 2 &&
+              jsMeta.value("lease_until_ms", uint64_t{0}) == 1060000,
+          "cv26 竞争领取：只有一次领取推进 epoch/租约");
+
+    // 租约在 1060000ms 到期。两个接管者都观察到 epoch=2、revision=2、旧截止 1060000。
+    const Json jsTakeoverFirst = {{"import_id", strImport},
+                                  {"project_id", kCv26ProjectA},
+                                  {"revision", 2},
+                                  {"state", "RUNNING"},
+                                  {"attempt", 1},
+                                  {"now_ms", uint64_t{1060001}},
+                                  {"started_at", "2026-11-30T00:00:03Z"}};
+    Json jsTakeoverSecond = jsTakeoverFirst;
+    jsTakeoverSecond["now_ms"] = uint64_t{1060002};
+    jsTakeoverSecond["started_at"] = "2026-11-30T00:00:04Z";
+    check(fnApplyAt(sp::engine::cmd::encodeLineageImportState(
+                        kCv26ProjectA, strImport, "claim", jsTakeoverFirst, Json(), Json(), 2,
+                        sp::engine::cmd::kStateConsistencyCommandVersion),
+                    1004)
+              .value("ok", false),
+          "cv26 竞争领取：租约到期后先到接管成功");
+    const Json jsTakeoverLose = fnApplyAt(
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImport, "claim", jsTakeoverSecond, Json(), Json(), 2,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        1005);
+    check(!jsTakeoverLose.value("ok", false) &&
+              jsTakeoverLose.value("code", "") == "lineage_invalid_state" &&
+              jsTakeoverLose["response"].value("current_epoch", uint64_t{0}) == 3,
+          "cv26 竞争领取：同观察 epoch 的后到接管被拒");
+
+    // 旧尝试（epoch=2/attempt=1/旧截止 1060000）不能再追加批次或落终态。
+    sp::engine::lineage::LineageStore store(engine.metaForTest());
+    std::vector<Json> vFacts;
+    check(store.listFacts(kCv26ProjectA, vFacts) && vFacts.empty(),
+          "cv26 过期终结：接管前没有事实");
+    const Json jsStaleRecords = Json::array({cv26PlainRecord("stale-batch-1")});
+    const Json jsStaleItems = Json::array({cv26Item(uint64_t{0}, 0, "stale-batch-1")});
+    const Json jsStaleFinish = fnApplyAt(
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImport, "finish",
+            Json{{"import_id", strImport}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:05Z"}},
+            jsStaleRecords, jsStaleItems, 2,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        1006);
+    check(!jsStaleFinish.value("ok", false) &&
+              jsStaleFinish.value("code", "") == "lineage_invalid_state" &&
+              jsStaleFinish["response"].value("current_epoch", uint64_t{0}) == 3,
+          "cv26 过期终结：旧 epoch 的 cv26 finish 被拒");
+    const Json jsStaleComplete = fnApplyAt(
+        sp::engine::cmd::encodeLineageCompleteImportLease(
+            kCv26ProjectA, strImport, "finish",
+            Json{{"import_id", strImport}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:06Z"}},
+            jsStaleRecords, jsStaleItems, 2, 1, 0, 1060000, 1060001),
+        1007);
+    check(!jsStaleComplete.value("ok", false) &&
+              jsStaleComplete.value("code", "") == "lineage_revision_conflict" &&
+              jsStaleComplete["response"].value("current_epoch", uint64_t{0}) == 3 &&
+              jsStaleComplete["response"].value("current_attempt", uint64_t{0}) == 2,
+          "cv26 过期终结：旧 epoch/attempt 的 cv24 终结被拒");
+    check(store.listFacts(kCv26ProjectA, vFacts) && vFacts.empty(),
+          "cv26 过期终结：旧尝试的批次未落事实");
+    uint64_t u64Seq = 1;
+    check(store.readRegistrationSeq(kCv26ProjectA, u64Seq) && u64Seq == 0,
+          "cv26 过期终结：旧尝试未推进登记序号");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImport, 0)).empty(),
+          "cv26 过期终结：旧尝试未写 import_item");
+    jsTask = cv26ReadMeta(engine, strTaskKey);
+    jsMeta = cv26ReadMeta(engine, strMetaKey);
+    check(jsTask.value("state", "") == "RUNNING" &&
+              jsTask.value("revision", uint64_t{0}) == 3,
+          "cv26 过期终结：旧尝试不改任务终态/revision");
+    check(jsMeta.value("epoch", uint64_t{0}) == 3 &&
+              jsMeta.value("attempt", uint64_t{0}) == 2 &&
+              jsMeta.value("lease_until_ms", uint64_t{0}) == 1120001,
+          "cv26 过期终结：租约与执行代次保持接管后的值");
+
+    // 当前尝试（epoch=3/attempt=2）带批次终结成功，且只有它写事实与终态。
+    const Json jsCurrentFinish = fnApplyAt(
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImport, "finish",
+            Json{{"import_id", strImport}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:07Z"}},
+            Json::array({cv26PlainRecord("current-batch-1")}),
+            Json::array({cv26Item(uint64_t{0}, 0, "current-batch-1")}), 3,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        1008);
+    check(jsCurrentFinish.value("ok", false),
+          "cv26 过期终结：当前 epoch 的批次终结成功");
+    jsTask = cv26ReadMeta(engine, strTaskKey);
+    check(jsTask.value("state", "") == "SUCCEEDED" &&
+              jsTask.value("revision", uint64_t{0}) == 4 &&
+              jsTask["current_counts"].value("accepted", uint64_t{0}) == 1,
+          "cv26 过期终结：当前尝试落 SUCCEEDED 与实际计数");
+    check(cv26ReadMeta(engine, cv26ItemKey(kCv26ProjectA, strImport, 0))
+                  .value("status", "") == "accepted",
+          "cv26 过期终结：当前尝试写实际逐项裁决");
+    check(store.listFacts(kCv26ProjectA, vFacts) && vFacts.size() == 1,
+          "cv26 过期终结：当前尝试是唯一写入事实的批次");
+    check(store.readRegistrationSeq(kCv26ProjectA, u64Seq) && u64Seq == 1,
+          "cv26 过期终结：当前尝试推进登记序号");
+
+    // 过期尝试在任务已终结后仍不能“补写”批次。
+    const Json jsStaleAfter = fnApplyAt(
+        sp::engine::cmd::encodeLineageImportState(
+            kCv26ProjectA, strImport, "finish",
+            Json{{"import_id", strImport}, {"state", "RUNNING"},
+                 {"completed_at", "2026-11-30T00:00:08Z"}},
+            Json::array({cv26PlainRecord("stale-batch-2")}),
+            Json::array({cv26Item(uint64_t{0}, 0, "stale-batch-2")}), 2,
+            sp::engine::cmd::kStateConsistencyCommandVersion),
+        1009);
+    check(!jsStaleAfter.value("ok", false),
+          "cv26 过期终结：终态后旧尝试仍被拒");
+    check(store.listFacts(kCv26ProjectA, vFacts) && vFacts.size() == 1,
+          "cv26 过期终结：终态后旧尝试未追加事实");
+    engine.stop();
+}
+
 // #7/#8：公开动作按项目/任务/动作分域幂等；expected_revision 与私有 epoch 双 CAS；
 // 同请求同 key 重放不再复查已推进的 revision；旧全局回执不被盲目复用。
 void testCv26ImportActions(const fs::path &pathRoot) {
@@ -1439,6 +1636,123 @@ void testCv26ConflictResolveScopedIdem(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// 调度器最小年龄边界：QUEUED 0s 不领取、1s 可正常领取；RUNNING 租约过期仍接管。
+void testImportSweepMinimumAgeBoundary(const fs::path &pathRoot) {
+    sp::Config config = cv26EngineConfig(pathRoot, "lineage-import-sweep-min-age");
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "最小年龄：引擎启动");
+    waitEngineLeader(engine, "最小年龄");
+
+    // 先停后台 worker，再由固定时钟直驱一轮扫描，避免 2s 轮询带来的非确定性。
+    stopEngineBackgroundForTest(engine);
+    stopLineageImportWorkerForTest(engine);
+
+    sp::engine::lineage::LineageStore store(engine.metaForTest());
+    uint64_t u64FeatureRevision = 0;
+    check(store.writeFeature(true, 0, u64FeatureRevision), "最小年龄：启用血缘");
+
+    const auto optNow = sp::parseRfc3339("2026-12-07T12:00:00Z");
+    check(optNow.has_value(), "最小年龄：固定时钟可解析");
+    if (!optNow.has_value()) {
+        engine.stop();
+        return;
+    }
+
+    sp::engine::MetaState &meta = engine.metaForTest();
+    const std::string strProject = kCv26ProjectA;
+    const std::string strTransfer = "transfer-import-sweep-min-age";
+    const auto fnWriteTask = [&](const std::string &strImportId, const std::string &strState,
+                                 std::chrono::seconds age) {
+        const Json jsSource = {{"package_id", std::string(32, '9')},
+                               {"version", 1},
+                               {"manifest_digest", std::string(64, '9')}};
+        const Json jsTask = {
+            {"import_id", strImportId},
+            {"project_id", strProject},
+            {"revision", 1},
+            {"state", strState},
+            {"source_ref", jsSource},
+            {"transfer_id", strTransfer},
+            {"index_path", "lineage-index.json"},
+            {"index_sha256", std::string(64, '9')},
+            {"transfer_manifest_path", "manifest.json"},
+            {"transfer_manifest_sha256", std::string(64, '9')},
+            {"processed", 0},
+            {"total", 0},
+            {"initial_counts", Json::object()},
+            {"current_counts", Json::object()},
+            {"epoch", 1},
+            {"attempt", 0},
+            {"max_attempts", 3},
+            {"lease_until", nullptr},
+            {"cancel_requested", false},
+            {"last_error_code", nullptr},
+            {"created_at", sp::formatRfc3339(*optNow - age)},
+            {"started_at", nullptr},
+            {"completed_at", nullptr}};
+        const Json jsMeta = {
+            {"project_id", strProject},
+            {"import_id", strImportId},
+            {"epoch", 1},
+            {"attempt", 0},
+            {"lease_until_ms", 0},
+            {"index_path", "lineage-index.json"},
+            {"index_sha256", std::string(64, '9')},
+            {"transfer_manifest_path", "manifest.json"},
+            {"transfer_manifest_sha256", std::string(64, '9')},
+            {"transfer_id", strTransfer},
+            {"source_ref", jsSource}};
+        const std::string strTaskPrefix =
+            "lineage/import/" + sp::engine::encodeSegment(strProject) + "/";
+        const std::string strMetaPrefix =
+            "lineage/import_meta/" + sp::engine::encodeSegment(strProject) + "/";
+        return meta.putGeneric(sp::engine::MetaState::cfMeta(),
+                               strTaskPrefix + strImportId, sp::dumpJson(jsTask)) &&
+               meta.putGeneric(sp::engine::MetaState::cfMeta(),
+                               strMetaPrefix + strImportId, sp::dumpJson(jsMeta));
+    };
+
+    const std::string strQueued0(32, 'a');
+    const std::string strQueued1(32, 'b');
+    const std::string strRunning(32, 'c');
+    check(fnWriteTask(strQueued0, "QUEUED", std::chrono::seconds(0)),
+          "最小年龄：写入 0s QUEUED");
+    check(fnWriteTask(strQueued1, "QUEUED", std::chrono::seconds(1)),
+          "最小年龄：写入 1s QUEUED");
+    check(fnWriteTask(strRunning, "RUNNING", std::chrono::seconds(1)),
+          "最小年龄：写入租约过期的 RUNNING");
+
+    sp::setClockOverride(optNow);
+    const bool bSwept = sp::engine::lineageImportSweepForTest(engine);
+    sp::setClockOverride(std::nullopt);
+    check(bSwept, "最小年龄：一轮扫描领取了可接管任务");
+
+    const std::string strTaskPrefix =
+        "lineage/import/" + sp::engine::encodeSegment(strProject) + "/";
+    const std::string strMetaPrefix =
+        "lineage/import_meta/" + sp::engine::encodeSegment(strProject) + "/";
+    const Json jsQueued0 = cv26ReadMeta(engine, strTaskPrefix + strQueued0);
+    const Json jsQueued0Meta = cv26ReadMeta(engine, strMetaPrefix + strQueued0);
+    check(jsQueued0.value("state", "") == "QUEUED" &&
+              jsQueued0.value("revision", uint64_t{0}) == 1,
+          "最小年龄：0s QUEUED 保持 QUEUED 且 revision 不变");
+    check(jsQueued0Meta.value("epoch", uint64_t{0}) == 1 &&
+              jsQueued0Meta.value("attempt", uint64_t{0}) == 0,
+          "最小年龄：0s QUEUED epoch/attempt 不变");
+
+    const Json jsQueued1 = cv26ReadMeta(engine, strTaskPrefix + strQueued1);
+    const Json jsQueued1Meta = cv26ReadMeta(engine, strMetaPrefix + strQueued1);
+    check(jsQueued1.value("state", "") == "FAILED",
+          "最小年龄：1s QUEUED 被领取并推进终态");
+    check(jsQueued1Meta.value("epoch", uint64_t{0}) == 2 &&
+              jsQueued1Meta.value("attempt", uint64_t{0}) == 1,
+          "最小年龄：1s QUEUED epoch/attempt 推进");
+
+    check(cv26ReadMeta(engine, strTaskPrefix + strRunning).value("state", "") == "FAILED",
+          "最小年龄：RUNNING 租约过期仍可接管");
+    engine.stop();
+}
+
 // C：复核扫描有界轮转 + 类型安全；前三项目未决时后续项目不会被永久饿死。
 void testLineageReviewScanRotation() {
     const auto fnEntry = [](char cProject, const std::string &strValue) {
@@ -1566,6 +1880,12 @@ int main() {
         return 2;
     }
     try {
+        testCv26CompetingClaimAndStaleCompletion(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testCv26CompetingClaimAndStaleCompletion: " << error.what() << "\n";
+        return 2;
+    }
+    try {
         testCv26ImportActions(pathRoot);
     } catch (const std::exception &error) {
         std::cerr << "testCv26ImportActions: " << error.what() << "\n";
@@ -1582,6 +1902,12 @@ int main() {
         testCv26ConflictResolveScopedIdem(pathRoot);
     } catch (const std::exception &error) {
         std::cerr << "testCv26ConflictResolveScopedIdem: " << error.what() << "\n";
+        return 2;
+    }
+    try {
+        testImportSweepMinimumAgeBoundary(pathRoot);
+    } catch (const std::exception &error) {
+        std::cerr << "testImportSweepMinimumAgeBoundary: " << error.what() << "\n";
         return 2;
     }
     testLineageReviewScanRotation();

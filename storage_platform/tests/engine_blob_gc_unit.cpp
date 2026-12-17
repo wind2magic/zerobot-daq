@@ -4,6 +4,8 @@
 #include "support/engine_unit_offline_fixtures.h"
 #include "support/engine_unit_entrypoints.h"
 
+#include "engine/lineage_report_ownership.h"
+
 
 // ============================ / 「Blob 回收闭环」============================
 //
@@ -895,6 +897,169 @@ void testDerivedCarryUsesPublishedSourceManifest(const fs::path &pathRoot) {
     engine.stop();
 }
 
+// §13.3.1 窄接入：`lineage/report-stage/<seg(blob)>` 与
+// `lineage/report-owner/<seg(blob)>` 是权威保留/归属。上传删除、包驱动删除与 purge 在
+// 破坏性写入前必须点查这两族键：任一存在（值即使是坏 JSON/未知格式）都保留字节并返回现有
+// 保护结果；两族都不存在时维持历史行为。
+// 判别性：去掉 apply 内的 hold 点查则“hold 存在仍删除”两条路径失败；把普通包路径的
+// protected_by 记成 tombstone 则来源版本会被推进 PURGED，DELETED 重试断言失败；只点查
+// 目标 Blob 之外的对象则无关 Blob 的 hold 会误保护本次删除。
+void testBlobGcReportHoldGuard(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    fs::remove_all(pathRoot / "blob-gc-report-hold");
+    sp::Config config = makeEngineConfig(pathRoot / "blob-gc-report-hold");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    config.m_nVersionRetentionSeconds = 0;
+    config.m_nVersionRetentionDays = 0;  // 立即回收：本用例只验证 hold 裁决
+    DistributedEngine engine(config, manualMetricsComponentsForTest());
+    check(engine.start(), "报告保护：引擎启动");
+    waitEngineLeader(engine, "报告保护");
+
+    MetaState *pMeta = metaStateForTest(engine);
+    const auto fnSeedHold = [&](const std::string &strKey) {
+        // 值故意不是合法 stage/owner JSON：存在性本身就是权威保护，不依赖能否解码。
+        check(pMeta->putGeneric(MetaState::cfMeta(), strKey, "{hand-seeded-malformed-hold"),
+              "报告保护：手工写入权威 hold（坏值也必须保护）");
+    };
+    const auto fnDropKey = [&](const std::string &strKey) {
+        check(pMeta->applyBatch({MetaState::rawDelete(MetaState::cfMeta(), strKey)}),
+              "报告保护：移除手工 hold");
+    };
+    const auto fnSeedCommittedObject = [&](const std::string &strProject,
+                                           const std::string &strBlob) {
+        ObjectRecord object;
+        object.m_strObjectId = strBlob;
+        object.m_strTenant = strProject;
+        object.m_u64Version = 1;
+        object.m_eState = ObjectState::kCommitted;
+        (void)applyCommandForTest(engine, cmd::encodePutObject(object));
+        check(objectStateForTest(engine, strBlob) == "COMMITTED",
+              "报告保护：预置 COMMITTED 对象 " + strBlob);
+    };
+
+    // ① 上传删除：stage 或 owner 任一存在都按既有 blob_owned 拒绝，会话与对象保留。
+    const std::string strUploadProject = "proj-report-upload";
+    const std::string strUploadBlob = "blob-report-upload";
+    const std::string strUploadId = "upload-report-hold";
+    fnSeedCommittedObject(strUploadProject, strUploadBlob);
+    const sp::Json jsParts = sp::Json::array();
+    (void)applyCommandForTest(
+        engine, cmd::encodePutUpload(
+                    strUploadId, strUploadProject,
+                    uploadSessionJsonForTest(strUploadId, strUploadBlob, strUploadProject, 0, "",
+                                             "OPEN", "2030-01-01T00:00:00Z", jsParts, 0),
+                    "", "", 0, ""));
+    check(!uploadStateForTest(engine, strUploadProject, strUploadId).m_strUploadId.empty(),
+          "报告保护：上传会话已预置");
+
+    fnSeedHold(lineage_report_ownership::ownerKey(strUploadBlob));
+    sp::Json jsDelete = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeDeleteUpload(strUploadProject, strUploadId)),
+        "delete upload owner hold");
+    check(!jsDelete.value("ok", true) &&
+              jsDelete.value("code", std::string()) == "blob_owned" &&
+              objectStateForTest(engine, strUploadBlob) == "COMMITTED" &&
+              !uploadStateForTest(engine, strUploadProject, strUploadId).m_strUploadId.empty(),
+          "报告保护：owner hold 存在时 delete_upload 拒绝且会话/对象保留");
+
+    fnDropKey(lineage_report_ownership::ownerKey(strUploadBlob));
+    fnSeedHold(lineage_report_ownership::stageKey(strUploadBlob));
+    jsDelete = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeDeleteUpload(strUploadProject, strUploadId)),
+        "delete upload stage hold");
+    check(!jsDelete.value("ok", true) &&
+              jsDelete.value("code", std::string()) == "blob_owned" &&
+              objectStateForTest(engine, strUploadBlob) == "COMMITTED" &&
+              !uploadStateForTest(engine, strUploadProject, strUploadId).m_strUploadId.empty(),
+          "报告保护：stage hold 存在时 delete_upload 拒绝且会话/对象保留");
+
+    // 无关 Blob 的 hold 不得保护本次目标；两族键都缺席时恢复历史删除。
+    fnDropKey(lineage_report_ownership::stageKey(strUploadBlob));
+    fnSeedHold(lineage_report_ownership::ownerKey("blob-report-upload-other"));
+    jsDelete = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodeDeleteUpload(strUploadProject, strUploadId)),
+        "delete upload absent hold");
+    check(jsDelete.value("ok", false) &&
+              jsDelete.value("response", sp::Json::object()).value("deleted", false) &&
+              objectStateForTest(engine, strUploadBlob).empty() &&
+              uploadStateForTest(engine, strUploadProject, strUploadId).m_strUploadId.empty(),
+          "报告保护：无关 Blob 的 hold 不阻挡删除（两族缺席走 legacy 路径）");
+    fnDropKey(lineage_report_ownership::ownerKey("blob-report-upload-other"));
+
+    // ② 包驱动删除：hold 存在时返回现有 still_referenced，且 protected_by 不是 tombstone。
+    const std::string strGcProject = "proj-report-gc";
+    const std::string strGcBlob = "blob-report-gc";
+    const std::string strGcPkg = "pkg-report-gc-src";
+    const std::string strOtherGcBlob = "blob-report-gc-other";
+    const std::string strOtherGcPkg = "pkg-report-gc-other";
+    fnSeedCommittedObject(strGcProject, strGcBlob);
+    fnSeedCommittedObject(strGcProject, strOtherGcBlob);
+    for (const auto &[strPkg, strBlob] :
+         {std::pair<std::string, std::string>{strGcPkg, strGcBlob},
+          std::pair<std::string, std::string>{strOtherGcPkg, strOtherGcBlob}}) {
+        (void)applyCommandForTest(
+            engine,
+            cmd::encodePutPackageMeta(strPkg, pkgMetaJson(strGcProject, strPkg, 1)));
+        (void)applyCommandForTest(
+            engine,
+            cmd::encodePutPackageVersion(
+                strPkg, 1,
+                blobGcVersionJson(strPkg, strBlob, "DELETED", true, "2020-01-01T00:00:00Z")));
+    }
+
+    fnSeedHold(lineage_report_ownership::stageKey(strGcBlob));
+    sp::Json jsGc = blobGcOutcome(applyCommandForTest(
+        engine, cmd::encodeDeleteObjectIfUnreferenced(strGcBlob, strGcPkg, 1)));
+    check(jsGc.value("result", std::string()) == "still_referenced" &&
+              jsGc.value("protected_by", std::string()) != "tombstone" &&
+              objectStateForTest(engine, strGcBlob) == "COMMITTED",
+          "报告保护：包驱动删除命中 stage hold -> still_referenced 且对象不动");
+
+    // 普通包路径：目标 Blob 受 hold 保护时来源版本必须保持 DELETED 供重试；无关 Blob
+    //（没有 hold、也没有其它引用）仍可回收，证明判定按目标对象逐个成立。
+    const int nPurgedProtected = engine.purgeDeletedVersions(256);
+    check(nPurgedProtected == 1 &&
+              packageVersionStateForTest(engine, strGcPkg, 1) == "DELETED" &&
+              objectStateForTest(engine, strGcBlob) == "COMMITTED",
+          "报告保护：普通包路径保留受保护来源 DELETED 供重试（不按墓碑保护推进 PURGED）");
+    check(packageVersionStateForTest(engine, strOtherGcPkg, 1) == "PURGED" &&
+              objectStateForTest(engine, strOtherGcBlob).empty(),
+          "报告保护：无关 Blob 未被 hold 误保护，仍按既有引用裁决回收");
+
+    // ③ purge：对象已是墓碑时 owner hold 仍必须保留记录，且来源版本不推进 PURGED。
+    (void)applyCommandForTest(engine, cmd::encodeDeleteObject(strGcBlob, 0));
+    check(objectStateForTest(engine, strGcBlob) == "DELETED",
+          "报告保护：预置目标对象墓碑");
+    fnDropKey(lineage_report_ownership::stageKey(strGcBlob));
+    fnSeedHold(lineage_report_ownership::ownerKey(strGcBlob));
+    jsGc = blobGcOutcome(applyCommandForTest(
+        engine, cmd::encodePurgeObjectIfUnreferenced(strGcBlob, strGcPkg, 1)));
+    check(jsGc.value("result", std::string()) == "still_referenced" &&
+              jsGc.value("protected_by", std::string()) != "tombstone" &&
+              objectStateForTest(engine, strGcBlob) == "DELETED",
+          "报告保护：purge 命中 owner hold -> still_referenced 且墓碑记录保留");
+    check(pMeta->getGeneric(MetaState::cfMeta(),
+                            lineage_report_ownership::ownerKey(strGcBlob))
+              .has_value(),
+          "报告保护：保护判定不删除权威 owner 记录（retire 不属本切片）");
+
+    const int nPurgedHeld = engine.purgeDeletedVersions(256);
+    check(nPurgedHeld == 0 &&
+              packageVersionStateForTest(engine, strGcPkg, 1) == "DELETED" &&
+              objectStateForTest(engine, strGcBlob) == "DELETED",
+          "报告保护：对象已墓碑时 purge 路径仍保留来源 DELETED 重试");
+
+    // ④ 两族键都移除后，legacy absent path 恢复：来源可推进 PURGED，对象记录被回收。
+    fnDropKey(lineage_report_ownership::ownerKey(strGcBlob));
+    const int nPurgedReleased = engine.purgeDeletedVersions(256);
+    check(nPurgedReleased == 1 &&
+              packageVersionStateForTest(engine, strGcPkg, 1) == "PURGED" &&
+              objectStateForTest(engine, strGcBlob).empty(),
+          "报告保护：hold 移除后 legacy absent path 恢复回收");
+    engine.stop();
+}
+
 int runEngineBlobGcUnitTests(const fs::path &pathRoot) {
     testDerivedCarryUsesPublishedSourceManifest(pathRoot);
     // Blob 回收闭环。
@@ -912,6 +1077,8 @@ int runEngineBlobGcUnitTests(const fs::path &pathRoot) {
     testManifestAndPublishBlobRecheck(pathRoot);
     // §4.1 基线回归：墓碑共享 Blob 的保留期保护。
     testBlobGcTombstoneRetentionSharingIsSafe(pathRoot);
+    // §13.3.1 窄接入：typed 报告 stage/owner hold 的删除/purge 保护与 legacy absent path。
+    testBlobGcReportHoldGuard(pathRoot);
     std::cout << (g_nEngineFailures == 0 ? "引擎全部通过" : "引擎存在失败") << ": "
               << g_nEngineChecks << " 项检查，失败 " << g_nEngineFailures << " 项\n";
     return g_nEngineFailures;

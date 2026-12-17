@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "api/gateway.h"
+#include "api/service.h"
 #include "common/config.h"
 #include "common/annotation.h"
 #include "common/blobstore.h"
@@ -458,6 +460,25 @@ void testAnnotationContract() {
         {"event_id":"e2","kind":"point","label_id":"0123456789abcdef0123456789abcdef",
          "start_us":300,"end_us":300}])");
     check(sp::validateAnnotationEvents(jsOk, 1000, 500, 512, strError), "合法事件集");
+    // label_id 可选：缺省/空串表示 clip 标签尚未提升为项目标签（由 note 承载文本）。
+    const sp::Json jsNoLabel = sp::parseJsonStrict(R"([
+        {"event_id":"e-nolabel","kind":"point","start_us":10,"end_us":10,
+         "note":"未提升标签"}])");
+    check(sp::validateAnnotationEvents(jsNoLabel, 1000, 500, 512, strError),
+          "缺省 label_id 的事件合法");
+    const sp::Json jsEmptyLabel = sp::parseJsonStrict(R"([
+        {"event_id":"e-emptylabel","kind":"point","label_id":"",
+         "start_us":10,"end_us":10,"note":"未提升标签"}])");
+    check(sp::validateAnnotationEvents(jsEmptyLabel, 1000, 500, 512, strError),
+          "空 label_id 等价缺省");
+    for (const char *szBad : {"NOT-32-HEX", "0123456789ABCDEF0123456789ABCDEF",
+                              "0123456789abcdef"}) {
+        const sp::Json jsBadLabel = sp::parseJsonStrict(
+            std::string(R"([{"event_id":"e-badlabel","kind":"point","label_id":")") + szBad +
+            R"(","start_us":10,"end_us":10}])");
+        check(!sp::validateAnnotationEvents(jsBadLabel, 1000, 500, 512, strError),
+              "非法 label_id 仍被拒");
+    }
     const sp::Json jsBadInterval = sp::parseJsonStrict(R"([
         {"event_id":"e1","kind":"interval","label_id":"0123456789abcdef0123456789abcdef",
          "start_us":200,"end_us":100}])");
@@ -1084,6 +1105,75 @@ void testMetricsGaugeSwitchAndNan() {
     check(strBack.find("sp_tmp_bytes NaN") == std::string::npos, "恢复后不再残留 NaN");
 }
 
+// 主机 CPU busy 比例：只使用 /proc/stat 聚合 cpu 行的前 8 个累计计数器；idle/iowait
+// 计入分母不计入 busy，guest/guest_nice 不参与。坏样本（缺行/坏值/回退/零增量/溢出）
+// 必须是 NaN（未知），绝不能当成 0 busy。用合成夹具覆盖，不依赖真实 /proc 或 sleep。
+void testHostCpuMetrics() {
+    sp::HostCpuCounters before;
+    const std::string strStat =
+        "cpu0 9 9 9 9 9 9 9 9 9 9\n"
+        "cpu  100 10 20 1000 50 5 3 2 40 41\n"
+        "intr 0\n";
+    check(sp::parseHostCpuStat(strStat, before), "解析 /proc/stat 聚合 cpu 行");
+    check(before.m_arrCounters[0] == 100 && before.m_arrCounters[3] == 1000 &&
+              before.m_arrCounters[7] == 2,
+          "前 8 个计数器按 user..steal 顺序解析（忽略分核行与 guest 字段）");
+
+    // 区间增量：user +10、idle +100、iowait +20 => 总 130，busy 10。
+    sp::HostCpuCounters after = before;
+    after.m_arrCounters[0] += 10;
+    after.m_arrCounters[3] += 100;
+    after.m_arrCounters[4] += 20;
+    const double dRatio = sp::hostCpuBusyRatio(before, after);
+    check(std::isfinite(dRatio) && std::fabs(dRatio - (10.0 / 130.0)) < 1e-12,
+          "busy 比例只计非 idle/iowait 增量");
+
+    // 合法全 idle 区间是 0，不是未知。
+    sp::HostCpuCounters idleBefore;
+    sp::HostCpuCounters idleAfter;
+    idleBefore.m_arrCounters[3] = 100;
+    idleAfter.m_arrCounters[3] = 250;
+    check(sp::hostCpuBusyRatio(idleBefore, idleAfter) == 0.0,
+          "全 idle 区间 busy 合法为 0（非 NaN）");
+
+    check(std::isnan(sp::hostCpuBusyRatio(before, before)), "零区间总增量返回 NaN");
+    sp::HostCpuCounters backward = before;
+    backward.m_arrCounters[0] -= 1;
+    check(std::isnan(sp::hostCpuBusyRatio(before, backward)), "计数器回退返回 NaN");
+    sp::HostCpuCounters iowaitBackward = before;
+    iowaitBackward.m_arrCounters[4] -= 1;
+    check(std::isnan(sp::hostCpuBusyRatio(before, iowaitBackward)),
+          "iowait 回退（内核允许）返回 NaN");
+    sp::HostCpuCounters overflowBefore;
+    sp::HostCpuCounters overflowAfter;
+    overflowAfter.m_arrCounters[0] = std::numeric_limits<uint64_t>::max();
+    overflowAfter.m_arrCounters[1] = 1;
+    check(std::isnan(sp::hostCpuBusyRatio(overflowBefore, overflowAfter)),
+          "累计增量求和溢出返回 NaN");
+
+    sp::HostCpuCounters parsed;
+    check(!sp::parseHostCpuStat("intr 0\n", parsed), "缺少聚合 cpu 行返回未知");
+    check(!sp::parseHostCpuStat("cpu  1 2 3 4 5 6 7\n", parsed), "字段不足 8 个返回未知");
+    check(!sp::parseHostCpuStat("cpu  1 2 3 4 5 6 7 x\n", parsed), "非数字字段返回未知");
+    check(!sp::parseHostCpuStat("cpu  -1 2 3 4 5 6 7 8\n", parsed), "负值字段返回未知");
+    check(!sp::parseHostCpuStat("cpu  18446744073709551616 2 3 4 5 6 7 8\n", parsed),
+          "单个计数器超过 uint64 返回未知");
+    check(!sp::parseHostCpuStat("cpu\n", parsed), "空聚合行返回未知");
+
+    // 与既有临时指标一致的新鲜度语义：首次采样与超过三倍刷新周期均为未知。
+    check(!sp::metricsSampleFresh(1000, 0, 5), "从未采样视为过期");
+    check(sp::metricsSampleFresh(1000, 1000, 5), "刚采样视为新鲜");
+    check(sp::metricsSampleFresh(16000, 1000, 5), "恰为三倍刷新周期仍新鲜");
+    check(!sp::metricsSampleFresh(16001, 1000, 5), "超过三倍刷新周期视为过期");
+    check(sp::metricsSampleFresh(500, 1000, 5), "时钟回拨按 0 龄处理");
+
+    sp::Metrics::instance().setGaugeDouble("sp_host_cpu_busy_ratio",
+                                           std::numeric_limits<double>::quiet_NaN());
+    check(sp::Metrics::instance().render().find("sp_host_cpu_busy_ratio NaN") !=
+              std::string::npos,
+          "未知 CPU 样本渲染为 NaN（不是 0）");
+}
+
 // 决策设计 D5：readiness 的存储侧判据与临时字节统计都由 BlobStore 提供（API 层不拼路径、
 // 不做系统调用）；目录不存在是 0，目录不可读必须抛出而不是当成 0。
 void testTemporaryScanConcurrentRemoval(const fs::path &pathRoot) {
@@ -1651,6 +1741,7 @@ int main(int argc, char **argv) {
     fnRun("testWorkers", testWorkers);
     fnRun("testMetrics", testMetrics);
     fnRun("testMetricsGaugeSwitchAndNan", testMetricsGaugeSwitchAndNan);
+    fnRun("testHostCpuMetrics", testHostCpuMetrics);
     fnRun("testStorageErrorMapping", testStorageErrorMapping);
     fnRun("testNodeNotMemberMapping", testNodeNotMemberMapping);
     fnRun("testConfig", testConfig);

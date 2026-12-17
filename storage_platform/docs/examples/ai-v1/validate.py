@@ -93,7 +93,10 @@ def semantic(definition, value):
                     require((start == end) == (item["kind"] == "point"), "event kind/time mismatch")
             require(set(item["evidence_ids"]) <= {"8" * 32}, "unknown fixture evidence")
             if definition == "model_annotation":
-                require(item["label_id"] == "9" * 32, "unknown fixture label")
+                # label_id 现在是可选的（clip 标签就是自由文本 note）；出现时必须是本合成上下文的标签。
+                require(item.get("label_id", "9" * 32) == "9" * 32, "unknown fixture label")
+                require(isinstance(item.get("note"), str) and item["note"].strip() != "",
+                        "annotation item must carry a non-empty note")
     if definition == "window_result":
         if value["outcome"] == "SUCCEEDED":
             require(all(value[key] is not None for key in

@@ -159,6 +159,43 @@ inline void stopEngineBackgroundForTest(DistributedEngine &engine) {
     if (engine.m_threadAssemblyRecovery.joinable()) engine.m_threadAssemblyRecovery.join();
 }
 
+// 测试钩子：停掉导入 worker 并 join（唤醒其 2s 条件变量等待），让测试可以确定性
+// 直驱一轮 lineageImportSweep，不与后台线程竞争扫描/物化。
+inline void stopLineageImportWorkerForTest(DistributedEngine &engine) {
+    engine.m_bRunning.store(false);
+    engine.m_cvLineageImport.notify_all();
+    if (engine.m_threadLineageImport.joinable()) engine.m_threadLineageImport.join();
+}
+
+inline bool lineageImportSweepForTest(DistributedEngine &engine) {
+    return engine.lineageImportSweep();
+}
+
+// 测试钩子：替换 QC Worker presence 的时钟来源（生产为空）。用于精确验证 300s
+// 窗口边界，不等待真实时间。
+inline void setWorkerPresenceClockForTest(DistributedEngine &engine,
+                                          std::function<int64_t()> fnNowMs) {
+    std::lock_guard<std::mutex> lkPresence(engine.m_qualityWorkerPresence.m_mtx);
+    engine.m_qualityWorkerPresence.m_fnNowMsForTest = std::move(fnNowMs);
+}
+
+// 测试钩子：直接喂入一次 claim 轮询观察，使用与生产相同的 observeQualityWorkerClaim。
+inline void observeQualityWorkerClaimForTest(DistributedEngine &engine,
+                                             const std::string &strProjectId,
+                                             const std::string &strWorkerId,
+                                             const sp::Json &jsCapabilities,
+                                             uint64_t u64LeaderTerm) {
+    engine.observeQualityWorkerClaim(strProjectId, strWorkerId, jsCapabilities, u64LeaderTerm);
+}
+
+// 测试钩子：直接读取 presence 建议字段，使用与生产相同的 qualityWorkerPresenceAdvisory。
+inline sp::Json qualityWorkerPresenceAdvisoryForTest(
+    DistributedEngine &engine, const std::string &strProjectId, bool bLocalLeader,
+    uint64_t u64LeaderTerm, const sp::Json &jsRequiredCapabilities) {
+    return engine.qualityWorkerPresenceAdvisory(strProjectId, bLocalLeader, u64LeaderTerm,
+                                                jsRequiredCapabilities);
+}
+
 // 测试钩子：线性一致读屏障是否可用（只读）。apply 追平提交边界后才为真；
 // 卡死时读也失败。
 inline bool readIndexForTest(DistributedEngine &engine) {
@@ -508,6 +545,11 @@ inline std::optional<std::string> conversionRawForTest(DistributedEngine &engine
 // 测试钩子：暴露状态机，用于断言索引键布局、扫描条目计数与自愈/回退。
 inline MetaState *metaStateForTest(DistributedEngine &engine) { return engine.m_meta.get(); }
 
+// 测试钩子：驱动一次有界 CV46 投影维护续跑（与 leader ticker 的 lineageImportLoop 同入口）。
+inline bool lineageMaintenanceSweepForTest(DistributedEngine &engine) {
+    return engine.lineageMaintenanceSweep();
+}
+
 // ---- 测试钩子（管理命令层与队列） ----
 // 驱动队列消费直至清空或超时：ticker 线程的消费可能因"选举前提交失败"留下的指数退避
 // 而暂停，这里在每次尝试前清退避（friend 可直接访问私有成员），使测试确定性。
@@ -712,6 +754,29 @@ inline bool commandVersionAcceptedByPeersForTest(const DistributedEngine &engine
 inline void setPublishAfterReadHookForTest(DistributedEngine &engine,
                                           std::function<void(const std::string &)> fnHook) {
     engine.m_fnTestPublishAfterRead = std::move(fnHook);
+}
+
+// 测试钩子：替换自动 Placement 的容量采样来源（生产为空）。用于确定性构造
+// eligible/missing/stale/identity-mismatch 现场，不启动真实多节点 RPC。
+inline void setPlacementCapacitySampleForTest(
+    DistributedEngine &engine,
+    std::function<std::optional<MembershipCapacitySample>(const std::string &)> fnSample) {
+    engine.m_fnTestCapacitySample = std::move(fnSample);
+}
+
+// 测试钩子：捕获自动 Placement 的 Raft 起始身份，并直接调用 append 前守卫。生产由
+// commit/onPropose 在拓扑锁内调用；单线程单测可直接调用以覆盖 term/conf 不匹配。
+inline bool captureAutoPlacementOriginForTest(
+    DistributedEngine &engine, uint64_t &u64Term, uint64_t &u64LeaderEpoch,
+    uint64_t &u64ConfIndex, std::vector<std::string> &vVoters, std::string &strReason) {
+    return engine.captureAutoPlacementOrigin(u64Term, u64LeaderEpoch, u64ConfIndex, vVoters,
+                                              strReason);
+}
+
+inline bool placementAutoTransitionAllowedForTest(DistributedEngine &engine,
+                                                  const sp::Json &jsCommand,
+                                                  std::string &strReason) {
+    return engine.placementAutoTransitionAllowed(jsCommand, strReason);
 }
 
 // 测试钩子：调 Raft 层 applyCommitted，断言 halt 后短路返回 false。

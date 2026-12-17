@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -75,6 +76,9 @@ constexpr char kKeyConfState[] = "conf_state";
 // 键不存在、或水位与日志前缀不再对应（见 verifyConfEntryTrackingLocked）= 本版本之前
 // 写入的数据目录/别的版本改写过的日志，open() 首次补齐或重扫。
 constexpr char kKeyConfEntryIndexes[] = "conf_entry_indexes";
+// 持久化成员变更 admin_op_id 去重表（有界 FIFO，不随日志压缩清理）。
+constexpr char kKeyMembershipHandoffs[] = "membership_handoffs";
+constexpr size_t kMaxMembershipHandoffs = 1024;
 
 // phase 只取固定调用点；计量同步 RocksDB 写入，不把队列等待误算为磁盘耗时。
 void observeRaftPersist(const std::string &strNodeId, const char *szPhase,
@@ -194,6 +198,105 @@ bool payloadLooksLikeConfEntry(const std::string &strPayload) {
     return strPayload.find("raft_conf") != std::string::npos;
 }
 
+std::string encodeMembershipHandoffsJson(
+    const std::map<std::string, RaftLog::MembershipHandoffEntry> &mapEntries,
+    uint64_t u64NextSeq) {
+    Json jsEntries = Json::array();
+    for (const auto &[strKey, entry] : mapEntries) {
+        (void)strKey;
+        jsEntries.push_back({{"admin_op_id", entry.m_strAdminOpId},
+                             {"payload_digest", entry.m_strPayloadDigest},
+                             {"assigned_conf_index", entry.m_u64AssignedConfIndex},
+                             {"seq", entry.m_u64Seq}});
+    }
+    return dumpJson({{"next_seq", u64NextSeq}, {"entries", jsEntries}});
+}
+
+bool parseMembershipHandoffsJson(
+    std::string_view vJson,
+    std::map<std::string, RaftLog::MembershipHandoffEntry> &mapEntries,
+    uint64_t &u64NextSeq) {
+    mapEntries.clear();
+    u64NextSeq = 1;
+    try {
+        const Json js = parseJsonStrict(vJson, "membership_handoffs");
+        if (!js.is_object() || !js.contains("entries") || !js.at("entries").is_array()) {
+            return false;
+        }
+        uint64_t u64MaxSeq = 0;
+        for (const Json &jsItem : js.at("entries")) {
+            if (!jsItem.is_object()) continue;
+            RaftLog::MembershipHandoffEntry rec;
+            rec.m_strAdminOpId = jsItem.value("admin_op_id", std::string());
+            rec.m_strPayloadDigest = jsItem.value("payload_digest", std::string());
+            rec.m_u64AssignedConfIndex = jsItem.value("assigned_conf_index", uint64_t{0});
+            rec.m_u64Seq = jsItem.value("seq", uint64_t{0});
+            if (rec.m_strAdminOpId.empty() || rec.m_strPayloadDigest.empty()) continue;
+            u64MaxSeq = std::max(u64MaxSeq, rec.m_u64Seq);
+            mapEntries[rec.m_strAdminOpId] = std::move(rec);
+        }
+        const uint64_t u64ParsedNext = js.value("next_seq", uint64_t{1});
+        u64NextSeq = std::max(u64ParsedNext, u64MaxSeq + 1);
+        return true;
+    } catch (const std::exception &) {
+        mapEntries.clear();
+        u64NextSeq = 1;
+        return false;
+    }
+}
+
+void upsertMembershipHandoffMap(
+    std::map<std::string, RaftLog::MembershipHandoffEntry> &mapEntries,
+    uint64_t &u64NextSeq, const std::string &strAdminOpId,
+    const std::string &strPayloadDigest, uint64_t u64AssignedConfIndex) {
+    if (strAdminOpId.empty() || strPayloadDigest.empty()) return;
+    auto iterExisting = mapEntries.find(strAdminOpId);
+    if (iterExisting != mapEntries.end()) {
+        if (iterExisting->second.m_strPayloadDigest == strPayloadDigest) {
+            iterExisting->second.m_u64AssignedConfIndex = u64AssignedConfIndex;
+            iterExisting->second.m_u64Seq = u64NextSeq++;
+        }
+        return;
+    }
+    while (mapEntries.size() >= kMaxMembershipHandoffs) {
+        auto iterOldest = mapEntries.begin();
+        for (auto iter = mapEntries.begin(); iter != mapEntries.end(); ++iter) {
+            if (iter->second.m_u64Seq < iterOldest->second.m_u64Seq) {
+                iterOldest = iter;
+            }
+        }
+        mapEntries.erase(iterOldest);
+    }
+    RaftLog::MembershipHandoffEntry entry;
+    entry.m_strAdminOpId = strAdminOpId;
+    entry.m_strPayloadDigest = strPayloadDigest;
+    entry.m_u64AssignedConfIndex = u64AssignedConfIndex;
+    entry.m_u64Seq = u64NextSeq++;
+    mapEntries[strAdminOpId] = std::move(entry);
+}
+
+bool extractConfHandoffMeta(const std::string &strPayload, std::string &strAdminOpId,
+                            std::string &strPayloadDigest,
+                            uint64_t &u64AssignedConfIndex) {
+    if (strPayload.find("\"handoff\"") == std::string::npos) return false;
+    try {
+        const Json js = parseJsonStrict(strPayload, "raft_conf_handoff");
+        if (!js.is_object() || js.value("op", std::string()) != "raft_conf" ||
+            !js.contains("handoff") || !js.at("handoff").is_object()) {
+            return false;
+        }
+        const Json &jsHandoff = js.at("handoff");
+        strAdminOpId = jsHandoff.value("admin_op_id", std::string());
+        strPayloadDigest = jsHandoff.value("payload_digest", std::string());
+        if (jsHandoff.contains("conf_index") && jsHandoff.at("conf_index").is_number_unsigned()) {
+            u64AssignedConfIndex = jsHandoff.at("conf_index").get<uint64_t>();
+        }
+        return !strAdminOpId.empty() && !strPayloadDigest.empty();
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 // - "前缀 + 大端 uint64 序号"的键解析：大端保证前缀内字典序 == 数值序，因此前缀扫描
 // 即按序号升序返回。队列、诊断、归档三个族共用同一形状，只是前缀不同。
 bool parseSeqKey(const rocksdb::Slice &sliceKey, const char *szPrefix, uint64_t &u64Seq) {
@@ -299,6 +402,8 @@ struct RaftLog::Impl {
     // - 水位条目的任期：打开库时用它校验"水位之前的日志前缀没被别的版本改写"。
     uint64_t m_u64ConfEntryCoveredTerm = 0;
     bool m_bConfEntryTracked = false;
+    std::map<std::string, MembershipHandoffEntry> m_mapMembershipHandoffs;
+    uint64_t m_u64NextHandoffSeq = 1;
 };
 
 RaftLog::RaftLog(Config pConfig, const std::string &strNodeId)
@@ -395,6 +500,8 @@ void RaftLog::openReadOnly() {
 
 void RaftLog::loadPersistedMeta() {
     m_upImpl->m_bLastIndexKnown = false;
+    m_upImpl->m_mapMembershipHandoffs.clear();
+    m_upImpl->m_u64NextHandoffSeq = 1;
     // 载入持久化元数据：任期、投票、快照边界
     //
     // - 快照索引/任期必须与快照本体原子持久化（见 saveSnapshot），否则重开后 snapshotIndex
@@ -465,6 +572,13 @@ void RaftLog::loadPersistedMeta() {
         m_u64CommitIndex = std::stoull(strCommit);
     } else {
         m_u64CommitIndex = m_u64SnapshotIndex;
+    }
+    std::string strHandoffs;
+    if (m_upImpl->m_upDb->Get(rocksdb::ReadOptions(), kKeyMembershipHandoffs, &strHandoffs).ok()) {
+        if (!parseMembershipHandoffsJson(strHandoffs, m_upImpl->m_mapMembershipHandoffs,
+                                         m_upImpl->m_u64NextHandoffSeq)) {
+            logWarn("engine.raft_membership_handoffs_parse_failed", {{"node_id", m_strNodeId}});
+        }
     }
 // 已应用索引：状态机已吃进的最后一条日志序号
 //
@@ -548,6 +662,8 @@ void RaftLog::close() {
     }
     std::scoped_lock lkGuard(m_upImpl->m_mtx, m_upImpl->m_mtxApplied);
     m_upImpl->m_upDb.reset();
+    m_upImpl->m_mapMembershipHandoffs.clear();
+    m_upImpl->m_u64NextHandoffSeq = 1;
 }
 
 void RaftLog::persistMeta() {
@@ -645,6 +761,48 @@ bool parseConfStateJson(std::string_view vJson, RaftConfState *pState, std::stri
     }
     state.m_bSeeded = true;
     *pState = std::move(state);
+    return true;
+}
+
+std::optional<RaftLog::MembershipHandoffEntry> RaftLog::lookupMembershipHandoff(
+    const std::string &strAdminOpId) const {
+    std::lock_guard<std::mutex> lkGuard(m_upImpl->m_mtx);
+    const auto iter = m_upImpl->m_mapMembershipHandoffs.find(strAdminOpId);
+    if (iter == m_upImpl->m_mapMembershipHandoffs.end()) {
+        return std::nullopt;
+    }
+    return iter->second;
+}
+
+bool RaftLog::recordMembershipHandoff(const std::string &strAdminOpId,
+                                      const std::string &strPayloadDigest,
+                                      uint64_t u64AssignedConfIndex) {
+    std::lock_guard<std::mutex> lkGuard(m_upImpl->m_mtx);
+    if (m_upImpl->m_upDb == nullptr || strAdminOpId.empty() || strPayloadDigest.empty()) {
+        return false;
+    }
+    const auto iter = m_upImpl->m_mapMembershipHandoffs.find(strAdminOpId);
+    if (iter != m_upImpl->m_mapMembershipHandoffs.end()) {
+        if (iter->second.m_strPayloadDigest != strPayloadDigest) {
+            return false;
+        }
+        if (iter->second.m_u64AssignedConfIndex == u64AssignedConfIndex) {
+            return true;
+        }
+    }
+    auto mapNew = m_upImpl->m_mapMembershipHandoffs;
+    uint64_t u64NextSeq = m_upImpl->m_u64NextHandoffSeq;
+    upsertMembershipHandoffMap(mapNew, u64NextSeq, strAdminOpId, strPayloadDigest,
+                               u64AssignedConfIndex);
+    const rocksdb::Status status = m_upImpl->m_upDb->Put(
+        syncOptions(), kKeyMembershipHandoffs, encodeMembershipHandoffsJson(mapNew, u64NextSeq));
+    if (!status.ok()) {
+        logWarn("engine.raft_membership_handoff_persist_failed",
+                {{"node_id", m_strNodeId}, {"error", status.ToString()}});
+        return false;
+    }
+    m_upImpl->m_mapMembershipHandoffs = std::move(mapNew);
+    m_upImpl->m_u64NextHandoffSeq = u64NextSeq;
     return true;
 }
 
@@ -1003,6 +1161,9 @@ bool RaftLog::append(const std::vector<LogEntry> &vEntries, uint64_t u64CommitIn
     }
     uint64_t u64MaxAppended = 0;
     uint64_t u64MaxAppendedTerm = 0;
+    bool bHandoffsDirty = false;
+    std::map<std::string, MembershipHandoffEntry> mapNewHandoffs;
+    uint64_t u64NextHandoffSeq = 0;
     for (const LogEntry &entry : vEntries) {
         if (entry.m_u64Index >= u64MaxAppended) {
             u64MaxAppended = entry.m_u64Index;
@@ -1012,6 +1173,19 @@ bool RaftLog::append(const std::vector<LogEntry> &vEntries, uint64_t u64CommitIn
                   std::to_string(entry.m_u64Term) + "\n" + entry.m_strPayload);
         if (payloadLooksLikeConfEntry(entry.m_strPayload)) {
             vNewIndexes.push_back(entry.m_u64Index);
+            std::string strOpId;
+            std::string strDigest;
+            uint64_t u64HandoffConfIdx = entry.m_u64Index;
+            if (extractConfHandoffMeta(entry.m_strPayload, strOpId, strDigest,
+                                       u64HandoffConfIdx)) {
+                if (!bHandoffsDirty) {
+                    mapNewHandoffs = m_upImpl->m_mapMembershipHandoffs;
+                    u64NextHandoffSeq = m_upImpl->m_u64NextHandoffSeq;
+                    bHandoffsDirty = true;
+                }
+                upsertMembershipHandoffMap(mapNewHandoffs, u64NextHandoffSeq, strOpId,
+                                           strDigest, u64HandoffConfIdx);
+            }
         }
     }
     std::sort(vNewIndexes.begin(), vNewIndexes.end());
@@ -1035,6 +1209,10 @@ bool RaftLog::append(const std::vector<LogEntry> &vEntries, uint64_t u64CommitIn
         u64CoveredTerm = confCoveredTermLocked(u64Covered);
     }
     putConfEntryIndexes(batch, vNewIndexes, u64Covered, u64CoveredTerm);
+    if (bHandoffsDirty) {
+        batch.Put(kKeyMembershipHandoffs,
+                  encodeMembershipHandoffsJson(mapNewHandoffs, u64NextHandoffSeq));
+    }
     if (u64CommitIndex > m_u64CommitIndex) {
         batch.Put(kKeyCommitIndex, std::to_string(u64CommitIndex));
     }
@@ -1064,6 +1242,10 @@ bool RaftLog::append(const std::vector<LogEntry> &vEntries, uint64_t u64CommitIn
     m_upImpl->m_bLastIndexKnown = true;
     m_upImpl->m_u64ConfEntryCoveredUpto = u64Covered;
     m_upImpl->m_u64ConfEntryCoveredTerm = u64CoveredTerm;
+    if (bHandoffsDirty) {
+        m_upImpl->m_mapMembershipHandoffs = std::move(mapNewHandoffs);
+        m_upImpl->m_u64NextHandoffSeq = u64NextHandoffSeq;
+    }
     return true;
 }
 

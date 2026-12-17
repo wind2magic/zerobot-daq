@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,8 +89,11 @@ def _make_synthetic_capture_source(path_root: Path, path_outbound: Path,
     str_started_at = opt_started_at or datetime.now(timezone.utc).isoformat(
         timespec="seconds")
 
-    # 合成 HDF5 字节：只用于交付字节核验，不是机器人数据。
-    by_raw = b"\x89HDF\r\n\x1a\n" + b"synthetic-physical-capture-bytes-v1"
+    # 可选真实录制只替换原始字节；现场身份、结果与控制证据仍是模拟的。
+    str_recording = os.environ.get("SP_DATA_LOOP_HDF5")
+    by_raw = (Path(str_recording).read_bytes() if str_recording else
+              b"\x89HDF\r\n\x1a\n" + b"synthetic-physical-capture-bytes-v1")
+    assert by_raw.startswith(b"\x89HDF\r\n\x1a\n")
     by_control = (json.dumps({"fixture": "synthetic", "control": "teleop_only",
                               "coverage": "complete", "autonomous_intervals": 0,
                               "takeover_count": 0, "seq": 1},
@@ -291,6 +295,7 @@ def test_synthetic_same_batch_capture_to_al_acceptance(server, tmp_path, capsys)
     js_evidence = {
         "fixture": "synthetic",
         "note": "synthetic acceptance gate; no robot or field evidence claimed",
+        "real_recording_bytes": bool(os.environ.get("SP_DATA_LOOP_HDF5")),
     }
     with StorageClient(
         server.endpoint,

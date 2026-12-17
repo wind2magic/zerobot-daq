@@ -224,6 +224,19 @@ public:
     /** @brief 写完整配置，供成员变更使用；调用方保证 conf_index 单调。 */
     bool saveConfState(const RaftConfState &state);
 
+    /** @brief 持久化成员变更 `admin_op_id` 去重记录（有界 FIFO）。 */
+    struct MembershipHandoffEntry {
+        std::string m_strAdminOpId;
+        std::string m_strPayloadDigest;
+        uint64_t m_u64AssignedConfIndex = 0;
+        uint64_t m_u64Seq = 0;
+    };
+    std::optional<MembershipHandoffEntry> lookupMembershipHandoff(
+        const std::string &strAdminOpId) const;
+    bool recordMembershipHandoff(const std::string &strAdminOpId,
+                                 const std::string &strPayloadDigest,
+                                 uint64_t u64AssignedConfIndex);
+
     // ---- 配置条目索引（降级阻断判据的诊断面）----
     // 降级判据必须回答「日志里是否还有未压缩的配置条目」。逐条扫描
     // (snapshot_index, last_index] 的成本随日志长度线性增长，因此 RaftLog 在写日志的同一

@@ -44,6 +44,17 @@ namespace engine {
 
 namespace {
 
+/** @brief 将已经编码好的生产者命令提升到精确 cv45（仅 marker 激活时使用）。 */
+std::string withAtomicOutboxCv(const std::string &strCommand, bool bAtomicOutbox) {
+    if (!bAtomicOutbox) {
+        return strCommand;
+    }
+    Json jsCommand = parseJsonStrict(strCommand, "producer command");
+    jsCommand["cv"] = cmd::kAtomicOutboxCommandVersion;
+    return dumpJson(jsCommand);
+}
+
+
 // 质检写命令的提交前故障注入：只在 SP_ENABLE_FAILPOINTS 构建里生效，命中时在
 // commit() 之前退出。`quality_write_before_commit` 命中全部三类写操作，
 // `quality_write_before_commit:<operation>` 只命中指定操作；生产构建为空实现。
@@ -643,45 +654,58 @@ EngineResult DistributedEngine::publishVersion(const std::string &strProjectId,
         dumpJson(versionToJson(published, updated.m_u64LatestVersion));
     const std::string strPackageJson = packageToJson(updated);
     Json vLineageOutbox = Json::array();
-    {
-        lineage::LineageStore lineageStore(*m_meta);
-        lineage::FeatureState lineageFeature;
-        if (lineageStore.readFeature(lineageFeature) && lineageFeature.m_bEnabled) {
-            const Json jsIdentity = {{"package_id", strPackageId},
-                                     {"version", static_cast<uint64_t>(nVersion)},
-                                     {"manifest_digest", strManifestDigest}};
-            lineage::AdapterContext lineageContext;
-            lineage::OnlineFeedbackSource onlineSource;
-            std::string strOnlineError;
-            const lineage::OnlineFeedbackStatus eOnline = resolveOnlineFeedbackManifestFromState(
-                *m_meta, strProjectId, published.m_optManifest.value_or(Json::object()),
-                lineageContext, onlineSource, strOnlineError);
-            if (eOnline == lineage::OnlineFeedbackStatus::kInvalid) {
-                logWarn("engine.lineage_online_feedback_invalid",
-                        {{"package_id", strPackageId},
-                         {"version", static_cast<uint64_t>(nVersion)},
-                         {"error", strOnlineError}});
-            }
-            Json jsFact;
-            std::string strAdapterError;
-            if (lineage::projectPlatformPackage(jsIdentity,
-                                                published.m_optManifest.value_or(Json::object()),
-                                                lineageContext, jsFact, strAdapterError)) {
-                vLineageOutbox.push_back(
-                    {{"outbox_id", sha256Hex(canonicalJson(jsFact)).substr(0, 32)},
-                     {"fact", jsFact},
-                     {"created_at", published.m_strPublishedAt.value_or(std::string())}});
-            } else {
-                logWarn("engine.lineage_publish_projection_failed",
-                        {{"package_id", strPackageId}, {"error", strAdapterError}});
-            }
+    lineage::AtomicOutboxGateState lineageGate;
+    std::string strLineageGateError;
+    if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+        return {503, {{"error", {{"code", "database_unavailable"},
+                                 {"message", strLineageGateError}}}}};
+    }
+    // §11.1：enabled=false 时不执行新的血缘处理，也不累积 outbox。marker 仍决定
+    // 生产者命令必须使用精确 cv45；因此关闭期间发布只接受 cv45、但不要求事实。
+    if (lineageGate.m_bEnabled) {
+        const Json jsIdentity = {{"package_id", strPackageId},
+                                 {"version", static_cast<uint64_t>(nVersion)},
+                                 {"manifest_digest", strManifestDigest}};
+        lineage::AdapterContext lineageContext;
+        lineage::OnlineFeedbackSource onlineSource;
+        std::string strOnlineError;
+        const lineage::OnlineFeedbackStatus eOnline = resolveOnlineFeedbackManifestFromState(
+            *m_meta, strProjectId, published.m_optManifest.value_or(Json::object()),
+            lineageContext, onlineSource, strOnlineError);
+        if (eOnline == lineage::OnlineFeedbackStatus::kInvalid) {
+            logWarn("engine.lineage_online_feedback_invalid",
+                    {{"package_id", strPackageId},
+                     {"version", static_cast<uint64_t>(nVersion)},
+                     {"error", strOnlineError}});
+        }
+        Json jsFact;
+        std::string strAdapterError;
+        if (lineage::projectPlatformPackage(jsIdentity,
+                                            published.m_optManifest.value_or(Json::object()),
+                                            lineageContext, jsFact, strAdapterError)) {
+            vLineageOutbox.push_back(
+                {{"outbox_id", sha256Hex(canonicalJson(jsFact)).substr(0, 32)},
+                 {"fact", jsFact},
+                 {"created_at", published.m_strPublishedAt.value_or(std::string())}});
+        } else if (lineageGate.m_bMarker) {
+            // marker 激活后，平台包事实是成功发布的必要条件；不得再静默发布无事实版本。
+            logWarn("engine.lineage_publish_projection_failed",
+                    {{"package_id", strPackageId}, {"error", strAdapterError}});
+            return {503, {{"error", {{"code", "lineage_projection_unavailable"},
+                                     {"message", "发布成功但平台包血缘事实生成失败，未提交"}}}}};
+        } else {
+            // 激活前旧语义保持：能力开启但投影失败只记录，不阻断发布。
+            logWarn("engine.lineage_publish_projection_failed",
+                    {{"package_id", strPackageId}, {"error", strAdapterError}});
         }
     }
-    const auto optResult = commit(withIdempotencyCreatedAt(
-        withIdempotencyFingerprint(cmd::encodePublishVersionV3WithOutbox(
+    const std::string strPublishCommand = withAtomicOutboxCv(
+        cmd::encodePublishVersionV3WithOutbox(
             strProjectId, strPackageId, nVersion, strManifestDigest, strVersionJson,
-            strPackageJson, strScopedKey, vLineageOutbox), strFingerprint),
-        epochMsNow()));
+            strPackageJson, strScopedKey, vLineageOutbox),
+        lineageGate.m_bMarker);
+    const auto optResult = commit(withIdempotencyCreatedAt(
+        withIdempotencyFingerprint(strPublishCommand, strFingerprint), epochMsNow()));
     if (!optResult.has_value()) {
         return {503, {{"error", {{"code", "database_unavailable"},
                                  {"message", "元数据未提交，写入未达多数派"}}}}};
@@ -717,6 +741,10 @@ EngineResult DistributedEngine::publishVersion(const std::string &strProjectId,
             strCode == "cluster_version_too_old") {
             return {503, {{"error", {{"code", "database_unavailable"},
                                      {"message", "发布未生效，元数据不可用或集群命令版本未就绪"}}}}};
+        }
+        if (strCode == lineage::kAtomicOutboxRequiredCode || strCode == "lineage_projection_required") {
+            // 可重试：调用方必须先完成 CV45 能力刷新/升级，不能回退旧发布 op。
+            return {503, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
         }
         return {409, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
     }
@@ -778,9 +806,20 @@ EngineResult DistributedEngine::activeLearningCapability(const std::string &strP
     (void)strProjectId;
     // 主工作流是否启用由状态机中的同一门控决定；只读检查能力始终可用。能力查询
     // 不读版本/Blob，也不暴露命令版本以外的动态配置细节。
+    const auto fnEnabled = [this](uint64_t u64Version) {
+        return m_meta != nullptr && m_raft != nullptr && m_raft->isVoter() &&
+               onCommandVersion() >= u64Version &&
+               m_raft->lineageAppendContext().m_u64ConfPendingIndex == 0 &&
+               ((!m_raft->isLeader() && m_meta->maxCommandVersion() >= u64Version) ||
+                commandVersionAcceptedByPeers(u64Version));
+    };
     EngineResult result{
         200,
         {{"enabled", activeLearningWorkflowEnabled()},
+         {"recollection_proposal_enabled", fnEnabled(cmd::kActiveLearningProposalCommandVersion)},
+         {"recollection_annotation_proposal_enabled",
+          fnEnabled(cmd::kActiveLearningAnnotationProposalCommandVersion)},
+         {"recollection_settlement_enabled", fnEnabled(cmd::kRecollectionSettlementCommandVersion)},
          {"feedback_inspection_enabled", true},
          {"inspection_policy", "read_only_raw_artifact_v1"},
          {"limits",
@@ -2091,16 +2130,18 @@ EngineResult DistributedEngine::completeConversion(const std::string &strProject
     // 血缘投影在提交前物化：成功后至多携带 conversion + QC 两条已核验事实，由 cv26 apply
     // 在同一写批复核并写 outbox。任何投影失败都在提交前返回，不产生"业务成功但事实丢失"。
     Json vLineageFacts = Json::array();
-    bool bLineageEnabled = false;
-    {
-        lineage::LineageStore lineageStore(*m_meta);
-        lineage::FeatureState lineageFeature;
-        if (lineageStore.readFeature(lineageFeature) && lineageFeature.m_bEnabled) {
-            bLineageEnabled = true;
-        }
+    lineage::AtomicOutboxGateState lineageGate;
+    std::string strLineageGateError;
+    if (!lineage::readAtomicOutboxGate(*m_meta, lineageGate, strLineageGateError)) {
+        return {503, {{"error", {{"code", "database_unavailable"},
+                                 {"message", strLineageGateError}}}}};
     }
+    // §11.1：enabled=false 时不执行新的血缘处理/不累积 outbox；marker 仍要求成功转换
+    // 使用精确 cv45。失败/心跳/回收不是生产者，保持历史 cv 与形状。
+    const bool bSuccess = stringOrEmpty(js, "state") == "SUCCEEDED";
+    const bool bLineageEnabled = lineageGate.m_bEnabled;
     try {
-        if (bLineageEnabled && stringOrEmpty(js, "state") == "SUCCEEDED") {
+        if (bLineageEnabled && bSuccess) {
             Json jsConversionFact;
             std::string strConversionError;
             bool bConversionReportPresent = false;
@@ -2143,13 +2184,14 @@ EngineResult DistributedEngine::completeConversion(const std::string &strProject
     }
     // 注入点必须早于本次操作的所有持久化写入（含补偿性血缘投影）：命令未提交即退出。
     if (bAnnotatedQualityTask) qualityWriteFailpointBeforeCommit("complete");
+    const uint64_t u64TransitionCv =
+        bSuccess ? (lineageGate.m_bMarker ? cmd::kAtomicOutboxCommandVersion
+                                         : cmd::kStateConsistencyCommandVersion)
+                 : uint64_t{0};
     const auto optPropose =
         commit(cmd::encodeTransitionConversion(
             strProjectId, strTaskId, dumpJson(js), false, -1, std::string(), -1,
-            bClearStaleFailure, bExceedReviewLimit, vLineageFacts,
-            stringOrEmpty(js, "state") == "SUCCEEDED"
-                ? cmd::kStateConsistencyCommandVersion
-                : uint64_t{0}));
+            bClearStaleFailure, bExceedReviewLimit, vLineageFacts, u64TransitionCv));
     if (!optPropose.has_value()) {
         return {503, {{"error", {{"code", "database_unavailable"},
                                  {"message", "完成回报未提交，写入未达多数派"}}}}};
@@ -2169,7 +2211,8 @@ EngineResult DistributedEngine::completeConversion(const std::string &strProject
         if (strCode == "cluster_version_too_old" ||
             strCode == "predecessor_conf_in_flight" ||
             strCode == "node_not_member" ||
-            strCode == "lineage_projection_required") {
+            strCode == "lineage_projection_required" ||
+            strCode == lineage::kAtomicOutboxRequiredCode) {
             return {503, {{"error", {{"code", strCode}, {"message", strMessage}}}}};
         }
         return {409, {{"error", {{"code", strCode}, {"message", strMessage}}}}};

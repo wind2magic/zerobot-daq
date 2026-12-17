@@ -43,8 +43,9 @@
         "qc_annotation": null | {"path", "blob_id", "sha256"},
       }
 
-  标注任务：`labels` 必须同时含 `interval`/`point` 两键且至少一个标签；`label_names`
-  必须精确覆盖全部允许标签 ID（键集等于两类的并集），值为非空 UTF-8 显示名；`arms`
+  标注任务：`labels` 必须同时含 `interval`/`point` 两键，但两类的标签集合都允许为空
+  （本次激活可能没有批准任何预设标签）；`label_names` 必须精确覆盖全部允许标签 ID
+  （键集等于两类的并集，空白名单对应空对象），值为非空 UTF-8 显示名；`arms`
   非空；`qc_segments` 必须为空数组；`qc_annotation` 必须为 null。
 
   QC 任务：`labels` 必须为空对象；`label_names` 必须为空对象；`arms` 必须为空数组；
@@ -552,14 +553,11 @@ def _parse_labels(value: Any, str_task_kind: str) -> MappingType:
     if set(value.keys()) != k_labels_keys:
         _fail(k_err_invalid)
     map_out: Dict[str, Tuple[str, ...]] = {}
-    n_total = 0
     for str_kind in sorted(k_labels_keys):
-        tpl_ids = _parse_id_list(
+        # 每一类都必须是去重、合法 ID 的序列；但整集允许为空：本次激活可能
+        # 没有批准任何预设标签，模型改输出自由文本 note。
+        map_out[str_kind] = _parse_id_list(
             value[str_kind], k_max_labels_per_kind, k_err_identity)
-        map_out[str_kind] = tpl_ids
-        n_total += len(tpl_ids)
-    if n_total == 0:
-        _fail(k_err_identity)
     return MappingProxyType(map_out)
 
 

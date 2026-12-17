@@ -28,6 +28,7 @@
 #include "common/crypto.h"
 #include "common/log.h"
 #include "common/metrics.h"
+#include "engine/lineage_report_ownership.h"
 
 namespace sp {
 namespace engine {
@@ -503,6 +504,48 @@ std::optional<std::pair<uint64_t, std::string>> NodeRpcTransport::propose(
     return std::make_pair(res.index(), res.result());
 }
 
+std::optional<MembershipHandoffResponse> NodeRpcTransport::handoffMembership(
+    const std::string &strPeerId, const MembershipHandoffRequest &request) {
+    auto upChannel = m_upImpl->channelFor(m_config, strPeerId);
+    if (upChannel == nullptr) {
+        return std::nullopt;
+    }
+    proto::ControlService::Stub stub(upChannel);
+    grpc::ClientContext ctxClient;
+    configureContext(ctxClient, m_config, kChunkRpcTimeoutMs);
+    proto::HandoffMembershipRequest req;
+    fillHeader(req.mutable_header(), m_config, 0);
+    req.set_admin_op_id(request.m_strAdminOpId);
+    req.set_op(request.m_strOp);
+    for (const std::string &strVoter : request.m_vVoters) {
+        req.add_voters(strVoter);
+    }
+    for (const std::string &strLearner : request.m_vLearners) {
+        req.add_learners(strLearner);
+    }
+    req.set_has_expected_conf_index(request.m_bHasExpectedConfIndex);
+    req.set_expected_conf_index(request.m_u64ExpectedConfIndex);
+    if (request.m_bHasReplacement) {
+        req.mutable_replacement()->set_retired(request.m_strReplacementRetired);
+        req.mutable_replacement()->set_target(request.m_strReplacementTarget);
+        req.mutable_replacement()->set_expected_conf_index(
+            request.m_u64ReplacementExpectedConfIndex);
+    }
+    proto::HandoffMembershipResponse res;
+    if (!stub.HandoffMembership(&ctxClient, req, &res).ok()) {
+        return std::nullopt;
+    }
+    MembershipHandoffResponse response;
+    response.m_u64Term = res.term();
+    response.m_bAccepted = res.accepted();
+    response.m_bRetryable = res.retryable();
+    response.m_u64ConfIndex = res.conf_index();
+    response.m_strLeaderId = res.leader_id();
+    response.m_strErrorCode = res.error_code();
+    response.m_strDetail = res.detail();
+    return response;
+}
+
 std::optional<uint64_t> NodeRpcTransport::readIndex(const std::string &strPeerId) {
     auto upChannel = m_upImpl->channelFor(m_config, strPeerId);
     if (upChannel == nullptr) {
@@ -540,6 +583,32 @@ std::optional<uint64_t> NodeRpcTransport::membershipCommandVersion(const std::st
     }
     // 旧二进制不回该字段，proto3 默认 0，调用方按基线处理（fail-closed）。
     return res.command_version();
+}
+
+std::optional<MembershipCapacitySample> NodeRpcTransport::membershipCapacitySample(
+    const std::string &strPeerId) {
+    // 容量采样是只读能力查询，与 membershipCommandVersion 一样用常规 Raft 截止。
+    auto upChannel = m_upImpl->channelFor(m_config, strPeerId);
+    if (upChannel == nullptr) {
+        return std::nullopt;
+    }
+    proto::ControlService::Stub stub(upChannel);
+    grpc::ClientContext ctxClient;
+    configureContext(ctxClient, m_config, 1500);
+    proto::MembershipRequest req;
+    fillHeader(req.mutable_header(), m_config, 0);
+    proto::MembershipResponse res;
+    if (!stub.Membership(&ctxClient, req, &res).ok()) {
+        return std::nullopt;
+    }
+    MembershipCapacitySample sample;
+    sample.m_strNodeId = res.capacity_node_id();
+    sample.m_u64AvailableBytes = res.capacity_available_bytes();
+    sample.m_u64CapacityBytes = res.capacity_capacity_bytes();
+    sample.m_strFilesystemId = res.capacity_filesystem_id();
+    // 旧二进制不填这些字段：proto3 默认值即"不可用"，调用方 fail-closed。
+    sample.m_bValid = res.capacity_valid();
+    return sample;
 }
 
 std::optional<SnapshotCapabilities> NodeRpcTransport::membershipSnapshotCapabilities(
@@ -731,6 +800,84 @@ ReplicaWriteStatus NodeRpcTransport::writeChunk(const std::string &strPeerId,
     // - 未知失败按"暂不可达"处理，不误报为已 durable。
     return res.insufficient_storage() ? ReplicaWriteStatus::kInsufficientStorage
                                       : ReplicaWriteStatus::kUnavailable;
+}
+
+ReportBlobStageWriteResult NodeRpcTransport::writeReportBlobStageChunk(
+    const std::string &strPeerId, const ReportBlobStageWriteRequest &request) {
+    ReportBlobStageWriteResult result;
+    result.m_strChunkId = request.m_strChunkId;
+    result.m_u64Generation = request.m_u64Generation;
+    result.m_u64Length = request.m_u64Length;
+    if (request.m_strData.size() != request.m_u64Length ||
+        request.m_u64Length > lineage_report_ownership::kReportMaxBytes) {
+        result.m_eStatus = ReportBlobStageWriteStatus::kConflict;
+        result.m_strDetail = "invalid_stage_write_length";
+        return result;
+    }
+    auto upChannel = m_upImpl->channelFor(m_config, strPeerId, true);
+    if (upChannel == nullptr) {
+        result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+        result.m_strDetail = "channel_unavailable";
+        return result;
+    }
+    proto::ChunkService::Stub stub(upChannel);
+    grpc::ClientContext ctxClient;
+    configureContext(ctxClient, m_config, kChunkRpcTimeoutMs);
+    proto::ReportBlobStageWriteRequest req;
+    fillHeader(req.mutable_header(), m_config, 0);
+    req.set_request_id(request.m_strRequestId);
+    req.set_project_id(request.m_strProjectId);
+    req.set_query_id(request.m_strQueryId);
+    req.set_blob_id(request.m_strBlobId);
+    req.set_stage_generation(request.m_u64StageGeneration);
+    req.set_chunk_id(request.m_strChunkId);
+    req.set_generation(request.m_u64Generation);
+    req.set_length(request.m_u64Length);
+    req.set_data(request.m_strData);
+    req.set_placement_epoch(request.m_u64PlacementEpoch);
+    req.set_placement_state(request.m_strPlacementState);
+    for (const std::string &strTarget : request.m_vFrozenTargets) {
+        req.add_frozen_targets(strTarget);
+    }
+    proto::ReportBlobStageWriteResponse res;
+    if (!stub.WriteReportBlobStageChunk(&ctxClient, req, &res).ok()) {
+        logWarn("engine.node_rpc_report_blob_stage_write_failed",
+                {{"peer", strPeerId}, {"chunk_id", request.m_strChunkId}});
+        result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+        result.m_strDetail = "rpc_failed";
+        return result;
+    }
+    switch (res.status()) {
+        case proto::ReportBlobStageWriteResponse::STATUS_DURABLE_EXISTING:
+            result.m_eStatus = ReportBlobStageWriteStatus::kDurableExisting;
+            break;
+        case proto::ReportBlobStageWriteResponse::STATUS_DURABLE_FRESH:
+            result.m_eStatus = ReportBlobStageWriteStatus::kDurableFresh;
+            break;
+        case proto::ReportBlobStageWriteResponse::STATUS_CONFLICT:
+            result.m_eStatus = ReportBlobStageWriteStatus::kConflict;
+            break;
+        case proto::ReportBlobStageWriteResponse::STATUS_INSUFFICIENT_STORAGE:
+            result.m_eStatus = ReportBlobStageWriteStatus::kInsufficientStorage;
+            break;
+        case proto::ReportBlobStageWriteResponse::STATUS_UNAVAILABLE:
+        case proto::ReportBlobStageWriteResponse::STATUS_UNKNOWN:
+        default:
+            result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+            break;
+    }
+    result.m_bDurable = res.durable();
+    result.m_bFreshCreationProven = res.fresh_creation_proven();
+    result.m_bObservedUnderPhysicalLock = res.observed_under_physical_lock();
+    result.m_bNoExistingFileOrTagBeforeCreate =
+        res.no_existing_file_or_tag_before_create();
+    result.m_bFreshCreate = res.fresh_create();
+    result.m_bBytesVerified = res.bytes_verified();
+    result.m_strChunkId = res.chunk_id();
+    result.m_u64Generation = res.generation();
+    result.m_u64Length = res.length();
+    result.m_strDetail = res.detail();
+    return result;
 }
 
 // ---------------------------------------------------------------- 修复面
@@ -1320,6 +1467,98 @@ public:
         }
     }
 
+    grpc::Status WriteReportBlobStageChunk(
+        grpc::ServerContext *pCtx, const proto::ReportBlobStageWriteRequest *pReq,
+        proto::ReportBlobStageWriteResponse *pRes) override {
+        try {
+            std::string strDetail;
+            if (!requestIdentityValid(pCtx, pReq->header(), m_config, m_pBackend,
+                                      "WriteReportBlobStageChunk", std::string(),
+                                      strDetail)) {
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, strDetail);
+            }
+            if (!rpcHeaderNodeAccepted(m_config, m_pBackend, m_config.m_strNodeId)) {
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED,
+                                    "本节点已不是集群成员，拒绝接收副本");
+            }
+            const std::string &strData = pReq->data();
+            if (pReq->request_id().empty() ||
+                !lineage_report_ownership::detail::isHex32(pReq->project_id()) ||
+                !lineage_report_ownership::detail::isHex32(pReq->query_id()) ||
+                !lineage_report_ownership::detail::isHex32(pReq->blob_id()) ||
+                pReq->stage_generation() == 0 ||
+                !isHexSha256(pReq->chunk_id()) || pReq->generation() == 0 ||
+                pReq->length() != strData.size() ||
+                pReq->length() > lineage_report_ownership::kReportMaxBytes ||
+                sha256Hex(strData) != pReq->chunk_id() ||
+                pReq->placement_state().empty() || pReq->frozen_targets().empty() ||
+                pReq->length() > kMaxChunkBytes ||
+                pReq->frozen_targets_size() >
+                    static_cast<int>(lineage_report_ownership::kMaxReplicasPerBlock)) {
+                pRes->set_status(proto::ReportBlobStageWriteResponse::STATUS_CONFLICT);
+                pRes->set_detail("invalid_report_blob_stage_request");
+                return grpc::Status::OK;
+            }
+            ReportBlobStageWriteRequest request;
+            request.m_strRequestId = pReq->request_id();
+            request.m_strProjectId = pReq->project_id();
+            request.m_strQueryId = pReq->query_id();
+            request.m_strBlobId = pReq->blob_id();
+            request.m_u64StageGeneration = pReq->stage_generation();
+            request.m_strChunkId = pReq->chunk_id();
+            request.m_u64Generation = pReq->generation();
+            request.m_u64Length = pReq->length();
+            request.m_strData = strData;
+            request.m_u64PlacementEpoch = pReq->placement_epoch();
+            request.m_strPlacementState = pReq->placement_state();
+            request.m_vFrozenTargets.assign(pReq->frozen_targets().begin(),
+                                             pReq->frozen_targets().end());
+            const ReportBlobStageWriteResult result =
+                m_pBackend->onStoreReportBlobStageChunk(request);
+            switch (result.m_eStatus) {
+                case ReportBlobStageWriteStatus::kDurableExisting:
+                    pRes->set_status(
+                        proto::ReportBlobStageWriteResponse::STATUS_DURABLE_EXISTING);
+                    break;
+                case ReportBlobStageWriteStatus::kDurableFresh:
+                    pRes->set_status(
+                        proto::ReportBlobStageWriteResponse::STATUS_DURABLE_FRESH);
+                    break;
+                case ReportBlobStageWriteStatus::kConflict:
+                    pRes->set_status(
+                        proto::ReportBlobStageWriteResponse::STATUS_CONFLICT);
+                    break;
+                case ReportBlobStageWriteStatus::kInsufficientStorage:
+                    pRes->set_status(
+                        proto::ReportBlobStageWriteResponse::STATUS_INSUFFICIENT_STORAGE);
+                    break;
+                case ReportBlobStageWriteStatus::kUnavailable:
+                    pRes->set_status(
+                        proto::ReportBlobStageWriteResponse::STATUS_UNAVAILABLE);
+                    break;
+            }
+            pRes->set_durable(result.m_bDurable);
+            pRes->set_fresh_creation_proven(result.m_bFreshCreationProven);
+            pRes->set_observed_under_physical_lock(
+                result.m_bObservedUnderPhysicalLock);
+            pRes->set_no_existing_file_or_tag_before_create(
+                result.m_bNoExistingFileOrTagBeforeCreate);
+            pRes->set_fresh_create(result.m_bFreshCreate);
+            pRes->set_bytes_verified(result.m_bBytesVerified);
+            pRes->set_chunk_id(result.m_strChunkId);
+            pRes->set_generation(result.m_u64Generation);
+            pRes->set_length(result.m_u64Length);
+            pRes->set_detail(result.m_strDetail);
+            return grpc::Status::OK;
+        } catch (const std::exception &errorException) {
+            return chunkRpcFailed("WriteReportBlobStageChunk", pReq->chunk_id(),
+                                  grpc::StatusCode::UNAVAILABLE, errorException.what());
+        } catch (...) {
+            return chunkRpcFailed("WriteReportBlobStageChunk", pReq->chunk_id(),
+                                  grpc::StatusCode::UNAVAILABLE, "unknown exception");
+        }
+    }
+
     grpc::Status CommitChunk(grpc::ServerContext *pCtx, const proto::CommitChunkRequest *pReq,
                              proto::CommitChunkResponse *pRes) override {
         std::string strDetail;
@@ -1509,6 +1748,14 @@ public:
                 pRes->add_learners(strLearner);
             }
         }
+        // 自动 Placement 容量采样：本节点只报告自己的数据根容量。响应方显式填写自己的
+        // node_id，供 Leader 做身份绑定核对；字段不可用时保持 valid=false。
+        const MembershipCapacitySample capacity = m_pBackend->onMembershipCapacity();
+        pRes->set_capacity_node_id(capacity.m_strNodeId);
+        pRes->set_capacity_available_bytes(capacity.m_u64AvailableBytes);
+        pRes->set_capacity_capacity_bytes(capacity.m_u64CapacityBytes);
+        pRes->set_capacity_valid(capacity.m_bValid);
+        pRes->set_capacity_filesystem_id(capacity.m_strFilesystemId);
         return grpc::Status::OK;
     }
 
@@ -1534,6 +1781,40 @@ public:
         pRes->set_index(u64Index);
         pRes->set_result(strResult);
         pRes->set_leader_id(strLeaderId);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status HandoffMembership(grpc::ServerContext *pCtx,
+                                     const proto::HandoffMembershipRequest *pReq,
+                                     proto::HandoffMembershipResponse *pRes) override {
+        std::string strDetail;
+        if (!requestIdentityValid(pCtx, pReq->header(), m_config, m_pBackend,
+                                  "HandoffMembership", std::string(), strDetail)) {
+            return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, strDetail);
+        }
+        MembershipHandoffRequest request;
+        request.m_strAdminOpId = pReq->admin_op_id();
+        request.m_strOp = pReq->op();
+        request.m_vVoters.assign(pReq->voters().begin(), pReq->voters().end());
+        request.m_vLearners.assign(pReq->learners().begin(), pReq->learners().end());
+        request.m_bHasExpectedConfIndex = pReq->has_expected_conf_index();
+        request.m_u64ExpectedConfIndex = pReq->expected_conf_index();
+        request.m_bHasReplacement = pReq->has_replacement();
+        if (pReq->has_replacement()) {
+            request.m_strReplacementRetired = pReq->replacement().retired();
+            request.m_strReplacementTarget = pReq->replacement().target();
+            request.m_u64ReplacementExpectedConfIndex =
+                pReq->replacement().expected_conf_index();
+        }
+        const MembershipHandoffResponse response =
+            m_pBackend->onHandoffMembership(request);
+        pRes->set_term(response.m_u64Term);
+        pRes->set_accepted(response.m_bAccepted);
+        pRes->set_retryable(response.m_bRetryable);
+        pRes->set_conf_index(response.m_u64ConfIndex);
+        pRes->set_leader_id(response.m_strLeaderId);
+        pRes->set_error_code(response.m_strErrorCode);
+        pRes->set_detail(response.m_strDetail);
         return grpc::Status::OK;
     }
 
@@ -1788,8 +2069,16 @@ std::optional<uint64_t> NodeRpcTransport::readIndex(const std::string &) {
 std::optional<uint64_t> NodeRpcTransport::membershipCommandVersion(const std::string &) {
     return std::nullopt;
 }
+std::optional<MembershipCapacitySample> NodeRpcTransport::membershipCapacitySample(
+    const std::string &) {
+    return std::nullopt;
+}
 std::optional<std::pair<uint64_t, std::string>> NodeRpcTransport::propose(
     const std::string &, const std::string &) {
+    return std::nullopt;
+}
+std::optional<MembershipHandoffResponse> NodeRpcTransport::handoffMembership(
+    const std::string &, const MembershipHandoffRequest &) {
     return std::nullopt;
 }
 std::optional<std::string> NodeRpcTransport::readChunk(const std::string &, const std::string &,

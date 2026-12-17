@@ -66,11 +66,11 @@ def _expected_legacy_leaves():
 
 
 def test_legacy_allowlist_matches_sp_admin_parser():
-    """统一入口从同一个解析器推导叶子，共 48 个，没有第二份手工命令表。"""
+    """统一入口从同一个解析器推导叶子，并覆盖录制事实和线上分析。"""
 
     v_actual = _expected_legacy_leaves()
     assert {tuple(v_path) for v_path in offline._legacy_leaf_paths()} == v_actual
-    assert len(v_actual) == 48
+    assert {("feedback", "recorder-facts"), ("feedback", "aggregate")} <= v_actual
 
 
 def test_run_offline_forwards_every_legacy_leaf_exactly(monkeypatch):

@@ -173,11 +173,11 @@ def _complete_qc(server, str_package, str_decision="PASS", b_bad=False, b_bad_co
     return _flow(server, str_package)
 
 
-def _review(server, str_package, str_decision, h=None):
+def _review(server, str_package, str_decision, h=None, *, n_expected=200, opt_claim=None, str_reason="已查看对应视频与证据"):
     h = h or server.headers
-    js_claim = _request(server, "POST", f"/v1/packages/{str_package}/annotation/episodes/0/claim", {"purpose": "review"}, h=h, n_expected=201).json()
+    js_claim = opt_claim or _request(server, "POST", f"/v1/packages/{str_package}/annotation/episodes/0/claim", {"purpose": "review"}, h=h, n_expected=201).json()
     js_flow = _flow(server, str_package)
-    js_review = {"lease_token": js_claim["lease_token"], "decision": str_decision, "reason": "已查看对应视频与证据", "return_issues": [{"reason": "请修正抓取边界", "event_id": "one", "t_us": 100000}]}
+    js_review = {"lease_token": js_claim["lease_token"], "decision": str_decision, "reason": str_reason, "return_issues": [{"reason": "请修正抓取边界", "event_id": "one", "t_us": 100000}]}
     if js_flow.get("issue_summary") is not None:
         # 现代流转（schema=2 投影）：ACCEPT 的逐条覆盖门槛只认 must_handle_ids（engine_workflow.cpp:1846-1875），
         # 必须全量覆盖 M 且每条带非空理由；标准 affirmative 一步到位，故不填上一轮 provenance 的 corrections。
@@ -193,7 +193,28 @@ def _review(server, str_package, str_decision, h=None):
         # 原行为一字不改，保留真 legacy 兼容回归。
         js_issues = js_flow.get("issues", []) + js_flow.get("previous_issues", [])
         js_review["issue_resolutions"] = [{"issue_id": js_issue["issue_id"], "status": "verified", "reason": "逐项核对完成"} for js_issue in js_issues]
-    return _action(server, str_package, "review", js_review, h=h)
+    if str_decision == "ACCEPT":
+        # ACCEPT 须逐条覆盖当前已提交事件集（workflow.cpp:validateEventConfirmations）。
+        n_ann_ver = js_flow.get("annotation_version")
+        if n_ann_ver:
+            js_ep = _request(server, "GET", f"/v1/packages/{str_package}/versions/{n_ann_ver}/annotation/episodes/0", h=h).json()
+            arr_events = js_ep.get("events", [])
+        else:
+            arr_events = (js_flow.get("submitted_episode") or {}).get("events", [])
+        if arr_events:
+            js_review["event_confirmations"] = [{
+                "event_id": js_ev["event_id"],
+                "semantic_status": "confirmed",
+                "start_status": "confirmed",
+                "end_status": "confirmed",
+                "arm_status": "not_applicable",
+                "reason": "已核对视频、边界与语义标签",
+                "evidence_ids": [],
+            } for js_ev in arr_events]
+        else:
+            js_review["event_confirmations"] = []
+            js_review["empty_event_basis"] = "已逐帧复核整集画面，无待逐条确认的标注事件"
+    return _action(server, str_package, "review", js_review, h=h, n_expected=n_expected)
 
 
 def _evidence(server, str_package, str_batch):
@@ -466,7 +487,7 @@ def test_rework_assignment_permissions_and_three_returns(server):
     _submit(server, str_package, "final-rework")
     js_flow = _complete_qc(server, str_package, "REJECT")
     js_claim = _request(server, "POST", f"/v1/packages/{str_package}/annotation/episodes/0/claim", {"purpose": "review"}, n_expected=201).json()
-    _action(server, str_package, "review", {"lease_token": js_claim["lease_token"], "decision": "ACCEPT", "reason": "不能覆盖硬性拒绝"}, n_expected=409)
+    _review(server, str_package, "ACCEPT", n_expected=409, opt_claim=js_claim, str_reason="不能覆盖硬性拒绝")
     _action(server, str_package, "review", {"lease_token": js_claim["lease_token"], "decision": "ESCALATE", "reason": "核实原始数据问题"})
     assert _flow(server, str_package)["state"] == "NEEDS_CONFIRMATION"
 

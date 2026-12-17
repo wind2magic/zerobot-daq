@@ -253,15 +253,19 @@ def _artifact_doc(client, path_root, str_name, js_document):
     return full["evidence.json"]
 
 
-def _admit_episode(server, client, task, path_root, str_batch, str_confirmed_at):
+def _admit_episode(server, client, task, path_root, str_batch, str_confirmed_at, *,
+                   str_instruction_english="Grasp the cup", opt_raw_pin=None,
+                   b_close=True):
     """Publish raw/converted/QC-approved evidence and admit one fixed attempt."""
     order = task["orders"][0]
     str_order = order["execution_order_id"]
-    str_package, _ = _source(server, b_al_episode_map=True)
+    str_package, _ = _source(server, b_al_episode_map=True, opt_raw_pin=opt_raw_pin)
     _submit(server, str_package)
     _complete_qc(server, str_package)
     assert _review(server, str_package, "ACCEPT")["state"] == "APPROVED"
-    _evidence_with_identity(server, str_package, str_batch)
+    _evidence_with_identity(server, str_package, str_batch,
+                            str_instruction=task["instruction"],
+                            str_instruction_english=str_instruction_english)
 
     js_flow = _flow(server, str_package)
     assert js_flow["training"]["eligible"] is True
@@ -333,7 +337,7 @@ def _admit_episode(server, client, task, path_root, str_batch, str_confirmed_at)
         artifact=js_attempt,
     )
     assert task["counts"]["qualified_count"] == 1, task["episodes"]
-    assert task["target_met"] is True, task["episodes"]
+    assert task["target_met"] is bool(task["counts"]["target_count"] <= 1), task["episodes"]
     assert task["status"] == "in_progress"
 
     task = _act(
@@ -344,6 +348,8 @@ def _admit_episode(server, client, task, path_root, str_batch, str_confirmed_at)
         disposition="reported_done",
         reason="收到本轮结束报告",
     )
+    if not b_close:
+        return task, facts, None
     task = _act(server, task, "close", reason="核对固定验收名单后结项")
     assert task["status"] == "completed"
     assert len(task["closures"]) == 1

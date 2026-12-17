@@ -999,7 +999,12 @@ bool predecessorConfCvIsGuarded(const Json &jsCommand) {
            // cv39：切换项目存在性复核，与 cv38 同一把追加锁内的在途配置复核。
            fnIsNumber(cmd::kSelectWebProjectV2CommandVersion) ||
            // cv40：训练冻结逐集来源唯一性（quality_workflow/snapshot-freeze）。
-           fnIsNumber(cmd::kTrainingFreezeUniqueSourceCommandVersion);
+           fnIsNumber(cmd::kTrainingFreezeUniqueSourceCommandVersion) ||
+           fnIsNumber(cmd::kActiveLearningProposalCommandVersion) ||
+           fnIsNumber(cmd::kRecollectionSettlementCommandVersion) ||
+           fnIsNumber(cmd::kActiveLearningAnnotationProposalCommandVersion) ||
+           // cv45：原子 outbox 激活与 producer 边界共用追加锁内的在途配置复核。
+           fnIsNumber(cmd::kAtomicOutboxCommandVersion);
 }
 }  // namespace
 
@@ -1039,6 +1044,7 @@ void RaftNode::fillLineageAppendContextLocked(LineageAppendContext *pOut) const 
     // 它与下面的成员配置快照在同一次 m_mtxRaft 内采样，故 term/index/voters 互相一致。
     pOut->m_u64Term = m_pRaftLog == nullptr ? 0 : m_pRaftLog->currentTerm();
     pOut->m_u64LeaderEpoch = m_u64LeaderEpoch;
+    pOut->m_i64LeaderTermStartedMonotonicMs = m_i64LeaderTermStartedMonotonicMs;
     pOut->m_u64ConfPendingIndex = m_u64ConfPendingIndex;
     pOut->m_bSnapshotInstallPending = m_bSnapshotInstallPending;
     pOut->m_u64SnapshotInstallIndex = m_u64SnapshotInstallIndex;
@@ -1165,7 +1171,8 @@ void RaftNode::noteEvictionDeliveredLocked(const std::string &strPeer, uint64_t 
 
 std::optional<uint64_t> RaftNode::proposeMembership(
     const std::vector<std::string> &vVoters, const std::vector<std::string> &vLearners,
-    std::string &strError, const MembershipReplacementGuard *pReplacement) {
+    std::string &strError, const MembershipReplacementGuard *pReplacement,
+    const uint64_t *pExpectedConfIndex, const MembershipHandoffMeta *pHandoff) {
     std::unique_lock<std::mutex> lkGuard(m_mtxRaft);
     if (m_eRole != RaftRole::kLeader) {
         strError = "not_leader";
@@ -1256,6 +1263,13 @@ std::optional<uint64_t> RaftNode::proposeMembership(
             strError = "membership_quorum_would_rise";
             return std::nullopt;
         }
+    } else if (pExpectedConfIndex != nullptr) {
+        if (!m_confCommitted.m_bSeeded ||
+            m_confCommitted.m_u64ConfIndex != m_confCommitted.m_u64CommittedIndex ||
+            m_confCommitted.m_u64CommittedIndex != *pExpectedConfIndex) {
+            strError = "membership_handoff_stale";
+            return std::nullopt;
+        }
     }
     for (const std::string &strLearner : vLearners) {
         if (std::find(vVoters.begin(), vVoters.end(), strLearner) != vVoters.end()) {
@@ -1326,10 +1340,17 @@ std::optional<uint64_t> RaftNode::proposeMembership(
     conf.m_vVoters = vVoters;
     conf.m_vLearners = vLearners;
     conf.m_bSeeded = true;
-    const std::string strPayload =
-        dumpJson({{"op", "raft_conf"},
-                  {"cv", 4},
-                  {"conf", parseJsonStrict(encodeConfStateJson(conf), "conf")}});
+    Json jsEntryPayload = {
+        {"op", "raft_conf"},
+        {"cv", 4},
+        {"conf", parseJsonStrict(encodeConfStateJson(conf), "conf")}};
+    if (pHandoff != nullptr && !pHandoff->m_strAdminOpId.empty() &&
+        !pHandoff->m_strPayloadDigest.empty()) {
+        jsEntryPayload["handoff"] = {{"admin_op_id", pHandoff->m_strAdminOpId},
+                                     {"payload_digest", pHandoff->m_strPayloadDigest},
+                                     {"conf_index", conf.m_u64ConfIndex}};
+    }
+    const std::string strPayload = dumpJson(jsEntryPayload);
     LogEntry entry;
     entry.m_u64Term = m_pRaftLog->currentTerm();
     entry.m_u64Index = conf.m_u64ConfIndex;
@@ -1728,6 +1749,7 @@ void RaftNode::becomeLeader() {
     // 清空不影响正确性：任何新读取的屏障都不小于清空前的计数器值。
     m_mapLastAckSeq.clear();
     const int64_t i64Now = nowMs();
+    m_i64LeaderTermStartedMonotonicMs = i64Now;
     for (const std::string &strPeer : m_vPeers) {
         m_mapLastAckMs[strPeer] = i64Now;
     }

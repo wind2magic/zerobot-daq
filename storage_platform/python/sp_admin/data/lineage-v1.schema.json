@@ -5819,6 +5819,9 @@
         },
         "enabled": {
           "type": "boolean"
+        },
+        "atomic_outbox": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -5834,6 +5837,9 @@
           "$ref": "#/$defs/revision"
         },
         "enabled": {
+          "type": "boolean"
+        },
+        "atomic_outbox": {
           "type": "boolean"
         },
         "updated_at": {
@@ -5911,6 +5917,9 @@
         },
         "command_version": {
           "const": 11
+        },
+        "atomic_outbox": {
+          "type": "boolean"
         },
         "automatic_registration": {
           "type": "boolean"

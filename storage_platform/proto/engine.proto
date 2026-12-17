@@ -229,10 +229,52 @@ message RetireChunkGenerationResponse {
   string reason = 7;
 }
 
+// typed 报告 Blob stage 副本写：只接受显式 stage 身份；不是通用 raw client producer。
+message ReportBlobStageWriteRequest {
+  RequestHeader header = 1;
+  string request_id = 2;
+  string project_id = 3;
+  string query_id = 4;
+  string blob_id = 5;
+  uint64 stage_generation = 6;
+  string chunk_id = 7;
+  uint64 generation = 8;
+  uint64 length = 9;
+  bytes data = 10;
+  uint64 placement_epoch = 11;
+  string placement_state = 12;
+  repeated string frozen_targets = 13;
+}
+
+message ReportBlobStageWriteResponse {
+  enum Status {
+    STATUS_UNKNOWN = 0;
+    STATUS_DURABLE_EXISTING = 1;
+    STATUS_DURABLE_FRESH = 2;
+    STATUS_CONFLICT = 3;
+    STATUS_INSUFFICIENT_STORAGE = 4;
+    STATUS_UNAVAILABLE = 5;
+  }
+  uint64 term = 1;
+  Status status = 2;
+  bool durable = 3;
+  bool fresh_creation_proven = 4;
+  bool observed_under_physical_lock = 5;
+  bool no_existing_file_or_tag_before_create = 6;
+  bool fresh_create = 7;
+  bool bytes_verified = 8;
+  string chunk_id = 9;
+  uint64 generation = 10;
+  uint64 length = 11;
+  string detail = 12;
+}
+
 // 块数据面：校验、复制、持久化与读取（§5）。
 service ChunkService {
   rpc PrepareChunk(PrepareChunkRequest) returns (PrepareChunkResponse);
   rpc ReplicateChunk(ReplicateChunkRequest) returns (ReplicateChunkResponse);
+  rpc WriteReportBlobStageChunk(ReportBlobStageWriteRequest)
+      returns (ReportBlobStageWriteResponse);
   rpc CommitChunk(CommitChunkRequest) returns (CommitChunkResponse);
   rpc ReadChunk(ReadChunkRequest) returns (ReadChunkResponse);
   rpc DeleteChunk(DeleteChunkRequest) returns (DeleteChunkResponse);
@@ -292,6 +334,23 @@ message MembershipResponse {
   uint64 committed_conf_index = 9;  // 已提交配置索引（config 条目提交时与 conf_index 一起落盘）
   repeated string voters = 10;      // 已提交配置的投票成员（node_id）
   repeated string learners = 11;    // 已提交配置的 learner（接收复制、不计 quorum）
+  // 自动 Placement 的容量采样（P3，只增字段、不改号）。与成员配置一样，这些字段只在
+  // 单个节点的 Membership 响应里描述**本节点**，不是整个集群的聚合视图。
+  //
+  // - 响应方必须把 capacity_node_id 填成自己的 node_id；Leader 按查询的 peer ID 核对，
+  //   不符即 fail-closed（身份绑定）。
+  // - capacity_valid=false 或旧二进制未填（proto3 默认 0/false）表示采样不可用，Leader
+  //   不据此做任何放置决定。
+  // - available/capacity 以字节计，且要求 available <= capacity；非法组合按不可用处理。
+  // - 旧接收方忽略未知字段，不影响既有 Membership 语义。
+  string capacity_node_id = 12;       // 响应方自己的 node_id（身份绑定）
+  uint64 capacity_available_bytes = 13;  // 数据根所在文件系统可用字节
+  uint64 capacity_capacity_bytes = 14;   // 数据根所在文件系统总容量字节
+  bool capacity_valid = 15;              // false = 采样不可用（含旧二进制）
+  // 数据根所在文件系统的稳定身份（如 Linux st_dev）。Leader 要求目标节点的该标识
+  // 两两不同：两个目标共用同一物理文件系统时，按节点分别比较容量会低估合计占用，
+  // 因此保守 fail-closed。旧二进制不填空串，同样不可作为自动放置目标。
+  string capacity_filesystem_id = 16;
 }
 
 message PlacementQueryRequest {
@@ -322,12 +381,42 @@ message ProposeResponse {
   bytes result = 5;          // 状态机确定性结果（JSON）
 }
 
+message MembershipReplacementGuard {
+  string retired = 1;
+  string target = 2;
+  uint64 expected_conf_index = 3;
+}
+
+// 成员变更跨 Leader 转交：Follower 启动后若本地管理队列中仍有成员变更命令，
+// 则携带幂等操作 ID 与配置版本校验将该意图转交当前 Leader 执行。
+message HandoffMembershipRequest {
+  RequestHeader header = 1;
+  string admin_op_id = 2;
+  string op = 3;
+  repeated string voters = 4;
+  repeated string learners = 5;
+  bool has_expected_conf_index = 6;
+  uint64 expected_conf_index = 7;
+  MembershipReplacementGuard replacement = 8;
+}
+
+message HandoffMembershipResponse {
+  uint64 term = 1;
+  bool accepted = 2;
+  bool retryable = 3;
+  uint64 conf_index = 4;
+  string leader_id = 5;
+  string error_code = 6;
+  string detail = 7;
+}
+
 // 控制面：ReadIndex、成员变更、PG 查询、写转发（§5）。
 service ControlService {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexResponse);
   rpc Membership(MembershipRequest) returns (MembershipResponse);
   rpc QueryPlacement(PlacementQueryRequest) returns (PlacementQueryResponse);
   rpc Propose(ProposeRequest) returns (ProposeResponse);
+  rpc HandoffMembership(HandoffMembershipRequest) returns (HandoffMembershipResponse);
 }
 
 // ---------------------------------------------------------------- RepairService

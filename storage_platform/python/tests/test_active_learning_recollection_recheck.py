@@ -125,7 +125,8 @@ def _plan(endpoint, headers, str_plan_id, n_revision=1):
     return res.json()
 
 
-def _evidence_with_identity(server, str_package, str_batch):
+def _evidence_with_identity(server, str_package, str_batch, *,
+                            str_instruction="抓住杯子", str_instruction_english="Grasp the cup"):
     js_flow = _flow(server, str_package)
     return _action(server, str_package, "evidence-confirm", {"evidence": {
         "outcome": "success",
@@ -136,8 +137,8 @@ def _evidence_with_identity(server, str_package, str_batch):
             "path": "control.json",
             "coverage": "whole_episode",
         }],
-        "instruction": "抓住杯子",
-        "instruction_english": "Grasp the cup",
+        "instruction": str_instruction,
+        "instruction_english": str_instruction_english,
         "instruction_source": "operator-confirmed",
         "english_verified": True,
         "collection_batch_id": str_batch,

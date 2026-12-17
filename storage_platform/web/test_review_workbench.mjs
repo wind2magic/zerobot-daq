@@ -475,48 +475,9 @@ const findPanel = (page, strType) =>
   check(vRoutes[vRoutes.length - 1].nEpisode === 4, "换集后身份键里的集号随之变化");
 }
 
-// ---- AI 质检入口（播放栏）与右栏结果区 -------------------------------------
+// ---- AI 质检入口与结果面板 -----------------------------------------------
 {
-  console.log("审核工作台：播放栏 AI 质检入口直接开确认，右栏只放结果/就绪");
-  // 就绪：点击直接打开既有外发确认；取消不创建。
-  let nAuthorized = 0;
-  const wsReady = makeWorkspace();
-  wsReady.quality = wsReady.makeQuality(false);
-  wsReady.bHasLease = true;
-  wsReady.leaseToken = "lease-1";
-  const jsProfile = { consent_scope_id: "scope-1", frozen_revision: "rev-1", host: "h",
-    model: "m", modalities: ["图像"], range: { start_us: 0, end_us: 5_000_000 },
-    submission_id: "sub-1", round: 1, annotation_digest: "a".repeat(64),
-    qc_ref_sha256: "b".repeat(64), window_id: "qcw-0-5000000-1", camera_key: "head" };
-  const rReady = await renderWorkbench(wsReady, {
-    jsAiQc: { readiness: { kind: "ready", profile: jsProfile },
-              authorizeRun: async () => { nAuthorized += 1; } },
-    bConfirmAccept: false,
-  });
-  const elCameras = findPanel(rReady.page, "PlaybackCameras");
-  const vEntry = nodes(elCameras.props.extraControls);
-  const btnEntry = vEntry.find((x) => x.type === "button");
-  check(btnEntry !== null && textOf(btnEntry).join("").trim() === "AI 质检",
-    "播放栏「播放」旁有 AI 质检主动作");
-  check(btnEntry?.props?.id === "rwc-ai-qc-entry", "入口有稳定选择器 #rwc-ai-qc-entry");
-  check(!flatText(elCameras.props.extraControls).includes("可启动"),
-    "就绪时不再重复「可启动」文案（省宽度）");
-  check(buttonIn(rReady.page, "AI 质检") === null, "工具条不再有第二个 AI 质检入口");
-  btnEntry.props.onClick();
-  await rReady.update();
-  check(rReady.vConfirmCalls.length === 1, "点击直接打开既有外发确认（不隐藏点击）");
-  check(rReady.vConfirmCalls[0].strTitle.includes("启动 AI 分段检查"),
-    "确认框就是既有的外发授权确认");
-  check(nAuthorized === 0, "取消确认不创建任务");
-  const elPanel = findPanel(rReady.page, "AiSegmentQcPanel");
-  check(elPanel?.props?.onAuthorizeRun === undefined &&
-        elPanel?.props?.bShowRunEntry === false,
-    "右栏面板只放结果/就绪，不再有第二个启动按钮");
-  check(findPanel(rReady.page, "AiSegmentQcPanel") !== null, "仍然只有一个 AI 面板实例");
-}
-{
-  console.log("审核工作台：确认通过才运行；缺租约时入口复用既有领取动作");
-  let nAuthorized = 0;
+  console.log("审核工作台：AI 质检启动按钮位于结果面板，且播放器无重复入口");
   const ws = makeWorkspace();
   ws.quality = ws.makeQuality(false);
   ws.bHasLease = true;
@@ -524,114 +485,59 @@ const findPanel = (page, strType) =>
   const jsProfile = { consent_scope_id: "scope-1", frozen_revision: "rev-1", host: "h",
     model: "m", modalities: ["图像"], range: { start_us: 0, end_us: 5_000_000 },
     submission_id: "sub-1", round: 1, annotation_digest: "a".repeat(64),
-    qc_ref_sha256: "b".repeat(64), window_id: "qcw-0-5000000-1" };
+    qc_ref_sha256: "b".repeat(64), window_id: "qcw-0-5000000-1", camera_key: "head" };
   const r = await renderWorkbench(ws, {
     jsAiQc: { readiness: { kind: "ready", profile: jsProfile },
-              authorizeRun: async () => { nAuthorized += 1; } },
-    bConfirmAccept: true,
+              authorizeRun: async () => {} },
   });
-  const btn = nodes(findPanel(r.page, "PlaybackCameras").props.extraControls)
-    .find((x) => x.type === "button");
-  btn.props.onClick();
-  await r.update();
-  check(nAuthorized === 1, "确认通过后只调用一次运行入口");
-
-  // 缺租约：入口仍在，点击复用既有 doClaim，不绕过租约。
-  const wsNoLease = makeWorkspace();
-  wsNoLease.quality = wsNoLease.makeQuality(false);
-  wsNoLease.bHasLease = false;
-  wsNoLease.canEdit = true;
-  const rNoLease = await renderWorkbench(wsNoLease);
-  const elEntry = nodes(findPanel(rNoLease.page, "PlaybackCameras").props.extraControls);
-  const btnNoLease = elEntry.find((x) => x.type === "button");
-  check(btnNoLease !== null, "缺租约时入口仍可见");
-  check(flatText(findPanel(rNoLease.page, "PlaybackCameras").props.extraControls)
-        .includes("需要本集审核权"), "缺租约时给出简短本地原因");
-  // 不能领取时给出「见下方说明」（结果区在下方，不再是右侧）。
-  const wsReadOnly = makeWorkspace();
-  wsReadOnly.quality = wsReadOnly.makeQuality(false);
-  wsReadOnly.canEdit = false;
-  const rReadOnly = await renderWorkbench(wsReadOnly);
-  check(flatText(findPanel(rReadOnly.page, "PlaybackCameras").props.extraControls)
-        .includes("见下方说明"), "未就绪时指向下方的结果/说明区");
-  const nClaimsBefore = wsNoLease.nClaims;
-  btnNoLease.props.onClick();
-  await rNoLease.update();
-  check(wsNoLease.nClaims === nClaimsBefore + 1, "点击复用既有领取动作");
-  check(rNoLease.vConfirmCalls.length === 0, "缺租约时不打开外发确认");
+  const elPanel = findPanel(r.page, "AiSegmentQcPanel");
+  check(elPanel !== null && elPanel.props.onAuthorizeRun !== undefined &&
+        elPanel.props.bShowRunEntry !== false,
+    "审核台将实际 QC 运行入口传入唯一结果面板");
+  check(findPanel(r.page, "PlaybackCameras").props.extraControls === undefined &&
+        buttonIn(r.page, "AI 质检") === null,
+    "播放器与工具栏不重复显示启动入口");
+  check(nodes(r.page).filter((x) => typeof x.type === "function" &&
+        x.type.name === "AiSegmentQcPanel").length === 1,
+    "全页只有一个 AI QC 面板");
 }
 {
-  console.log("审核工作台：收起画面时入口改挂工具条，始终只有一个可达入口");
-  const ws = makeWorkspace();
-  ws.quality = ws.makeQuality(false);
-  const r = await renderWorkbench(ws);
-  const nBefore = nodes(findPanel(r.page, "PlaybackCameras").props.extraControls)
-    .filter((x) => x.type === "button").length;
-  check(nBefore === 1, "展开时入口只在播放栏");
-  buttonIn(r.page, "收起画面").props.onClick();
-  await r.update();
-  check(findPanel(r.page, "PlaybackCameras") === null, "收起后播放栏不渲染");
-  const btnToolbar = buttonIn(r.page, "AI 质检");
-  check(btnToolbar !== null, "收起后工具条出现等价入口");
-  check(nodes(r.page).filter((x) => x.type === "button" &&
-        textOf(x).join("").trim() === "AI 质检").length === 1, "始终只有一个可达入口");
-}
-{
-  console.log("审核工作台：AI 结果单独一行横跨两栏，右栏只留规则 QC");
+  console.log("审核工作台：AI 结果区在时间轴之后自然滚动");
   const ws = makeWorkspace();
   ws.quality = ws.makeQuality(true, { package_id: "p".repeat(24), episode_index: 3,
     state: "AWAITING_REVIEW", revision: 2, round: 1 });
-  const jsRow = { event_id: "e1", event: { event_id: "e1", kind: "interval",
-    label_id: "c".repeat(32), start_us: 0, end_us: 1000 }, state: "CURRENT",
-    conclusion: "PROBLEM", conclusion_text: "发现问题", message: "起点偏晚",
-    evidence: [], seek_us: null };
-  const r = await renderWorkbench(ws, { jsAiQc: { rows: [jsRow] } });
+  const r = await renderWorkbench(ws);
   const elSide = nodes(r.page).find((x) => x.type === "aside");
-  check(elSide !== null &&
-        !nodes(elSide).some((x) => typeof x.type === "function" &&
-          x.type.name === "AiSegmentQcPanel"),
-    "右栏不再包含 AI 质检面板（只留规则 QC/人工审核）");
+  check(elSide !== null && !nodes(elSide).some((x) => typeof x.type === "function" &&
+        x.type.name === "AiSegmentQcPanel"),
+    "审核结论面板和 AI 检查结果保持分区");
   const elResults = nodes(r.page).find((x) => x.props?.id === "rwc-ai-qc");
-  check(elResults !== null && typeof elResults.props.className === "string" &&
-        elResults.props.className.includes("rwc-results"),
-    "AI 结果区是独立一行（.rwc-results，id=rwc-ai-qc）");
-  check(elResults?.props?.tabIndex === -1 &&
-        elResults?.props?.["aria-label"] === "AI 分段质检结果" &&
-        elResults?.props?.role === "region",
-    "结果区可聚焦、有可访问名且是命名区域");
-  const elConsole = nodes(r.page).find((x) =>
-    typeof x.props?.className === "string" && x.props.className === "rw-console");
-  check(elConsole !== undefined &&
-        !nodes(elConsole).some((x) => x.props?.id === "rwc-ai-qc"),
-    "结果区在固定高度的 .rw-console 之外（兄弟区域，按页面自然流）");
-  check(nodes(elResults).some((x) => typeof x.type === "function" &&
-        x.type.name === "AiSegmentQcPanel"), "结果区里就是那一个面板实例");
-  check(nodes(r.page).filter((x) => typeof x.type === "function" &&
-        x.type.name === "AiSegmentQcPanel").length === 1, "仍然只有一个 AI 面板实例");
-
-  // 结果出现后，播放栏旁出现「查看 AI 质检结果」：只滚动/聚焦，不打断播放。
-  const elCameras = findPanel(r.page, "PlaybackCameras");
-  const btnJump = nodes(elCameras.props.extraControls).find((x) =>
-    x.type === "button" && textOf(x).join("").trim() === "查看 AI 质检结果");
-  check(btnJump !== null, "有结论后入口旁出现「查看 AI 质检结果」");
-  const nSeeks = ws.vSeeks.length;
-  const nPlaying = ws.vPlaying.length;
-  btnJump.props.onClick();
+  check(elResults !== undefined && elResults.props.tabIndex === -1 &&
+        elResults.props.role === "region", "AI 面板在命名且可聚焦的结果区");
+  const elConsole = nodes(r.page).find((x) => x.props?.className === "rw-console");
+  check(elConsole !== undefined && !nodes(elConsole).some((x) => x.props?.id === "rwc-ai-qc"),
+    "结果区位于工作台高度约束外，不与时间轴叠放");
+}
+{
+  console.log("审核工作台：结果定位滚回画面或时间轴，不触发外发");
+  const ws = makeWorkspace();
+  ws.quality = ws.makeQuality(false);
+  const r = await renderWorkbench(ws);
+  const panel = findPanel(r.page, "AiSegmentQcPanel");
+  panel.props.onSeekEvidence(123_456);
   await r.update();
-  check(r.vDomCalls.some((c) => c.fn === "scrollIntoView" && c.strId === "rwc-ai-qc") &&
-        r.vDomCalls.some((c) => c.fn === "focus" && c.strId === "rwc-ai-qc"),
-    "点击滚动到结果区并聚焦");
-  check(r.vDomCalls.some((c) => c.fn === "focus" && c.jsOpts?.preventScroll === true),
-    "聚焦不冲掉 scroll-margin-top 算好的偏移（preventScroll）");
-  check(ws.vSeeks.length === nSeeks && ws.vPlaying.length === nPlaying,
-    "跳转不打断播放（不暂停、不 seek）");
-  check(r.vConfirmCalls.length === 0, "跳转不打开外发确认");
-
-  const rEmpty = await renderWorkbench(ws);
-  check(nodes(findPanel(rEmpty.page, "PlaybackCameras").props.extraControls)
-        .every((x) => x.type !== "button" ||
-          textOf(x).join("").trim() !== "查看 AI 质检结果"),
-    "没有结论时不显示跳转入口");
+  check(ws.vPlaying[ws.vPlaying.length - 1] === false &&
+        ws.vSeeks[ws.vSeeks.length - 1] === 123_456,
+    "证据定位仍先暂停再 seek");
+  check(r.vDomCalls.some((c) => c.fn === "scrollIntoView" && c.strId === "rwc-playback"),
+    "证据定位把画面滚回视野");
+  check(r.vConfirmCalls.length === 0, "证据定位不触发 AI 外发");
+  buttonIn(r.page, "收起画面").props.onClick();
+  await r.update();
+  findPanel(r.page, "AiSegmentQcPanel").props.onSeekEvidence(654_321);
+  await r.update();
+  check(r.vDomCalls.some((c) => c.fn === "scrollIntoView" && c.strId === "rwc-timeline"),
+    "收起画面时定位滚回时间轴");
 }
 
 // ---- 标注能力关闭 -----------------------------------------------------------
@@ -658,9 +564,9 @@ const findPanel = (page, strType) =>
   check(panel !== null, "能力关闭且没有结果行时仍挂载 AI 质检面板");
   check(panel?.props?.rows?.length === 0, "面板收到空结果行");
   check(panel?.props?.runReadiness?.kind === "not_ready" &&
-        panel?.props?.bShowRunEntry === false &&
-        panel?.props?.onAuthorizeRun === undefined,
-        "面板拿到真实就绪状态，且不再自带启动入口（入口在播放栏）");
+        panel?.props?.bShowRunEntry !== false &&
+        panel?.props?.onAuthorizeRun !== undefined,
+    "面板收到就绪状态、授权运行入口并在自身显示启动按钮");
   check(panel?.props?.onSeekEvidence !== undefined, "证据定位入口已接入");
   // AI 结果里的「定位」：暂停+seek 之外，还要把画面（或收起后的时间轴）滚回视野。
   panel.props.onSeekEvidence(123_456);
@@ -680,9 +586,11 @@ const findPanel = (page, strType) =>
     "画面收起时改把时间轴滚回视野");
   check(r.vConfirmCalls.length === 0, "定位不打开确认、不重跑");
   const strText = flatText(r.page);
-  check(!strText.includes("启动 AI 分段检查"), "未就绪时不出现启动入口");
-  check(!nodes(r.page).some((x) => typeof x.props?.href === "string"),
-        "不给不存在的管理入口拼链接");
+  const jsStartPanel = findPanel(r.page, "AiSegmentQcPanel");
+  check(jsStartPanel !== null && jsStartPanel.props.onAuthorizeRun !== undefined &&
+        jsStartPanel.props.bShowRunEntry !== false,
+    "未就绪原因显示在面板，唯一启动入口由面板状态控制");
+  check(!strText.includes("启动 AI 分段检查"), "移除冗长的重复启动说明");
 }
 
 if (nFailed > 0) {

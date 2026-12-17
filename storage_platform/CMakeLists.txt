@@ -131,6 +131,9 @@ set(SP_CORE_SOURCES
   src/engine/active_learning_feedback.cpp
   src/engine/engine_active_learning.cpp
   src/engine/engine_active_learning_evidence.cpp
+  src/engine/recollection_evidence.cpp
+  src/engine/recollection_rules.cpp
+  src/engine/recollection_commitment.cpp
   src/engine/engine_collection_tasks.cpp
   src/engine/collection_attribution_store.cpp
   src/engine/ai_task_store.cpp
@@ -138,6 +141,8 @@ set(SP_CORE_SOURCES
   src/engine/ai_result_validate.cpp
   src/engine/ai_annotation_provenance.cpp
   src/engine/ai_worker_credential.cpp
+  src/engine/qc_worker_readiness_store.cpp
+  src/engine/engine_qc_worker_readiness.cpp
   src/engine/ai_project_activation.cpp
   src/engine/engine_ai_project_activation.cpp
   src/engine/engine_ai_config.cpp
@@ -148,6 +153,8 @@ set(SP_CORE_SOURCES
   src/engine/inspect.cpp
   src/engine/chunkstore.cpp
   src/engine/placement.cpp
+  src/engine/placement_auto.cpp
+  src/engine/engine_placement_auto.cpp
   src/engine/metastate.cpp
   src/engine/metastate_kv.cpp
   src/engine/metastate_snapshot.cpp
@@ -168,8 +175,16 @@ set(SP_CORE_SOURCES
   src/engine/lineage_external.cpp
   src/engine/lineage_adapters.cpp
   src/engine/lineage_store.cpp
+  src/engine/lineage_projection.cpp
+  src/engine/lineage_report_stage.cpp
+  src/engine/lineage_report_publish.cpp
+  src/engine/lineage_report_blob.cpp
+  src/engine/lineage_report_retire.cpp
+  src/engine/lineage_report_adoption.cpp
+  src/engine/lineage_report_blob_replica.cpp
   src/engine/engine_workflow.cpp
   src/engine/engine_lineage.cpp
+  src/engine/engine_lineage_projection.cpp
   src/engine/engine_training.cpp
   src/engine/webrecord.cpp
   src/engine/annotationrec.cpp
@@ -442,6 +457,12 @@ if(BUILD_TESTING)
     target_link_options(engine-unit-support PRIVATE ${SP_SANITIZER_FLAGS})
   endif()
 
+  # CV47 acceptance 停机取证 helper（只读 MetaState / 现有 RaftLog 队列；不改生产 API）。
+  add_executable(cv47_accept_helper tests/cv47_accept_helper.cpp)
+  target_link_libraries(cv47_accept_helper PRIVATE sp_core)
+  target_compile_options(cv47_accept_helper PRIVATE -Wall -Wextra -Wpedantic -Wshadow
+                                                    -Wconversion -Werror)
+
   # storage-unit 只保留纯逻辑（unit.cpp）与 HTTP 接入层钩子单测（http_server_unit.cpp）；
   # 分布式引擎单测已按域拆到下面的 engine-<域>-unit 目标（P0-6 结构重构，纯机械搬移）。
   add_executable(storage-unit tests/unit.cpp tests/http_server_unit.cpp)
@@ -474,9 +495,11 @@ if(BUILD_TESTING)
     admin admin_retention admin_bootstrap admin_queue
     annotation annotation_auth index credential conversion
     command_version assembly service repair inspect workflow lineage
-    lineage_query lineage_import lineage_external lineage_adapters active_learning
+    lineage_query lineage_import lineage_external lineage_adapters lineage_cv46_integration
+    active_learning
     ai_config ai_tasks ai_task_input ai_result_validate ai_worker_scope
-    ai_worker_credential ai_annotation_provenance ai_project_activation)
+    ai_worker_credential ai_annotation_provenance ai_project_activation
+    lineage_report_blob)
   set(SP_ENGINE_UNIT_TARGETS "")
   foreach(domain ${SP_ENGINE_UNIT_DOMAINS})
     set(engine_unit_target "engine-${domain}-unit")
@@ -624,6 +647,33 @@ if(BUILD_TESTING)
   add_test(NAME active-learning-evidence-unit COMMAND active-learning-evidence-unit)
   set_tests_properties(active-learning-evidence-unit PROPERTIES TIMEOUT 300)
 
+  # 规则和存储原语单测自带夹具，不依赖 engine-unit-support。
+  set(SP_PRIMITIVE_UNIT_TARGETS "")
+  foreach(primitive_test IN ITEMS
+      recollection_rules recollection_evidence recollection_settlement
+      engine_lineage_projection engine_lineage_projection_planner
+      engine_lineage_report_ownership
+      engine_lineage_report_stage engine_lineage_report_publish
+      lineage_report_adoption_retire_wiring
+      engine_lineage_report_blob_replica
+      qc_worker_readiness qc_worker_readiness_store qc_worker_heartbeat_fence)
+    string(REPLACE "_" "-" primitive_target "${primitive_test}-unit")
+    add_executable(${primitive_target} tests/${primitive_test}_unit.cpp)
+    target_link_libraries(${primitive_target} PRIVATE sp_core)
+    target_compile_options(${primitive_target} PRIVATE -Wall -Wextra -Wpedantic
+                                                       -Wshadow -Wconversion -Werror)
+    if(SP_ENABLE_COVERAGE)
+      target_compile_options(${primitive_target} PRIVATE ${SP_COVERAGE_FLAGS})
+      target_link_options(${primitive_target} PRIVATE ${SP_COVERAGE_FLAGS})
+    endif()
+    if(SP_SANITIZER_FLAGS)
+      target_compile_options(${primitive_target} PRIVATE ${SP_SANITIZER_FLAGS})
+      target_link_options(${primitive_target} PRIVATE ${SP_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME ${primitive_target} COMMAND ${primitive_target})
+    list(APPEND SP_PRIMITIVE_UNIT_TARGETS ${primitive_target})
+  endforeach()
+
   # 采集任务归属纯规则/staged store 与执行单报告声明：不启动引擎、不读 Blob，
   # 验证事件身份、predecessor、有界 listing/水位，以及 report-only 的数量与覆盖规则。
   foreach(attribution_test IN ITEMS collection_attribution collection_attribution_store
@@ -722,7 +772,7 @@ if(BUILD_TESTING)
                 ${CMAKE_BINARY_DIR}
         DEPENDS storage-unit http-server-bounds-unit api-gateway-unit
                 active-learning-selection-unit active-learning-feedback-unit active-learning-evidence-unit
-                ${SP_ENGINE_UNIT_TARGETS}
+                ${SP_PRIMITIVE_UNIT_TARGETS} ${SP_ENGINE_UNIT_TARGETS}
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         COMMENT "生成覆盖率报告（行/分支；仅 src/，排除 third_party 与生成的 proto）")
     else()

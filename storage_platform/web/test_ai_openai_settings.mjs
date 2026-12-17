@@ -9,7 +9,7 @@
 //   4) 404（旧服务端/不可用）如实说明，不伪造默认表单；
 //   5) 命名网关：官方等价写法归一；r4 只接受精确第三方地址；未知地址不原样提交；
 //   6) 切换 api 实例：旧 snapshot/busy/note/intentKey 不跨 scope，旧迟到响应不写入；
-//   7) 路由/侧栏/App 闸门的静态接线，以及页面无密钥输入与无伪造“测试连接”。
+//   7) 路由/侧栏/App 闸门的静态接线，以及模型查询只用一次性密钥、配置保存不带密钥。
 //
 // 做法同 test_collection_task_stale.mjs / test_batch5_review_route.mjs：用 tsc 把真实
 // 页面与 seam 转成 CommonJS，配最小 React hooks 运行时；假的 api.send 精确控制每个
@@ -292,6 +292,22 @@ console.log("seam：GET/PUT 约定与输入规范化");
   const jsPutR4 = vCalls[2];
   check(jsPutR4.jsOptions.json.base_url === seam.kR4OpenAiBaseUrl,
     "r4 精确地址原样保存为第三方命名端点");
+
+  const hCatalogAbort = new AbortController();
+  await client.listModels(seam.kR4OpenAiBaseUrl, "sk-temporary", hCatalogAbort.signal);
+  const jsCatalog = vCalls[3];
+  check(jsCatalog.strMethod === "POST" && jsCatalog.strPath === "/v1/admin/ai/openai-models",
+    "模型目录查询使用管理员专用 POST 路径");
+  check(jsCatalog.jsOptions.json.base_url === seam.kR4OpenAiBaseUrl &&
+        jsCatalog.jsOptions.json.api_key === "sk-temporary",
+    "模型目录请求体包含当前地址和一次性 API Key");
+  check(jsCatalog.jsOptions.sensitive === true &&
+        jsCatalog.jsOptions.signal === hCatalogAbort.signal,
+    "模型目录请求标记敏感且转发取消信号");
+  const nCatalogCalls = vCalls.length;
+  await assert.rejects(client.listModels("https://example.com/v1", "sk-temporary"), /命名端点/);
+  await assert.rejects(client.listModels(seam.kOfficialOpenAiBaseUrl, "bad key"), /可见 ASCII/);
+  check(vCalls.length === nCatalogCalls, "拒绝非批准地址与非法密钥，不发送请求");
 
   await assert.rejects(client.saveConfig({
     expected_revision: -1,
@@ -707,8 +723,8 @@ console.log("页面：命名网关与 r4 第三方说明");
     "base_url 可编辑（回填已保存/规范地址）");
   check(pageText(tree).includes("保存配置不会授权运行时") &&
         pageText(tree).includes("不会启用 AI") &&
-        pageText(tree).includes("不接收、不保存任何 API Key"),
-    "明确说明保存配置不授权运行时/不启用 AI/本页不接收 Key");
+        pageText(tree).includes("本页输入的 API Key 仅用于模型目录查询"),
+    "明确说明保存配置不启用 AI，目录查询密钥与运行时隔离");
 
   jsEndpoint.props.onChange({ target: { value: "r4" } });
   tree = draw();
@@ -904,9 +920,9 @@ console.log("页面：换 ApiClient 实例重置旧 scope 的表单/busy/note/ke
 }
 
 // ============================================================================
-// 7. 静态接线：路由、侧栏、管理员闸门、无密钥输入/伪造动作
+// 7. 静态接线：路由、侧栏、管理员闸门、一次性密钥查询
 // ============================================================================
-console.log("接线：App 路由/侧栏管理员闸门，页面无密钥输入");
+console.log("接线：App 路由/侧栏管理员闸门，模型目录查询使用一次性密钥");
 {
   const strApp = readFileSync(join(kRoot, "src", "App.tsx"), "utf8");
   check(/import\("\.\/pages\/AiOpenAiSettings"\)/.test(strApp),
@@ -924,17 +940,20 @@ console.log("接线：App 路由/侧栏管理员闸门，页面无密钥输入")
     "AI 设置位于系统分组");
 
   const strPage = readFileSync(join(kRoot, "src", "pages", "AiOpenAiSettings.tsx"), "utf8");
-  check(!/type="password"/.test(strPage) && !/ai-openai-api-key/.test(strPage),
-    "页面没有任何 API Key 输入框");
-  check(!/listModels\(|openai-models|一键获取可用模型/.test(strPage),
-    "页面不发起模型目录查询，也没有一键获取入口");
-  check(!/api_key|apiKey/.test(strPage), "页面不引用任何供应商密钥字段");
-  check(/手填/.test(strPage), "模型名由管理员手填");
-  check(!/测试连接|test connection/i.test(strPage), "页面没有伪造的测试连接动作");
+  check(/type="password"/.test(strPage) && /ai-openai-api-key/.test(strPage),
+    "页面提供遮蔽的 API Key 输入框");
+  check(/listModels\(/.test(strPage) && /openai-models|获取模型/.test(strPage),
+    "页面通过现有目录接口获取模型");
+  check(/setApiKey\(""\)/.test(strPage) && /不会保存到配置、数据库或浏览器存储/.test(strPage),
+    "目录请求后清空输入且不持久化密钥");
+  check(/list=\"ai-openai-model-options\"/.test(strPage) && /手填/.test(strPage),
+    "模型可从目录选择，也保留手工输入");
+  check(!/测试连接|test connection/i.test(strPage), "页面没有额外的测试连接动作");
   check(/ai_configure_key/.test(strPage) && /--key-file/.test(strPage),
     "页面给出运维在部署机写入密钥的本地命令说明");
   const strSeam = readFileSync(join(kRoot, "src", "api", "aiOpenAi.ts"), "utf8");
-  check(!/listModels|openai-models|api_key/.test(strSeam), "适配器里也没有密钥或目录调用");
+  check(/openai-models/.test(strSeam) && /api_key/.test(strSeam) && /sensitive: true/.test(strSeam),
+    "适配器只通过敏感请求选项发送目录查询密钥");
 }
 
 // App readHash 行为：只驱动路由解析，不渲染页面。
@@ -993,9 +1012,9 @@ console.log("路由：readHash 解析 AI 设置");
 }
 
 // ============================================================================
-// 手填模型 + 推理等级/容量 → 保存体只含非密钥参数；没有目录查询、没有 Key
+// 目录选择/手填模型 + 推理等级/容量 → 查询使用临时 Key，保存体不含密钥
 // ============================================================================
-console.log("页面：手填模型与推理/容量配置，保存体不含任何密钥");
+console.log("页面：获取并选择模型，保存配置不含目录查询密钥");
 {
   const { React, runtime } = createHooks();
   const { load } = makeLoader(React);
@@ -1008,18 +1027,45 @@ console.log("页面：手填模型与推理/容量配置，保存体不含任何
   server.resolveCall(server.pending("GET")[0], kSnapshot());
   await settle();
   tree = draw();
-  check(server.calls.every((c) => c.strMethod === "GET"), "进入页面只发读取，没有目录/模型请求");
+  check(server.calls.every((c) => c.strMethod === "GET"), "进入页面只读取配置，未自动发起目录请求");
 
-  // 手填模型；改模型名会清空响应模型，要求管理员重新核对。
+  const keyInput = inputById(tree, "ai-openai-api-key");
+  check(keyInput !== undefined && keyInput.props.type === "password",
+    "API Key 输入框使用密码遮蔽");
+  keyInput.props.onChange({ target: { value: "sk-catalog-temporary" } });
+  tree = draw();
+  const fetchButton = nodeByName(tree, "button").find((button) => pageText(button) === "获取模型");
+  assert.ok(fetchButton !== undefined && !fetchButton.props.disabled, "输入密钥后可发起模型查询");
+  fetchButton.props.onClick();
+  await settle();
+  const jsCatalogCall = server.pending("POST")[0];
+  assert.ok(jsCatalogCall !== undefined, "获取模型发出目录 POST");
+  check(jsCatalogCall.strPath === "/v1/admin/ai/openai-models" &&
+        jsCatalogCall.jsOptions.sensitive === true,
+    "目录请求使用固定管理路径并标记为敏感");
+  check(jsCatalogCall.jsOptions.json.api_key === "sk-catalog-temporary" &&
+        jsCatalogCall.jsOptions.json.base_url === "https://api.openai.com/v1",
+    "目录请求只携带本次输入的 key 和当前 Base URL");
+  tree = draw();
+  check(inputById(tree, "ai-openai-api-key").props.value === "",
+    "发起查询后清空页面中的 API Key 输入");
+  server.resolveCall(jsCatalogCall, { models: [{ id: "gpt-5-catalog" }, { id: "gpt-5-mini" }] });
+  await settle();
+  tree = draw();
+  check(nodeByName(tree, "datalist").some((list) => list.props.id === "ai-openai-model-options" &&
+        nodeByName(list.props.children, "option").length === 2),
+    "查询结果显示在模型候选列表");
+
+  // 从模型候选结果选择；改变模型名会清空响应模型，要求管理员重新核对。
   inputById(tree, "ai-openai-expected-model").props.onChange({ target: { value: "gpt-5" } });
   tree = draw();
-  inputById(tree, "ai-openai-model").props.onChange({ target: { value: "deepseek-v4.1-flash" } });
+  inputById(tree, "ai-openai-model").props.onChange({ target: { value: "gpt-5-catalog" } });
   tree = draw();
   check(inputById(tree, "ai-openai-expected-model").props.value === "",
     "改动手填模型名后清空响应模型");
-  check(!nodeByName(tree, "input").some((x) => x.props.type === "password") &&
-        !nodeByName(tree, "button").some((b) => pageText(b).includes("一键获取")),
-    "页面上没有目录查询入口，也没有密码输入框");
+  check(nodeByName(tree, "input").some((x) => x.props.type === "password") &&
+        nodeByName(tree, "button").some((b) => pageText(b) === "获取模型"),
+    "页面提供密码输入与模型目录查询入口");
 
   inputById(tree, "ai-openai-context-tokens").props.onChange({ target: { value: "131072" } });
   tree = draw();
@@ -1032,15 +1078,55 @@ console.log("页面：手填模型与推理/容量配置，保存体不含任何
   const jsPut = server.pending("PUT")[0];
   assert.ok(jsPut !== undefined, "保存发出 PUT");
   const jsBody = jsPut.jsOptions.json;
-  check(jsBody.model === "deepseek-v4.1-flash", "PUT 使用手填的模型名");
+  check(jsBody.model === "gpt-5-catalog", "PUT 使用从目录选择的模型名");
   check(jsBody.context_window_tokens === 131072 && jsBody.max_output_window_tokens === 4096,
     "PUT 带上非空容量值");
   check(jsBody.reasoning_effort === "high", "PUT 带上推理等级");
   check(!("api_key" in jsBody) &&
         Object.keys(jsBody).every((key) => !/key|token_?secret|credential/i.test(key) || key.endsWith("tokens")),
     "PUT 只含非密钥参数（没有 api_key 等字段）");
-  check(server.calls.every((c) => c.strMethod !== "POST"), "整个过程没有模型目录 POST");
+  check(!("api_key" in jsBody) && !JSON.stringify(jsBody).includes("sk-catalog-temporary"),
+    "目录查询密钥不会进入配置保存请求");
 }
+
+console.log("页面：切换 ApiClient 后取消旧会话目录查询并丢弃迟到结果");
+{
+  const { React, runtime } = createHooks();
+  const { load } = makeLoader(React);
+  const Page = load("pages/AiOpenAiSettings.tsx").AiOpenAiSettingsPage;
+  const serverOld = makeServer(true);
+  const serverNew = makeServer(true);
+  const draw = (api) => renderPage(Page, runtime, api);
+
+  draw(serverOld.api);
+  await settle();
+  serverOld.resolveCall(serverOld.pending("GET")[0], kSnapshot());
+  await settle();
+  let tree = draw(serverOld.api);
+  inputById(tree, "ai-openai-api-key").props.onChange({ target: { value: "sk-old-session" } });
+  tree = draw(serverOld.api);
+  nodeByName(tree, "button").find((button) => pageText(button) === "获取模型").props.onClick();
+  await settle();
+  const jsOldCatalog = serverOld.pending("POST")[0];
+  assert.ok(jsOldCatalog !== undefined, "旧会话目录请求已发出");
+
+  tree = draw(serverNew.api);
+  await settle();
+  const jsNewGet = serverNew.pending("GET")[0];
+  assert.ok(jsNewGet !== undefined, "新会话重新读取配置");
+  check(jsOldCatalog.jsOptions.signal.aborted, "切换会话后中止旧目录请求");
+  serverNew.resolveCall(jsNewGet, kSnapshot({ model: "fresh-session-model" }));
+  await settle();
+  serverOld.resolveCall(jsOldCatalog, { models: [{ id: "old-session-model" }] });
+  await settle();
+  tree = draw(serverNew.api);
+  check(inputById(tree, "ai-openai-api-key").props.value === "",
+    "切换会话后密钥输入为空");
+  check(inputById(tree, "ai-openai-model").props.value === "fresh-session-model" &&
+        nodeByName(tree, "option").every((option) => option.props.value !== "old-session-model"),
+    "旧会话迟到的目录结果不会进入新界面");
+}
+
 if (nFailed > 0) {
   console.error(`\nAI 模型设置契约：${nFailed} 项失败`);
   process.exit(1);

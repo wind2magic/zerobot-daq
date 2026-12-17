@@ -196,6 +196,11 @@ void MetaState::failNextScanForTest() {
     m_upImpl->m_bFailNextScan = true;
 }
 
+void MetaState::failNextReadForTest(const std::string &strKeyPrefix) {
+    MetastateMutexLock lkGuard(m_upImpl->m_mtx);
+    m_upImpl->m_strFailNextReadPrefix = strKeyPrefix;
+}
+
 void MetaState::failPrefixCheckOnCallForTest(uint64_t u64Call) {
     MetastateMutexLock lkGuard(m_upImpl->m_mtx);
     m_upImpl->m_u64FailPrefixCheckOnCall = u64Call;

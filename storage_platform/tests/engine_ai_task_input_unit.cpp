@@ -915,6 +915,28 @@ void testFrozenDescriptorAnnotation() {
         }
         check(bKeysExact, "描述符：规范对象键集与 worker 契约一致");
 
+        // 标注窗口允许覆盖整集，只要不等于/不超过集时长且范围有界；服务端的批准窗口
+        // 另行由激活记录复核，不要求窗口等于整集。
+        ai::AiFrozenDescriptorRequest wholeEpisode = request;
+        wholeEpisode.m_u64StartUs = 0;
+        wholeEpisode.m_u64EndUs = 9000000;
+        wholeEpisode.m_strWindowId =
+            ai::aiWindowId(wholeEpisode.m_strTaskId, "7", 0, 9000000);
+        ai::AiFrozenExecutionDescriptor wholeDescriptor;
+        check(ai::buildAiFrozenExecutionDescriptor(meta, wholeEpisode, fnRead,
+                                                   wholeDescriptor)
+                      .m_eStatus == AiTaskInputStatus::kOk &&
+                  wholeDescriptor.m_u64EndUs == 9000000,
+              "描述符：标注整集窗口构建成功");
+        ai::AiFrozenDescriptorRequest beyondEpisode = wholeEpisode;
+        beyondEpisode.m_u64EndUs = 9000001;
+        beyondEpisode.m_strWindowId =
+            ai::aiWindowId(beyondEpisode.m_strTaskId, "7", 0, 9000001);
+        check(ai::buildAiFrozenExecutionDescriptor(meta, beyondEpisode, fnRead,
+                                                   wholeDescriptor)
+                      .m_eStatus == AiTaskInputStatus::kInvalidRequest,
+              "描述符：标注窗口超出集时长拒绝");
+
         ai::AiFrozenExecutionDescriptor mismatch;
         request.m_strCameraKey = "side";
         check(ai::buildAiFrozenExecutionDescriptor(meta, request, fnRead, mismatch)
@@ -925,6 +947,17 @@ void testFrozenDescriptorAnnotation() {
         check(ai::buildAiFrozenExecutionDescriptor(meta, request, fnRead, mismatch)
                       .m_eStatus == AiTaskInputStatus::kStale,
               "描述符：标签不在冻结 revision 拒绝");
+
+        // 空标签集合法：构建后 label_names 也为空；不存在的标签仍被拒绝（上一条）。
+        request.m_vIntervalLabelIds.clear();
+        request.m_vPointLabelIds.clear();
+        ai::AiFrozenExecutionDescriptor emptyLabels;
+        check(ai::buildAiFrozenExecutionDescriptor(meta, request, fnRead, emptyLabels)
+                          .m_eStatus == AiTaskInputStatus::kOk &&
+                  emptyLabels.m_vIntervalLabelIds.empty() &&
+                  emptyLabels.m_vPointLabelIds.empty() &&
+                  emptyLabels.m_vLabelNames.empty(),
+              "描述符：空标签集与空 label_names 构建成功");
         request.m_vPointLabelIds = {idOf('2')};
         const auto fnWrongBytes = [&](const std::string &strBlobId, std::string &strOut,
                                       std::uint64_t, bool *) {

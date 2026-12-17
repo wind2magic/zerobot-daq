@@ -827,6 +827,14 @@ bool DistributedEngine::start() {
     // 注入不可变快照文件的引用登记表，必须在 start() 之前。
     // 启动即登记当前描述符的根持有，此后的在线回收才有权威的“谁在用这个文件”视图。
     m_raft->setSnapshotFileRegistry(&m_meta->snapshotFileRegistry());
+    // 带任期回调必须走 checked 包装：未知命令/落盘失败返回的是结构化结果而不是业务裁决，
+    // 若直接返回普通 apply 结果，Raft 层会把它当成功并持久化 lastApplied（重启后不再重放、
+    // 不再 halt）。checked 包装把这些形状转成异常，Raft 停在本条之前；同时把真实条目任期
+    // 透传给 CV48 心跳的任期校验。
+    m_raft->setApplyWithTerm(
+        [this](uint64_t u64Index, uint64_t u64EntryTerm, const std::string &strCommand) {
+            return applyCommandChecked(u64Index, strCommand, u64EntryTerm);
+        });
     if (bRetainedOnly) {
         // 在 start() 之前装配既有测试回调：重放该条激活命令（lastApplied==index-1 时）与
         // 任何候选都必须经过严格检查的引擎路径，而不是普通 apply。

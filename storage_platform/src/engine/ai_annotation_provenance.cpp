@@ -139,9 +139,11 @@ bool readI64(const Json &jsObject, const char *szKey, std::int64_t &i64Out) {
 /**
  * @brief 归一化事件内容并计算摘要。
  *
- * 输出对象恒为 `{kind,label_id,start_us,end_us,attrs,note}`：忽略显示名与
+ * 输出对象为 `{kind,label_id?,start_us,end_us,attrs,note}`：忽略显示名与
  * record/schema_version/episode_index；attrs 缺省/null 等价空对象且省略 null 成员；
- * note 缺省/null 等价空串。该归一化同时用于 source_event 与草稿事件比较。
+ * note 缺省/null 等价空串。`label_id` 可选：缺省/空串表示 clip 标签尚未提升为项目
+ * 标签，输出时不写该键（与导入来源快照逐字一致）；非空时必须仍是 32 位小写十六进制。
+ * 该归一化同时用于 source_event 与草稿事件比较。
  */
 bool normalizeEventCore(const Json &jsEvent, bool bSourceOnly, Json &jsOut,
                         std::string &strError) {
@@ -193,9 +195,17 @@ bool normalizeEventCore(const Json &jsEvent, bool bSourceOnly, Json &jsOut,
         strError = "kind 只能是 interval 或 point";
         return false;
     }
-    if (!readString(jsEvent, "label_id", strLabelId) || !isId32(strLabelId)) {
-        strError = "label_id 必须是 32 位小写十六进制";
-        return false;
+    const Json *pLabelId = findField(jsEvent, "label_id");
+    if (pLabelId != nullptr && !pLabelId->is_null()) {
+        if (!pLabelId->is_string()) {
+            strError = "label_id 必须是 32 位小写十六进制";
+            return false;
+        }
+        strLabelId = pLabelId->get<std::string>();
+        if (!strLabelId.empty() && !isId32(strLabelId)) {
+            strError = "label_id 必须是 32 位小写十六进制";
+            return false;
+        }
     }
     std::uint64_t u64Start = 0;
     std::uint64_t u64End = 0;
@@ -260,9 +270,12 @@ bool normalizeEventCore(const Json &jsEvent, bool bSourceOnly, Json &jsOut,
         }
     }
 
-    jsOut = Json{{"kind", strKind},          {"label_id", strLabelId},
-                 {"start_us", u64Start},     {"end_us", u64End},
-                 {"attrs", jsAttrs},         {"note", strNote}};
+    jsOut = Json{{"kind", strKind},      {"start_us", u64Start},
+                 {"end_us", u64End},     {"attrs", jsAttrs},
+                 {"note", strNote}};
+    if (!strLabelId.empty()) {
+        jsOut["label_id"] = strLabelId;
+    }
     return true;
 }
 

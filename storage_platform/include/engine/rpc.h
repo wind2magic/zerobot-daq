@@ -44,6 +44,45 @@ enum class ReplicaDeleteStatus {
     kIoError,    // 授权成立但本地删除落盘失败：保留意图，下一轮重试
 };
 
+/** @brief typed 报告 Blob stage 副本写请求；不接受通用 raw 写语义。 */
+struct ReportBlobStageWriteRequest {
+    std::string m_strRequestId;
+    std::string m_strProjectId;
+    std::string m_strQueryId;
+    std::string m_strBlobId;
+    uint64_t m_u64StageGeneration = 0;
+    std::string m_strChunkId;
+    uint64_t m_u64Generation = 0;
+    uint64_t m_u64Length = 0;
+    std::string m_strData;  // 块字节；长度必须等于 m_u64Length
+    uint64_t m_u64PlacementEpoch = 0;
+    std::string m_strPlacementState;
+    std::vector<std::string> m_vFrozenTargets;
+};
+
+/** @brief durable 与 fresh 显式分离；conflict 表示不写。 */
+enum class ReportBlobStageWriteStatus {
+    kDurableExisting,      // 精确 generation 的既有可复用字节：可计 durable，不是 fresh
+    kDurableFresh,         // 锁内观察到无既有文件/tag 后新建：fresh proof
+    kConflict,             // 歧义/旧/新/不精确代际/权威上下文不符：不写
+    kInsufficientStorage,  // 507
+    kUnavailable,          // 传输/后端不可用
+};
+
+struct ReportBlobStageWriteResult {
+    ReportBlobStageWriteStatus m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+    bool m_bDurable = false;
+    bool m_bFreshCreationProven = false;
+    bool m_bObservedUnderPhysicalLock = false;
+    bool m_bNoExistingFileOrTagBeforeCreate = false;
+    bool m_bFreshCreate = false;
+    bool m_bBytesVerified = false;
+    std::string m_strChunkId;
+    uint64_t m_u64Generation = 0;
+    uint64_t m_u64Length = 0;
+    std::string m_strDetail;
+};
+
 /** @brief 修复任务的块摘要：只传摘要，不传块正文；正文由 ChunkService 传输。 */
 struct ChunkDigestInfo {
     std::string m_strChunkId;
@@ -84,6 +123,46 @@ struct MembershipConfView {
     uint64_t m_u64CommittedConfIndex = 0;
     std::vector<std::string> m_vVoters;
     std::vector<std::string> m_vLearners;
+};
+
+/**
+ * @brief Membership 扩展的**单节点**容量采样（自动 Placement P3）。
+ *
+ * - 响应方只报告自己的容量；Leader 负责把返回的节点身份与查询的 peer ID 核对。
+ * - `m_bValid=false`（含旧二进制未填字段）表示采样不可用，调用方必须 fail-closed。
+ * - 不包含 CPU 指标：本仓库没有服务端 CPU 遥测契约，CPU 不作为放置判据。
+ */
+struct MembershipCapacitySample {
+    std::string m_strNodeId;
+    uint64_t m_u64AvailableBytes = 0;
+    uint64_t m_u64CapacityBytes = 0;
+    bool m_bValid = false;
+    /** @brief 数据根所在文件系统的稳定身份；空串表示不可用/旧二进制。 */
+    std::string m_strFilesystemId;
+};
+
+/** @brief 成员变更跨 Leader 转交请求（带幂等 ID 与期望配置版本校验）。 */
+struct MembershipHandoffRequest {
+    std::string m_strAdminOpId;
+    std::string m_strOp;
+    std::vector<std::string> m_vVoters;
+    std::vector<std::string> m_vLearners;
+    bool m_bHasExpectedConfIndex = false;
+    uint64_t m_u64ExpectedConfIndex = 0;
+    bool m_bHasReplacement = false;
+    std::string m_strReplacementRetired;
+    std::string m_strReplacementTarget;
+    uint64_t m_u64ReplacementExpectedConfIndex = 0;
+};
+
+struct MembershipHandoffResponse {
+    uint64_t m_u64Term = 0;
+    bool m_bAccepted = false;
+    bool m_bRetryable = true;
+    uint64_t m_u64ConfIndex = 0;
+    std::string m_strLeaderId;
+    std::string m_strErrorCode;
+    std::string m_strDetail;
 };
 
 // RPC 服务端的后端：由 DistributedEngine 实现，把对端请求转成本地引擎动作。
@@ -151,6 +230,20 @@ public:
                                                    uint64_t u64Generation, const char *pData,
                                                    uint64_t u64Length,
                                                    std::string &strError) = 0;
+    /**
+     * @brief typed 报告 Blob stage 副本写；必须校验 durable stage/hold/placement 上下文。
+     *
+     * 默认实现返回 unavailable：旧后端不会把 typed fresh-proof RPC 当成 generic raw write。
+     * 实现方只允许读元数据校验后调用 ChunkStore::writeStageChunk，不得写 MetaState。
+     */
+    virtual ReportBlobStageWriteResult onStoreReportBlobStageChunk(
+        const ReportBlobStageWriteRequest &request) {
+        (void)request;
+        ReportBlobStageWriteResult result;
+        result.m_eStatus = ReportBlobStageWriteStatus::kUnavailable;
+        result.m_strDetail = "report_blob_stage_write_not_supported";
+        return result;
+    }
     virtual bool onReadReplicaChunk(const std::string &strChunkId, uint64_t u64Offset,
                                     uint64_t u64Length, std::string &strOut,
                                     std::string &strError) = 0;
@@ -181,11 +274,29 @@ public:
     // 不是 Leader 或未达多数派，strLeaderId 供调用方重定向。
     virtual bool onPropose(const std::string &strCommand, uint64_t &u64Index,
                            std::string &strResult, std::string &strLeaderId) = 0;
+    virtual MembershipHandoffResponse onHandoffMembership(
+        const MembershipHandoffRequest &request) {
+        (void)request;
+        MembershipHandoffResponse response;
+        response.m_bAccepted = false;
+        response.m_bRetryable = true;
+        response.m_strErrorCode = "not_supported";
+        return response;
+    }
     virtual std::vector<NodeRecord> onMembership(std::string &strLeaderId) = 0;
     // 已提交成员配置。与 onMembership 的 nodes 列表分开上报：nodes 在未播种的旧库上按
     // CLUSTER_NODES 回退，而这里的字段只反映已提交配置。默认实现报"不可用"（0/空列表），
     // 测试替身与单节点桩无需改动。
     virtual MembershipConfView onMembershipConf() const { return MembershipConfView(); }
+    /**
+     * @brief 本节点容量采样，随 Membership 响应上报（自动 Placement P3）。
+     *
+     * 默认返回不可用（valid=false）；单节点桩与测试替身无需改动。RPC 层只把本节点自己的
+     * 数据填进响应，不聚合集群视图。
+     */
+    virtual MembershipCapacitySample onMembershipCapacity() const {
+        return MembershipCapacitySample();
+    }
     // 命令版本与滚动升级：本节点二进制支持的最高命令版本，
     // 随 Membership 响应上报，供 Leader 的提交侧门控判定。
     virtual uint64_t onCommandVersion() const = 0;
@@ -263,6 +374,9 @@ public:
     // 写文件前从 Raft 分配，随 ReplicateChunk 传给副本并与副本文件绑定（§11）。
     ReplicaWriteStatus writeChunk(const std::string &strPeerId, const std::string &strChunkId,
                                   uint64_t u64Generation, const char *pData, uint64_t u64Length);
+    /** @brief typed 报告 Blob stage 副本写；返回 durable/fresh/conflict/507 显式分类。 */
+    ReportBlobStageWriteResult writeReportBlobStageChunk(
+        const std::string &strPeerId, const ReportBlobStageWriteRequest &request);
 
     // 向 Leader 发起 ReadIndex 屏障（§6.1）：返回 Leader 已提交索引。
     // nullopt 表示对端不可达或非 Leader。
@@ -271,6 +385,15 @@ public:
     // 查询对端支持的最高命令版本（Membership RPC 响应字段，§5.8.4）。
     // nullopt 表示对端不可达或旧二进制未上报（调用方按基线处理，fail-closed）。
     std::optional<uint64_t> membershipCommandVersion(const std::string &strPeerId);
+
+    /**
+     * @brief 查询对端的容量采样（Membership 扩展字段，自动 Placement P3）。
+     *
+     * @return nullopt = 不可达/无响应；返回的 `m_strNodeId` 由调用方与 `strPeerId`
+     *         核对，不符或 valid=false 都按不可用处理。
+     */
+    std::optional<MembershipCapacitySample> membershipCapacitySample(
+        const std::string &strPeerId);
 
     // 把写命令转发给 Leader 提交；返回 {提交索引, 状态机结果}。
     // nullopt 表示对端不可达或未提交。
@@ -328,6 +451,9 @@ public:
                                                              uint64_t u64CompletedBytes = 0,
                                                              uint64_t u64LeaseEpoch = 0,
                                                              bool bProgressOnly = false);
+    // 将 Follower 管理队列中的成员变更意图转交给当前 Leader 执行。
+    std::optional<MembershipHandoffResponse> handoffMembership(
+        const std::string &strPeerId, const MembershipHandoffRequest &request);
 
 private:
     struct Impl;

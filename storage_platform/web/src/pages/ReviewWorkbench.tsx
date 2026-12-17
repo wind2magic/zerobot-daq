@@ -21,10 +21,8 @@ import { useAnnotationWorkspace } from "./annotation/useAnnotationWorkspace";
 import { formatUs, kOutcomeText } from "../annotation/model";
 import { ReviewCurvesPanel } from "../review/curves/ReviewCurvesPanel";
 import { useReviewCurves } from "../review/curves/useReviewCurves";
-import { AiSegmentQcPanel, buildAiQcRunConfirm, sameAiQcRunScope } from "../ai/AiSegmentQcPanel";
+import { AiSegmentQcPanel } from "../ai/AiSegmentQcPanel";
 import { useAiQcRun } from "../ai/useAiQcRun";
-import { useGatedRunConsent } from "../ai/aiRunConsent";
-import type { AiQcRunProfile } from "../ai/AiSegmentQcPanel";
 import type { AnnotationEvent, AnnotationOutcome } from "../api/models/annotations";
 import type { ApiClient } from "../api/client";
 
@@ -151,86 +149,22 @@ export function ReviewWorkbenchPage({
     bHasLease,
     bCanRun: canEdit && bHasLease,
   });
-
-  // AI 质检入口只做两件事：就绪时打开既有外发确认；缺租约时复用既有领取动作。
-  // 不绕过 capability / 租约 / 确认，也不新增第二个启动按钮。
   const bLeaseMissing = leaseToken === null || !bHasLease || !canEdit;
-  const bCanClaimForQc = bLeaseMissing && canEdit && bReady && !busy && !bNavFrozen;
-  const strAiQcStateText = aiQc.readiness.kind === "checking"
-    ? "正在确认条件"
-    : bCanClaimForQc ? "需要本集审核权，点击领取" : "未就绪，见下方说明";
-  const {
-    elConfirm: elAiQcConfirm, bInFlight: bAiQcConfirmInFlight,
-    consentError: strAiQcConsentError, requestConsent: requestAiQcConsent,
-  } = useGatedRunConsent<AiQcRunProfile>({
-    readiness: aiQc.readiness,
-    onAuthorizeRun: aiQc.authorizeRun,
-    bIdle: !aiQc.loading,
-    fnSameScope: sameAiQcRunScope,
-    strChangedMessage:
-      "QC 运行条件在确认期间已变化（submission/round/digest/scope/冻结 revision/" +
-      "端点/模型/范围或运行入口）；请重新确认当前冻结上下文。",
-    fnBuildConfirm: buildAiQcRunConfirm,
-  });
-  const fnStartAiQc = useCallback(() => {
-    if (aiQc.readiness.kind === "ready") {
-      void requestAiQcConsent();
-      return;
-    }
-    if (bCanClaimForQc) void doClaim();
-  }, [aiQc.readiness.kind, bCanClaimForQc, requestAiQcConsent, doClaim]);
-  // 结果区在时间轴下方单独一行：只滚动/聚焦，不打断播放（不暂停、不 seek）。
-  const fnShowAiQcResults = useCallback(() => {
-    if (typeof document === "undefined") return;
-    const el = document.getElementById("rwc-ai-qc");
-    if (el === null) return;
-    el.scrollIntoView({ block: "start" });
-    // preventScroll：聚焦不能把 scroll-margin-top 算好的偏移又冲掉。
-    el.focus({ preventScroll: true });
-  }, []);
+  const bCanClaimForQc = bLeaseMissing && canEdit && bReady && !busy && !bNavFrozen &&
+    aiQc.readiness.kind === "not_ready" && aiQc.readiness.reason.includes("审核租约");
+
   // 画面可收起：审核员有时只想看问题与决策，把高度全留给时间轴。
   const [bVideoCollapsed, setBVideoCollapsed] = useState(false);
-  // AI 结果里的「定位」：先走既有暂停+seek，再把画面（或收起后的时间轴）滚回视野，
-  // 免得审核员停在下方结果区看不到画面。只在点击时触发，不自动滚动。
+  // AI 结果里的「定位」：暂停并定位后，把画面（或收起后的时间轴）滚回视野。
   const fnShowAiEvidence = useCallback((us: number) => {
     fnShowIssue(us);
     if (typeof document === "undefined") return;
     const el = document.getElementById(bVideoCollapsed ? "rwc-timeline" : "rwc-playback");
-    if (el === null) return;
-    el.scrollIntoView({ block: "nearest" });
+    if (el !== null) el.scrollIntoView({ block: "nearest" });
   }, [fnShowIssue, bVideoCollapsed]);
-  const elAiQcEntry = (
-    <>
-      <button
-        className="primary rwc-ai-qc-entry"
-        id="rwc-ai-qc-entry"
-        type="button"
-        disabled={bAiQcConfirmInFlight}
-        onClick={fnStartAiQc}
-      >
-        {bAiQcConfirmInFlight ? "等待确认…" : "AI 质检"}
-      </button>
-      {/* 就绪时不再重复「可启动」：入口本身就是主动作，省下一行宽度。 */}
-      {aiQc.readiness.kind !== "ready" && (
-        <span className="muted small" role="status">{strAiQcStateText}</span>
-      )}
-      {aiQc.rows.length > 0 && (
-        <button
-          className="rwc-toggle rwc-ai-qc-jump"
-          type="button"
-          onClick={fnShowAiQcResults}
-        >
-          查看 AI 质检结果
-        </button>
-      )}
-    </>
-  );
-  // AI 结果/就绪区：同一个面板实例，单独占一行（横跨两栏），右栏只留规则 QC 与人工审核。
+  // 启动入口与分段结果共用一个面板；完整授权明细只在确认时展示。
   const elAiQcBlock = (
     <div className="rwc-ai-qc">
-      {aiQc.scopeNote !== null && (
-        <p className="muted small" role="status">{aiQc.scopeNote}</p>
-      )}
       {aiQc.staleNotice !== null && (
         <p className="banner" role="status">{aiQc.staleNotice}</p>
       )}
@@ -239,9 +173,9 @@ export function ReviewWorkbenchPage({
         loading={aiQc.loading}
         error={aiQc.error}
         onSeekEvidence={fnShowAiEvidence}
+        onLeaseMissing={bCanClaimForQc ? () => { void doClaim(); } : undefined}
+        onAuthorizeRun={aiQc.authorizeRun}
         runReadiness={aiQc.readiness}
-        onAuthorizeRun={undefined}
-        bShowRunEntry={false}
         runWindows={aiQc.windows}
         selectedWindowId={aiQc.selectedWindowId}
         onSelectWindow={aiQc.selectWindow}
@@ -335,8 +269,6 @@ export function ReviewWorkbenchPage({
           </select>
         </label>
         <span className="rwc-spacer" />
-        {/* 画面收起时播放栏不可见：同一个入口改挂工具条，保证始终只有一个可达入口。 */}
-        {bVideoCollapsed && elAiQcEntry}
         <button
           className="rwc-toggle"
           aria-pressed={bVideoCollapsed}
@@ -398,7 +330,6 @@ export function ReviewWorkbenchPage({
                   onSeek={setCurrentUs}
                   onPlayingChange={setPlaying}
                   onAutoplayBlocked={(strMessage) => setNote(strMessage)}
-                  extraControls={elAiQcEntry}
                 />
               </div>
             )}
@@ -467,11 +398,6 @@ export function ReviewWorkbenchPage({
         {elAiQcBlock}
       </div>
     ) : null}
-    {/* 唯一的 AI 外发确认对话框（portal 到 body，不受任何滚动影响）。 */}
-    {elAiQcConfirm}
-    {strAiQcConsentError !== null && (
-      <p className="error rwc-banner" role="alert">{strAiQcConsentError}</p>
-    )}
     </>
   );
 }

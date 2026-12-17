@@ -11,6 +11,7 @@ import type {
   AnnotationEvent,
   AnnotationEventAttrs,
   AnnotationFailureReason,
+  AnnotationLabel,
   AnnotationOutcome,
 } from "../api/client";
 
@@ -151,6 +152,55 @@ export function noteBytes(note?: string): number {
   return note ? new TextEncoder().encode(note).length : 0;
 }
 
+/**
+ * 备注是否超过 UTF-8 字节上限。
+ *
+ * 服务端按 UTF-8 字节数判定，字符数（尤其 emoji/CJK）不等于字节数；模型预检与
+ * 编辑器侧的长度守卫必须共用同一个判据，避免两处口径漂移。
+ *
+ * @param note 备注文本，可缺省。
+ * @returns true 表示超过 `kMaxNoteBytes`。
+ */
+export function noteExceedsByteLimit(note?: string | null): boolean {
+  return noteBytes(note ?? undefined) > kMaxNoteBytes;
+}
+
+// JS 字符串是 UTF-16：孤立的代理项编码成 UTF-8 时会变成 U+FFFD，不再是用户输入的内容。
+// 服务端 validUtf8 只认合法 UTF-8，因此这里把孤立代理项判为不合法。
+function hasLoneSurrogate(strText: string): boolean {
+  for (let i = 0; i < strText.length; i += 1) {
+    const nCode = strText.charCodeAt(i);
+    if (nCode >= 0xd800 && nCode <= 0xdbff) {
+      const nNext = strText.charCodeAt(i + 1);
+      if (!(nNext >= 0xdc00 && nNext <= 0xdfff)) return true;
+      i += 1;
+    } else if (nCode >= 0xdc00 && nCode <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 备注合法性预检（与服务端 note 约束同一口径）。
+ *
+ * - 可缺省：`undefined` / `null` / 空串都合法。
+ * - 必须是合法 UTF-8（拒绝孤立代理项）。
+ * - 控制字符（含 `\n` / `\r` / `\t`）合法：服务端只校验字符串、字节数与 UTF-8，
+ *   AI 导入的 caption 也可能带换行。
+ * - UTF-8 字节数 ≤ `kMaxNoteBytes`。
+ *
+ * @param note 备注文本，可缺省。
+ * @returns 第一条错误说明；合法返回 null。
+ */
+export function noteValidationError(note?: string | null): string | null {
+  if (note === undefined || note === null) return null;
+  if (typeof note !== "string") return "note 必须是字符串";
+  if (noteExceedsByteLimit(note)) return `note 超过 ${kMaxNoteBytes} 字节`;
+  if (hasLoneSurrogate(note)) return "note 不是合法 UTF-8";
+  return null;
+}
+
 // attrs 合法键（§4.2 v2）：未知键一律拒绝，与草稿校验和序列化同一口径。
 const kAttrKeys = ["arm", "object_id"];
 
@@ -191,14 +241,20 @@ export function validateEvents(events: AnnotationEvent[], durationUs: number): s
     if (ids.has(ev.event_id)) return "event_id 在同一 episode 内必须唯一";
     ids.add(ev.event_id);
     if (ev.kind !== "interval" && ev.kind !== "point") return "kind 只能是 interval 或 point";
-    if (!/^[0-9a-f]{32}$/.test(ev.label_id)) return "label_id 必须是 32 位十六进制";
+    // label_id 可缺省：此时片段标签即事件自己的 note，提交前由客户端提升为项目标签。
+    // 一旦提供，仍必须是 32 位小写十六进制。
+    if (ev.label_id !== undefined && ev.label_id !== null &&
+        !/^[0-9a-f]{32}$/.test(ev.label_id)) {
+      return "label_id 必须是 32 位十六进制";
+    }
     if (ev.kind === "interval") {
       if (ev.start_us >= ev.end_us) return "区间事件要求 start_us < end_us";
     } else if (ev.start_us !== ev.end_us) {
       return "瞬时事件要求 start_us == end_us";
     }
     if (durationUs > 0 && ev.end_us > durationUs) return "事件时间超出 episode 时长";
-    if (noteBytes(ev.note) > kMaxNoteBytes) return `note 超过 ${kMaxNoteBytes} 字节`;
+    const strNoteError = noteValidationError(ev.note);
+    if (strNoteError !== null) return strNoteError;
     if (ev.attrs !== undefined && ev.attrs !== null) {
       const strAttrs = validateAttrs(ev.attrs);
       if (strAttrs !== null) return strAttrs;
@@ -468,19 +524,20 @@ export function formatTickAt(us: number, stepUs: number): string {
 /**
  * 从拖拽手势生成区间事件。
  *
- * 端点吸附到源帧，并保证起点 < 终点，与拖拽方向无关。
+ * 端点吸附到源帧，并保证起点 < 终点，与拖拽方向无关。未选择标签（`labelId` 缺省）
+ * 时事件不带 `label_id`：此时片段标签就是事件自己的 note。
  *
  * @param frames 升序帧时间戳（µs）。
  * @param aUs 拖拽起点（µs）。
  * @param bUs 拖拽终点（µs）。
- * @param labelId 标签 ID。
+ * @param labelId 可选的标签 ID；缺省表示暂不绑定项目标签。
  * @returns 新事件；两侧吸附到同一帧时用相邻帧撑开最小可见区间。
  */
 export function makeIntervalEvent(
   frames: number[],
   aUs: number,
   bUs: number,
-  labelId: string,
+  labelId?: string,
 ): AnnotationEvent {
   let start = nearestFrameUs(frames, Math.min(aUs, bUs));
   let end = nearestFrameUs(frames, Math.max(aUs, bUs));
@@ -490,7 +547,11 @@ export function makeIntervalEvent(
     const next = idx >= 0 && idx + 1 < frames.length ? frames[idx + 1] : start + 1;
     end = next > start ? next : start + 1;
   }
-  return { event_id: makeEventId(), kind: "interval", label_id: labelId, start_us: start, end_us: end };
+  const event: AnnotationEvent = {
+    event_id: makeEventId(), kind: "interval", start_us: start, end_us: end,
+  };
+  if (labelId !== undefined && labelId !== null && labelId !== "") event.label_id = labelId;
+  return event;
 }
 
 /**
@@ -498,12 +559,105 @@ export function makeIntervalEvent(
  *
  * @param frames 升序帧时间戳（µs）。
  * @param atUs 目标时刻（µs）。
- * @param labelId 标签 ID。
+ * @param labelId 可选的标签 ID；缺省表示暂不绑定项目标签。
  * @returns 新事件。
  */
-export function makePointEvent(frames: number[], atUs: number, labelId: string): AnnotationEvent {
+export function makePointEvent(frames: number[], atUs: number, labelId?: string): AnnotationEvent {
   const at = nearestFrameUs(frames, atUs);
-  return { event_id: makeEventId(), kind: "point", label_id: labelId, start_us: at, end_us: at };
+  const event: AnnotationEvent = {
+    event_id: makeEventId(), kind: "point", start_us: at, end_us: at,
+  };
+  if (labelId !== undefined && labelId !== null && labelId !== "") event.label_id = labelId;
+  return event;
+}
+
+/**
+ * 「新建事件该用哪个标签」的唯一解析结果。
+ *
+ * - `ok`：可以直接创建事件。`labelId` 缺省表示不绑定项目标签：片段的标签就是它
+ *   自己的 note（提交前再提升为项目标签）。
+ * - `none`：显式选择无效，`error` 是可读的拒绝原因。
+ */
+export type CreationLabel =
+  | { kind: "ok"; labelId?: string }
+  | { kind: "none"; error: string };
+
+/**
+ * 解析新建事件要用的标签（唯一入口）。
+ *
+ * 规则：
+ * - 只考虑已启用（`active`）且 `label_id` 是合法 32 位十六进制的标签。
+ * - 只有一个启用标签时无需操作员再选，直接用它。
+ * - 有多个启用标签且未显式选择时不猜：返回 `ok` 但不带 `labelId`，由 note 承载
+ *   片段标签（标签不再必填）。
+ * - 没有启用标签时同样返回 `ok` 且不带 `labelId`；创建事件永远不被标签缺失阻断。
+ * - 显式选择必须命中启用标签，否则返回 `none` 与明确原因。
+ *
+ * @param labels 项目标签列表。
+ * @param optExplicitLabelId 操作员显式选择的标签 ID；未选择时缺省。
+ * @returns 解析结果；显式选择无效时拒绝，其余情况都允许创建。
+ */
+export function resolveCreationLabel(
+  labels: readonly AnnotationLabel[],
+  optExplicitLabelId?: string | null,
+): CreationLabel {
+  const vActive = labels.filter(
+    (label): label is AnnotationLabel & { label_id: string } =>
+      label.active && typeof label.label_id === "string" &&
+      /^[0-9a-f]{32}$/.test(label.label_id),
+  );
+  if (optExplicitLabelId !== undefined && optExplicitLabelId !== null &&
+      optExplicitLabelId !== "") {
+    const optHit = vActive.find((label) => label.label_id === optExplicitLabelId);
+    return optHit !== undefined
+      ? { kind: "ok", labelId: optHit.label_id }
+      : { kind: "none", error: "所选标签未启用或不存在，请重新选择标签。" };
+  }
+  if (vActive.length === 1) return { kind: "ok", labelId: vActive[0].label_id };
+  // 0 个启用标签，或多个但未选择：允许创建不带 label_id 的事件（片段标签 = note）。
+  return { kind: "ok" };
+}
+
+
+/**
+ * 新建事件的结果：要么带合法事件，要么带可读的拒绝原因。
+ */
+export type CreationResult =
+  | { ok: true; event: AnnotationEvent }
+  | { ok: false; error: string };
+
+/**
+ * 解析标签并创建区间事件（唯一创建入口）。
+ *
+ * 只有一个启用标签时无需显式选择；多个或没有启用标签时允许创建不带 label_id 的
+ * 事件（片段标签 = note）。显式选择无效时仍拒绝创建。
+ */
+export function createIntervalEvent(
+  frames: number[],
+  aUs: number,
+  bUs: number,
+  labels: readonly AnnotationLabel[],
+  optExplicitLabelId?: string | null,
+): CreationResult {
+  const choice = resolveCreationLabel(labels, optExplicitLabelId);
+  if (choice.kind === "none") return { ok: false, error: choice.error };
+  return { ok: true, event: makeIntervalEvent(frames, aUs, bUs, choice.labelId) };
+}
+
+/**
+ * 解析标签并创建瞬时事件（唯一创建入口）。
+ *
+ * 行为与 createIntervalEvent 一致：唯一启用标签可省略显式选择；没有标签时也可创建。
+ */
+export function createPointEvent(
+  frames: number[],
+  atUs: number,
+  labels: readonly AnnotationLabel[],
+  optExplicitLabelId?: string | null,
+): CreationResult {
+  const choice = resolveCreationLabel(labels, optExplicitLabelId);
+  if (choice.kind === "none") return { ok: false, error: choice.error };
+  return { ok: true, event: makePointEvent(frames, atUs, choice.labelId) };
 }
 
 /**

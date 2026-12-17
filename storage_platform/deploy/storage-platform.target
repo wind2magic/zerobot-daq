@@ -1,0 +1,14 @@
+# Backend + worker lifecycle target for the repository's deployment sample.
+#
+# This sample has no installed Web unit, so the target deliberately references
+# only storage-server.service and sp-workers.target.  Do not add a Web Wants
+# here unless a real Web service unit is shipped alongside these samples.
+
+[Unit]
+Description=Storage Platform (backend and workers)
+Documentation=file:/opt/storage-platform/deploy/README.md
+After=network-online.target storage-server.service
+Wants=network-online.target storage-server.service sp-workers.target
+
+[Install]
+WantedBy=multi-user.target

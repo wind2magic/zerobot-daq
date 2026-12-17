@@ -64,6 +64,9 @@ struct Route {
      * - api_gateway_unit 的路由表用例校验新路由不得漏配；漏配即回落缺省并被测试发现。
      */
     std::string m_strRequiredPermission = "data.manage";
+    // CV48 only: read a small buffered body before auth so the pre-auth body
+    // parse/size/whitelist can run. Default false preserves every other route.
+    bool m_bReadBodyBeforeAuth = false;
 };
 
 /** @brief 路由表，注册完成后只读。 */

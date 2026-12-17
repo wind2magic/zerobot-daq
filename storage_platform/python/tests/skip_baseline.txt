@@ -6,9 +6,15 @@
 # 2026-10-20 重写（P1-8）并同轮修复：复核时基线只有 8 条、串行全量实跳 14 条，
 # 检查器 exit 1（UNEXPECTED 5 条、基线 8 条全 STALE）。本轮按真实 junit 对齐：
 # 14 条中 4 条隐性缺口已修复（见文末「已修复（不再 skip）」），仍会出现的 10 条
-# 保留为有效条目——因此本文件的有效条目是 10 条，14 条完整清单见文末审计段。
+# 保留为有效条目——因此本文件当时的有效条目是 10 条，14 条完整清单见文末审计段。
 # 键名用 junit 的 classname::name（pytest 7/8 的 junit 不写 file 属性，
 # 检查器回退 classname，与旧文件同一格式）。
+#
+# 2026-12-07 P0 基线维护：用依赖完整的 venv（pandas/pyarrow 已按 README 的 dev 依赖
+# 安装）跑 /tmp/opencode/p0-p4-python-venv.xml 复核，实际 skip 5 条，与下列 5 条有效
+# 条目一致。原基线中的 pandas 相关条目、QC E2E、repair/cluster 相关条目在该 venv 中
+# 实际通过（STALE），已移入文末审计段；未新增 pandas skip——README 的
+# `pip install -e '.[dev]' -e ./worker` 会装 pandas/pyarrow，这些用例应实际执行。
 #
 # 每条都标注类别与跟进方式：
 #   (a) 环境性：缺依赖/样本/二进制/系统能力，换环境即可执行，留在基线可接受；
@@ -26,33 +32,28 @@ python.tests.test_admin_http::test_admin_feature_flags_gate_rejection_is_explici
 # （build/）里会真正执行。跟进：无需修复；要在此环境也覆盖，用非 RPC 构建的二进制跑。
 python.tests.test_multi_node_requires_rpc::test_multi_node_without_node_rpc_fails_closed
 #
-# ---- (a) 环境性：QC 整链需要装有 LeRobot 的 Worker 解释器 -----------------
-# 输入已改为临时生成的 --qc-e2e 合成样本，不再依赖忽略的 143 MB 录制；该输入已走通
-# 真实 Worker 内转 → QC 派生包。缺 Worker 环境时仍明确跳过；通过
-# SP_E2E_WORKER_PYTHON 指定带 LeRobot 的解释器。真实录制可用 SP_QC_E2E_HDF5 补充验收。
-python.tests.test_qc_e2e::test_qc_end_to_end_publishes_qc_package
-#
-# ---- (a) 环境性：本机未安装 pandas -----------------------------------------
-# CI 安装 pandas 2.2.3 后会转为实际执行，仅产生 STALE 警告（环境差异）。
-# 跟进：无需修复；本地装 pandas 即可执行。
-worker.tests.test_batch5_remediation::test_multi_shard_frames_filtered_and_each_segment_decoded_once
-worker.tests.test_batch5_remediation::test_frame_projection_keeps_index_for_filtering
-worker.tests.test_batch5_remediation::test_pipeline_reads_multi_shard_dataset_with_shared_index
-worker.tests.test_batch5_remediation::test_pipeline_rejects_bad_or_overlapping_bounds
-worker.tests.test_batch5_remediation::test_qc_converter_publishes_nothing_on_bad_frame_bounds
-worker.tests.test_converters::test_qc_converter_emits_qc_package
-worker.tests.test_qc::test_pipeline_deterministic_same_input
-# 同步判据的包级回归（第7、8项）：真实 parquet 入口需要 pandas；CI 装 pandas 后执行。
-worker.tests.test_qc::test_package_rejects_constant_timeline
-worker.tests.test_qc::test_package_rejects_period_mismatch
-worker.tests.test_qc::test_package_rejects_huge_gap_by_missing_frame_ratio
-worker.tests.test_qc::test_package_borderline_dropout_is_review_with_r15
-#
 # ---- (a) 环境性：/etc/sp 只在真实部署存在 ----------------------------------
 # 凭据目录拒绝另有伪造目录用例覆盖（test_landlock_denies_forged_credential_dir）。
 # 跟进：无需修复；在真实部署机上执行即可。
 worker.tests.test_sandbox_landlock::test_landlock_denies_worker_credential_dir[/etc/sp]
 #
+# ---- (a) 环境性：旧错误日志恢复需要整改前的真实旧二进制 --------------------
+# SR1110-R01：SP_REVIEW_OLD_SERVER_BIN 指向整改前的旧服务端，
+# SP_REVIEW_NEW_SERVER_BIN（缺省用 SP_TEST_SERVER_BIN）指向整改后的新二进制。
+# 缺任一真实二进制时按约定记为未完成（skip）；不得用
+# SP_TEST_COMMAND_VERSION_REPORT_OVERRIDE 之类的版本上报模拟替代。
+# 跟进：无需修复；在具备真实旧/新二进制的发布验收环境执行。
+python.tests.test_workflow_repair_compatibility::test_old_error_log_recovery_with_real_old_binary
+#
+# ---- (b) 隐性缺口：CV8→9 混合成员用例尚未实现，本环境无条件 skip ----------
+# SR1110-R02：该 pytest 目前无条件跳过，本环境未实现其三进程混合成员编排；这不是
+# “缺依赖、换环境即可执行”的环境性跳过。要真正执行，需先取得整改前的真实历史制品
+# 并实现旧/新成员三进程编排，不能用单机模拟冒充验收。
+# cluster_rolling_upgrade_drill.py 默认是通用的 5→8/7→8 传输演练，只可作为可复用的
+# 演练/编排 harness，不能作为 CV8→9 工作流语义矩阵已存在或已覆盖的证据。
+# 跟进：保留为本地的允许 skip；待补历史制品与三进程编排实现后转为实际执行。
+python.tests.test_workflow_repair_compatibility::test_version_8_to_9_requires_mixed_member_orchestration
+
 # ---- 已修复（不再 skip，故注释；保留 14 条的审计记录）----------------------
 # 以下 4 条在复核时属 (b) 隐性缺口，本轮修复后转为实际执行；按“基线条目未跳过仅警告”
 # 的规则它们应已被清理，故注释保留以便与复核清单逐条对账。
@@ -71,13 +72,34 @@ worker.tests.test_sandbox_landlock::test_landlock_denies_worker_credential_dir[/
 # 同上改用合成 fixture（worker/tests/test_hdf5_link_guard.py）。
 # worker.tests.test_hdf5_link_guard::test_guard_accepts_real_recording_sample
 
-# ---- (a) 环境性：三节点用例需要启用节点 RPC 的二进制 ------------------------
-# cluster_membership_smoke.node_rpc_or_skip() 用 ldd 判定二进制是否链接 gRPC：
-# 未链接（本地缺系统 gRPC 的 build/）时按契约跳过，而不是等三节点就绪超时假失败。
-# CI 的 build/ 装有系统 libgrpc++（节点 RPC 自动开启），这三条会实际执行；
-# 本地要执行请用 build-grpc/ 的二进制（SP_TEST_SERVER_BIN=.../build-grpc/storage-server）。
-python.tests.test_cluster_certificate_rotation::test_node_certificate_rotation_with_ca_overlap
-python.tests.test_repair_service_resume::test_repair_checkpoint_survives_process_restart
-python.tests.test_cluster_membership_smoke::test_a8_remove_current_leader_self
-python.tests.test_cluster_membership_smoke::test_a9_removed_node_reconnect_does_not_raise_term
-python.tests.test_cluster_membership_smoke::test_a15_membership_change_keeps_placement_bytes
+# ---- 已清理（2026-12-07 JUnit 实测通过，不再 skip；注释保留审计记录）-------
+# 以下条目在依赖完整 venv 的实际 JUnit 中均为 passed，故从有效基线移除。保留原注释
+# 便于与历史清单对账；若在没有 pandas/pyarrow 或未启用节点 RPC 的裸环境出现 skip，
+# 属于环境差异，应换环境执行，不得据此放宽基线。
+#
+# QC E2E：输入为临时生成的 --qc-e2e 合成样本，需装有 LeRobot 的 Worker 解释器；
+# 本次 venv 中实际通过。
+# python.tests.test_qc_e2e::test_qc_end_to_end_publishes_qc_package
+#
+# pandas/parquet 相关：README 的 dev 依赖安装 pandas/pyarrow 后实际执行（原注释为
+# “本机未安装 pandas”，现按依赖完整环境移除）。
+# worker.tests.test_batch5_remediation::test_multi_shard_frames_filtered_and_each_segment_decoded_once
+# worker.tests.test_batch5_remediation::test_frame_projection_keeps_index_for_filtering
+# worker.tests.test_batch5_remediation::test_pipeline_reads_multi_shard_dataset_with_shared_index
+# worker.tests.test_batch5_remediation::test_pipeline_rejects_bad_or_overlapping_bounds
+# worker.tests.test_batch5_remediation::test_qc_converter_publishes_nothing_on_bad_frame_bounds
+# worker.tests.test_converters::test_qc_converter_emits_qc_package
+# worker.tests.test_qc::test_pipeline_deterministic_same_input
+# 同步判据的包级回归（第7、8项）：真实 parquet 入口需要 pandas；CI 装 pandas 后执行。
+# worker.tests.test_qc::test_package_rejects_constant_timeline
+# worker.tests.test_qc::test_package_rejects_period_mismatch
+# worker.tests.test_qc::test_package_rejects_huge_gap_by_missing_frame_ratio
+# worker.tests.test_qc::test_package_borderline_dropout_is_review_with_r15
+#
+# repair/cluster：依赖启用节点 RPC 的二进制与真实部署环境；本次 venv 的构建已启用，
+# 实际通过。
+# python.tests.test_cluster_certificate_rotation::test_node_certificate_rotation_with_ca_overlap
+# python.tests.test_repair_service_resume::test_repair_checkpoint_survives_process_restart
+# python.tests.test_cluster_membership_smoke::test_a8_remove_current_leader_self
+# python.tests.test_cluster_membership_smoke::test_a9_removed_node_reconnect_does_not_raise_term
+# python.tests.test_cluster_membership_smoke::test_a15_membership_change_keeps_placement_bytes

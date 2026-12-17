@@ -819,11 +819,22 @@ int bootstrapClusterMembership(const std::string &strRoot,
         return nInvalid;
     }
     const std::string strAdminOpId = randomId();
-    // 载荷形状与既有实现逐字节一致（键顺序由 dumpJson 统一）。
-    const std::string strCommand = dumpJson({{"op", "cluster_change_membership"},
-                                             {"voters", nodeArray(vVoters)},
-                                             {"learners", nodeArray(vLearners)},
-                                             {"admin_op_id", strAdminOpId}});
+    Json jsCommand = {{"op", "cluster_change_membership"},
+                      {"voters", nodeArray(vVoters)},
+                      {"learners", nodeArray(vLearners)},
+                      {"admin_op_id", strAdminOpId}};
+    try {
+        RaftLog raftLog(bootstrapConfig(strRoot), "bootstrap");
+        raftLog.open();
+        const RaftConfState conf = raftLog.confState();
+        raftLog.close();
+        if (conf.m_bSeeded && conf.m_u64ConfIndex == conf.m_u64CommittedIndex) {
+            jsCommand["expected_conf_index"] = conf.m_u64CommittedIndex;
+        }
+    } catch (const std::exception &) {
+        // 入队路径随后会打开同一目录并报告具体错误；未初始化场景省略期望配置索引。
+    }
+    const std::string strCommand = dumpJson(jsCommand);
     if (enqueueAdminCommand(strRoot, strCommand, strError, pvReceipts) != 0) {
         return 1;
     }

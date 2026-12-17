@@ -16,9 +16,9 @@ metadata/、raw/、logs/、checksums.sha256）核验结果登记为可重放的�
   不把任意日志或模型版本字符串当成运行时事实，也不承诺服务加载已核验。
 
 恢复日志写在 ``--state-dir``（credential-free、原子写入、按 endpoint/project 使用
-单把 flock）。该目录是同一 endpoint/project 的唯一权威操作员状态；不同目录之间
-没有服务端协调，操作员不得并行使用多个 state-dir 接收同一项目。工具不读写引擎
-RocksDB，只使用公开 HTTP API。
+单把 flock）。episode raw pin 与 SHA-256 摘要已由服务端 reserve API 按物理尝试身份协调；
+transfer 回执、血缘 claim 冲突历史和证据包恢复日志仍保存在本地 ``--state-dir``，尚无服务端
+列表/查询台账。工具不读写引擎 RocksDB，只使用公开 HTTP API。
 """
 
 from __future__ import annotations
@@ -290,6 +290,14 @@ def _parse_episode_identity(opt_value) -> Optional[Tuple[str, str, int]]:
     if n_attempt > 999999999999999999:
         return None
     return str_robot, str_batch, n_attempt
+def _canonical_episode_id(str_episode_id: str) -> str:
+    """将服务端认可的 episode 别名映射为数值 attempt 身份。"""
+
+    identity = _parse_episode_identity(str_episode_id)
+    if identity is None:
+        return str_episode_id
+    str_robot, str_batch, n_attempt = identity
+    return f"{str_robot}/{str_batch}/attempt-{n_attempt}"
 
 
 def _normalized_identity_key(js_pin: dict) -> Tuple[str, str, int]:
@@ -548,7 +556,8 @@ class _StateStore:
         return self.path_transfers / f"{_scope_sha(self.str_scope, str_transfer_id)}.json"
 
     def episode_path(self, str_episode_id: str) -> Path:
-        return self.path_episodes / f"{_sha256_bytes(str_episode_id.encode('utf-8'))}.json"
+        str_key = _canonical_episode_id(str_episode_id)
+        return self.path_episodes / f"{_sha256_bytes(str_key.encode('utf-8'))}.json"
 
     def load_transfer(self, str_transfer_id: str) -> Optional[dict]:
         path_file = self.transfer_path(str_transfer_id)
@@ -583,7 +592,24 @@ class _StateStore:
     def load_episode(self, str_episode_id: str) -> Optional[dict]:
         path_file = self.episode_path(str_episode_id)
         if not path_file.exists():
-            return None
+            str_identity = _canonical_episode_id(str_episode_id)
+            v_matches = []
+            for path_legacy in _iter_regular_json_files(
+                    self.path_episodes, "episode 索引", []):
+                js_legacy = _load_json_file(
+                    path_legacy, k_max_small_file_bytes, "episode 索引")
+                if (isinstance(js_legacy, dict) and
+                        js_legacy.get("schema_version") == 1 and
+                        _canonical_episode_id(js_legacy.get("episode_id", "")) ==
+                        str_identity):
+                    v_matches.append((path_legacy, js_legacy))
+            if len(v_matches) > 1:
+                raise FeedbackError(
+                    f"存在多个同身份 episode 索引，拒绝复用: {str_episode_id}",
+                    k_exit_invalid)
+            if not v_matches:
+                return None
+            return v_matches[0][1]
         js = _load_json_file(path_file, k_max_small_file_bytes, "episode 索引")
         if not isinstance(js, dict) or js.get("schema_version") != 1:
             raise FeedbackError(f"episode 索引结构无效: {path_file}", k_exit_invalid)
@@ -869,8 +895,9 @@ def _normalized_episode_payload(str_episode_id: str, js_stable: dict,
 
 
 def _lineage_record_id(str_episode_id: str) -> str:
+    str_canonical = _canonical_episode_id(str_episode_id)
     return "online-feedback/summary/" + _sha256_bytes(
-        str_episode_id.encode("utf-8"))[:32]
+        str_canonical.encode("utf-8"))[:32]
 
 
 # ---------------------------------------------------------------------------
@@ -2767,6 +2794,9 @@ def receive_feedback(path_input, path_state_dir: Path, *, client,
             if js_payload is None:
                 continue
             js_existing = store.load_episode(str_episode_id)
+            # 保留首条 claim 的节点拼写；同一数值 attempt 的补零别名仍复用相同声明。
+            if js_existing and js_existing.get("lineage_payload_sha256"):
+                js_payload["episode_id"] = js_existing["episode_id"]
             str_new_sha = _sha256_bytes(_compact_bytes(js_payload))
             js_planned["lineage_payload_sha256"] = str_new_sha
             if js_existing and js_existing.get("lineage_payload_sha256") and \

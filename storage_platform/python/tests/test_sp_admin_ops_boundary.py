@@ -89,6 +89,9 @@ k_leaf_surface = frozenset({
     # migrate-pins 默认试运行，--apply 时联网 adopt 旧 pin。
     ("feedback", "pack"), ("feedback", "receive"),
     ("feedback", "receipts"), ("feedback", "migrate-pins"),
+    # 诊断/适配叶子：recorder-facts 由录制方明示事实生成离线采集与反馈描述；
+    # aggregate 按固定时间窗汇总线上尝试（仅诊断，不触发复采）。
+    ("feedback", "recorder-facts"), ("feedback", "aggregate"),
 })
 
 # 十二组：新增 collection（采集交接/证据导出）与 feedback（线上反馈）；两组混合

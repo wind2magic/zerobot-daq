@@ -154,6 +154,14 @@ try {
   await page.locator('.timeline-track .event').first().waitFor({ timeout: 20000 });
   assert.equal(await page.locator('.timeline-track .event').count(), 3, '夹具应渲染 3 个事件块');
   await installCounters(page);
+  await runCheck('点击非右边界事件后播放头定位到事件起点', async () => {
+    const locEvent = page.locator('.timeline-track .event').first();
+    const box = await locEvent.boundingBox();
+    assert.ok(box !== null, '应能取得首个事件边界');
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    const nCurrentUs = await page.evaluate(() => window.__spTimeline.currentUs);
+    assert.equal(nCurrentUs, 500_000, '点击 0.5s 事件后播放头应在 0.5s，而非 duration/end');
+  });
 
   // ============ 判据 1：定位只走 transform ============
   await runCheck('事件块/预览/刻度/网格线用 transform 定位（计算样式 left=0px，transform 非 none）', async () => {

@@ -293,6 +293,8 @@ const api = new CollectionTaskApi(client);
 await api.issueHandover(kTaskId,
   { expected_state_version: 3, execution_order_id: kOrderId, transfer_id: kTransfer }, "idem-issue");
 await api.getHandover(kTaskId, kTransfer);
+await api.listTransfers(kTaskId, "handovers");
+await api.listTransfers(kTaskId, "returns", "opaque-cursor");
 await api.importReturn(kTaskId, { artifact: kArtifact }, "idem-return");
 await api.getReturn(kTaskId, "return-20261126-001");
 
@@ -308,13 +310,17 @@ check(jsIssueBody.expected_state_version === 3 &&
   "签发正文含状态版本、执行单与 transfer_id");
 check(calls[1][0].endsWith(`/v1/collection-tasks/${kTaskId}/handovers/${kTransfer}`), "交接回读路径");
 check(calls[1][1].headers["Idempotency-Key"] === undefined, "GET 交接不带幂等键");
-check(calls[2][0].endsWith(`/v1/collection-tasks/${kTaskId}/returns`), "回流登记路径");
-check(calls[2][1].headers["Idempotency-Key"] === "idem-return", "回流登记带幂等键");
-const jsReturnBody = JSON.parse(calls[2][1].body);
+check(calls[2][0].endsWith(`/v1/collection-tasks/${kTaskId}/handovers`), "交接列表路径");
+check(calls[3][0].endsWith(`/v1/collection-tasks/${kTaskId}/returns?cursor=opaque-cursor`), "回执列表路径保留游标");
+check(calls[2][1].headers["Idempotency-Key"] === undefined &&
+      calls[3][1].headers["Idempotency-Key"] === undefined, "GET 列表不带幂等键");
+check(calls[4][0].endsWith(`/v1/collection-tasks/${kTaskId}/returns`), "回流登记路径");
+check(calls[4][1].headers["Idempotency-Key"] === "idem-return", "回流登记带幂等键");
+const jsReturnBody = JSON.parse(calls[4][1].body);
 check(JSON.stringify(jsReturnBody) === JSON.stringify({ artifact: kArtifact }),
   "回流正文只含 artifact，且刻意不带 expected_state_version");
-check(calls[3][0].endsWith(`/v1/collection-tasks/${kTaskId}/returns/return-20261126-001`), "回执回读路径");
-check(calls.length === 4, "只发出上述 4 个请求");
+check(calls[5][0].endsWith(`/v1/collection-tasks/${kTaskId}/returns/return-20261126-001`), "回执回读路径");
+check(calls.length === 6, "仅发出交接、两个列表与回流读写共 6 个请求");
 
 await assert.rejects(api.issueHandover(kTaskId,
   { expected_state_version: 0, execution_order_id: kOrderId, transfer_id: kTransfer }, "k"), TypeError);
@@ -325,7 +331,7 @@ await assert.rejects(api.issueHandover(kTaskId,
 await assert.rejects(api.getHandover(kTaskId, "bad/id"), TypeError);
 await assert.rejects(api.getReturn("bad-task", "return-1"), TypeError);
 await assert.rejects(api.importReturn("bad-task", { artifact: kArtifact }, "k"), TypeError);
-check(calls.length === 4, "非法交接/回流调用在本地被拒，不发请求");
+check(calls.length === 6, "非法交接/回流调用在本地被拒，不发请求");
 check(isCollectionTaskId(kTaskId), "任务身份仍按 32 位小写十六进制校验");
 
 console.log("能力闸门：交接独立于主能力");

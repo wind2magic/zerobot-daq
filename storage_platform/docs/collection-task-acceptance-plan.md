@@ -37,7 +37,7 @@
      --state-dir capture-state --token-file "$UPLOAD_TOKEN_FILE" --json > published-return.json
    ```
 
-4. 用有项目写权限的用户登录，回到同一任务，将 `published-return.json` 的 JSON 粘贴到「登记返回包」，一次提交全批；程序会话也可提交 `{"artifact": ...}` 到 `POST /v1/collection-tasks/{id}/returns`。上传凭据不能代替该用户会话。保存回执和返回 `transfer_id`，用回执内的逐项状态检查缺证、冲突及迟到；不要把“已接收”当作 QC 或审核通过。
+4. 用有项目写权限的用户登录，回到同一任务。在「登记返回包」浏览已发布版本并选择本次返回包，也可粘贴 `published-return.json` 中的固定引用。程序会话可提交 `{"artifact": ...}` 到 `POST /v1/collection-tasks/{id}/returns`。登记后在「检索回执」浏览已登记回执，按逐项状态检查缺证、冲突和迟到。接收结论、QC 和审核各自独立记录。
 5. 已交付的原始数据沿用现有转换、QC 与人工审核流程。派生证据到齐后，为同一尝试补登固定入口并重新核验；只在有效合格数达标且执行单已人工处置后结项。
 
 如果联网发布中断，用同一个便携目录和 `--state-dir` 重试。工具按目标服务、项目和回流 ID 加锁，并对原清单的实际字节摘要做比对；同 ID 的内容不能改后重传。遇到建包结果未知且超出恢复窗口，先由管理员核对是否已发布，不换 ID 盲目重试。

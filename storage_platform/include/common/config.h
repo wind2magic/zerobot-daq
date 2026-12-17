@@ -120,6 +120,15 @@ struct Config {
     // 后台带宽限速（§6/§9）：修复与迁移复制的字节/秒上限；0 表示不限速。
     uint64_t m_u64RepairBandwidthBytesPerSec = 0;
     /**
+     * PLACEMENT_BANDWIDTH_BUDGET_BYTES_PER_SEC：自动 Placement 的总预算。
+     *
+     * - 0（默认）= 自动放置关闭；手动迁移与既有 REPAIR_BANDWIDTH 行为完全不变。
+     * - 开启后生效带宽 = floor(预算 * 30 / 100)，且仅当 REPAIR_BANDWIDTH_BYTES_PER_SEC > 0
+     *   时再与修复上限取较小值；修复上限为 0 表示不额外限速（不是更严格的 cap）。
+     * - 自动放置复用既有迁移/退休 worker，但使用独立的限速器；手动迁移继续使用修复限速器。
+     */
+    uint64_t m_u64PlacementBandwidthBudgetBytesPerSec = 0;
+    /**
      * SCRUB_BANDWIDTH_BYTES_PER_SEC：周期巡检 scrub 的读取限速。
      *
      * - 与修复带宽相互独立；默认 16 MiB/s，范围 1–2^50。

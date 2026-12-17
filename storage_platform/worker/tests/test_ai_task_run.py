@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,7 @@ from sp_worker import ai_responses_protocol as protocol
 from sp_worker import ai_responses_transport as transport
 from sp_worker import ai_task_plan as task_plan
 from sp_worker import ai_task_run as task_run
+from sp_worker import ai_task_window as task_window
 from sp_worker import ai_window_executor as executor
 from sp_worker import ai_window_media as media
 from sp_worker import ai_worker_port as worker_port
@@ -540,6 +542,7 @@ def _annotation_model(result: media.MaterializeResult,
             "evidence_ids": [result.frames[0].evidence_id],
             "rationale": "合成候选。",
             "confidence": 0.8,
+            "note": "机械臂接近并抓取目标物体。",
         }],
         "limitations": [],
     }
@@ -659,9 +662,11 @@ def test_annotation_one_shot_real_media_and_exact_result(
     seen: Dict[str, Any] = {}
     real_materialize_request = task_run._materialize_request
 
-    def _capture(plan_arg, bundle_arg, workspace_arg, *, production=False):
+    def _capture(plan_arg, bundle_arg, workspace_arg, *, production=False,
+                 **kwargs):
         request = real_materialize_request(
-            plan_arg, bundle_arg, workspace_arg, production=production)
+            plan_arg, bundle_arg, workspace_arg, production=production,
+            **kwargs)
         seen["request"] = request
         return request
 
@@ -690,7 +695,8 @@ def test_annotation_one_shot_real_media_and_exact_result(
     assert seen["request"].sample_period_us == 500_000
     assert seen["request"].max_image_edge == 480
     assert seen["request"].jpeg_quality == 84
-    assert seen["request"].max_output_frames == 10
+    assert seen["request"].max_output_frames == \
+        task_run.k_annotation_max_output_frames
     assert seen["request"].window_end_us == plan.end_us
     assert task_run._profile(plan).max_payload_bytes == 2 * 1024 * 1024
     assert len(fake.calls) == 1
@@ -722,8 +728,422 @@ def test_pilot_sample_grid_excludes_5s_boundary_frame() -> None:
     assert 5_000_000 not in selected
 
 
+def test_annotation_full_episode_uses_64_frame_budget() -> None:
+    """15.949s 整集在 500ms 栅格上恰好 32 个样本，且不超过标注 64 帧预算。"""
+    n_end_us = 15_949_000
+    n_period_us = task_run._annotation_sample_period_us(n_end_us)
+    assert n_period_us == task_run.k_sample_period_us == 500_000
+    assert task_run.k_annotation_max_output_frames == 64
+    assert task_run.k_store_frame_guard == 64
+
+    times = [n * 100_000 for n in range(0, 161)]
+    indices = media._sample_frame_indices(
+        times, 0, n_end_us, n_period_us,
+        task_run.k_annotation_max_output_frames)
+    selected = [times[index] for index in indices]
+    assert len(selected) == 32
+    assert selected == [n * 500_000 for n in range(32)]
+
+
+def test_annotation_15_949_real_media_produces_32_frames(
+        extended_env) -> None:
+    """真实 16s 预览上，15.949s 标注窗口物料化恰好 32 帧并通过校验。"""
+    path_root, entries = extended_env
+    n_end_us = 15_949_000
+    plan = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha=entries[0].sha256,
+        camera_sha=entries[1].sha256, start_us=0, end_us=n_end_us,
+        max_output_tokens=4096)
+    task_run.validate_production_plan(plan)
+    bundle = _preview_bundle(path_root, plan, entries)
+
+    result = task_run._materialize(plan, bundle, path_root)
+    assert len(result.frames) == 32
+    assert sorted(frame.source_time_us for frame in result.frames) == [
+        n * task_run.k_sample_period_us for n in range(32)]
+    assert all(0 <= frame.source_time_us < n_end_us
+               for frame in result.frames)
+    built = task_window.build_task_window(plan, result)
+    assert built.prepared.window_end_us == n_end_us
+
+
+def test_annotation_60s_window_caps_samples_by_increasing_period() -> None:
+    """60s 窗口必须增大采样周期，样本数仍 <=64；超过 60s 被拒绝。"""
+    n_period_us = task_run._annotation_sample_period_us(60_000_000)
+    assert n_period_us > task_run.k_sample_period_us
+    assert n_period_us == 937_500
+    times = [n * 100_000 for n in range(0, 601)]
+    indices = media._sample_frame_indices(
+        times, 0, 60_000_000, n_period_us,
+        task_run.k_annotation_max_output_frames)
+    assert len(indices) <= 64
+
+    plan_60s = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha="a" * 64,
+        camera_sha="b" * 64, start_us=0, end_us=60_000_000,
+        max_output_tokens=4096)
+    task_run.validate_production_plan(plan_60s)
+
+    plan_over = dataclasses.replace(
+        plan_60s, end_us=plan_60s.start_us + 60_000_001)
+    with pytest.raises(task_run.AiTaskRunError) as exc:
+        task_run.validate_production_plan(plan_over)
+    assert exc.value.code == task_run.k_err_window
+
+
+def _fake_materialize_result(
+    plan: task_plan.ExecutionPlan,
+    times: List[int],
+    *,
+    jpeg_size: int,
+) -> media.MaterializeResult:
+    """合成一个形状合法的物料化结果；只用于体积回退/尾部测试。"""
+    v_rows = []
+    for n_time_us in times:
+        jpeg = b"\xff\xd8" + b"\x00" * jpeg_size
+        sha = _sha256(jpeg)
+        evidence_id = _sha256(
+            f"{plan.task_id}|{plan.window_id}|{n_time_us}|{sha}"
+            .encode("utf-8"))[:32]
+        frame = media.MediaFrame(
+            evidence_id=evidence_id,
+            camera_key=plan.camera.camera_key,
+            source_frame_index=0,
+            source_time_us=n_time_us,
+            media_pts_us=n_time_us,
+            jpeg_bytes=jpeg,
+            jpeg_sha256=sha,
+            width=224,
+            height=168,
+        )
+        evidence = {
+            "evidence_id": evidence_id,
+            "modality": "frame",
+            "time_us": n_time_us,
+            "locator": (f"camera={plan.camera.camera_key};frame=0;"
+                        f"time_us={n_time_us};pts_us={n_time_us}"),
+        }
+        part = prompts.EvidencePart(
+            evidence_id=evidence_id,
+            modality="frame",
+            content=protocol.InputImage(jpeg),
+        )
+        v_rows.append((frame, evidence, part))
+    v_rows.sort(key=lambda row: row[0].evidence_id)
+    return media.MaterializeResult(
+        episode_index=int(plan.episode_id),
+        camera_key=plan.camera.camera_key,
+        window_start_us=plan.start_us,
+        window_end_us=plan.end_us,
+        episode_duration_us=plan.end_us,
+        frames=tuple(row[0] for row in v_rows),
+        evidence=tuple(row[1] for row in v_rows),
+        evidence_parts=tuple(row[2] for row in v_rows),
+        gaps=(),
+        extractor_version=media.k_extractor_version,
+        codec_versions={},
+        total_jpeg_bytes=sum(len(row[0].jpeg_bytes) for row in v_rows),
+    )
+
+
+def _grid_times(plan: task_plan.ExecutionPlan, n_period_us: int) -> List[int]:
+    v_out: List[int] = []
+    n_time_us = plan.start_us
+    while n_time_us < plan.end_us:
+        v_out.append(n_time_us)
+        n_time_us += n_period_us
+    return v_out
+
+
+class _FakeAnnotationMaterializer:
+    """记录采样/编码参数，并按设置返回不同体积的合成帧。"""
+
+    def __init__(self, fn_size) -> None:
+        self.calls: List[Dict[str, Any]] = []
+        self.fn_size = fn_size
+
+    def __call__(self, plan, bundle, workspace, *, production=False,
+                 sample_period_us=None, max_image_edge=None,
+                 jpeg_quality=None):
+        n_period_us = (sample_period_us
+                       if sample_period_us is not None
+                       else task_run.k_sample_period_us)
+        self.calls.append({
+            "sample_period_us": n_period_us,
+            "max_image_edge": max_image_edge,
+            "jpeg_quality": jpeg_quality,
+        })
+        return _fake_materialize_result(
+            plan, _grid_times(plan, n_period_us),
+            jpeg_size=int(self.fn_size(max_image_edge, jpeg_quality)))
+
+
+def test_annotation_request_fallback_preserves_sample_times(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """超 2 MiB 时先缩图/降质，采样周期与采样时间完全不变。"""
+    plan = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha="a" * 64,
+        camera_sha="b" * 64, start_us=0, end_us=15_949_000,
+        max_output_tokens=4096, protocol_name="responses",
+        output_mode="json_schema")
+    profile = task_run._profile(plan)
+    expected_times = sorted(
+        _grid_times(plan, task_run.k_sample_period_us))
+
+    def _size(n_edge, n_quality):
+        if n_edge == 480 and n_quality == 84:
+            return 60_000
+        return 10_000
+
+    fake = _FakeAnnotationMaterializer(_size)
+    monkeypatch.setattr(task_run, "_materialize_isolated", fake)
+
+    result, built, b_request = \
+        task_run._materialize_annotation_with_fallback(
+            plan, None, Path("/tmp/opencode"), profile, n_tail_us=0)
+
+    assert len(fake.calls) >= 2
+    assert fake.calls[0]["max_image_edge"] == 480
+    assert fake.calls[0]["jpeg_quality"] == 84
+    # 采样时间由回退前的基础周期决定，缩图/降质阶段绝不改变周期。
+    assert all(call["sample_period_us"] == task_run.k_sample_period_us
+               for call in fake.calls)
+    assert sorted(frame.source_time_us for frame in result.frames) == \
+        expected_times
+    assert fake.calls[-1]["max_image_edge"] != 480
+    assert len(b_request) <= task_run.k_max_request_bytes
+    assert built.prepared.window_start_us == plan.start_us
+    assert built.prepared.window_end_us == plan.end_us
+
+
+def _request_log_lines(str_stdout: str) -> List[str]:
+    return [line for line in str_stdout.splitlines()
+            if line.startswith("ai: ")]
+
+
+def _request_log_fields(str_line: str) -> Dict[str, str]:
+    assert str_line.startswith("ai: ")
+    map_out: Dict[str, str] = {}
+    for str_part in str_line.split()[1:]:
+        str_key, str_value = str_part.split("=", 1)
+        map_out[str_key] = str_value
+    return map_out
+
+
+def _run_fake_annotation_with_log(
+    real_env, monkeypatch: pytest.MonkeyPatch, tmp_path,
+    *,
+    fn_size,
+    accepted_jpeg_size: int,
+):
+    """用合成物料化结果跑一次真实 run_task_once 并返回日志上下文。"""
+    path_root, entries = real_env
+    plan = _plan(task_kind=task_plan.k_task_annotation,
+                 index_sha=entries[0].sha256, camera_sha=entries[1].sha256)
+    bundle = _preview_bundle(path_root, plan, entries)
+    fake_materialize = _FakeAnnotationMaterializer(fn_size)
+    monkeypatch.setattr(
+        task_run, "_materialize_isolated", fake_materialize)
+    accepted = _fake_materialize_result(
+        plan, _grid_times(plan, task_run.k_sample_period_us),
+        jpeg_size=accepted_jpeg_size)
+    js_model = _annotation_model(accepted, plan)
+    fake, _key_calls = _install_pinned_transport(
+        monkeypatch, _wire_from_model(js_model))
+    adapter = _FakeAdapter([
+        worker_port.PlatformHttpResponse(200, _begin_body()),
+        worker_port.PlatformHttpResponse(200, _result_body()),
+    ])
+    port = worker_port.AiWorkerPort(_scope(), adapter)
+    outcome = _run(plan, _claim(), bundle, port, _pinned_send(tmp_path),
+                   workspace=path_root)
+    return outcome, fake, fake_materialize, plan, adapter
+
+
+def test_annotation_request_log_success_emits_one_finalized_line(
+        real_env, monkeypatch: pytest.MonkeyPatch, tmp_path,
+        capsys) -> None:
+    """成功且无回退：恰一行 finalized，字节数等于实际发送请求长度。"""
+    outcome, fake, fake_materialize, _plan_seen, _adapter = \
+        _run_fake_annotation_with_log(
+            real_env, monkeypatch, tmp_path,
+            fn_size=lambda _edge, _quality: 10_000,
+            accepted_jpeg_size=10_000)
+    assert outcome.success is True
+    assert len(fake.calls) == 1
+    assert len(fake_materialize.calls) == 1
+
+    v_lines = _request_log_lines(capsys.readouterr().out)
+    assert len(v_lines) == 1
+    js_fields = _request_log_fields(v_lines[0])
+    assert set(js_fields) == {"request_bytes", "fallback_level"}
+    assert int(js_fields["request_bytes"]) == \
+        len(fake.calls[0]["request_body"])
+    assert int(js_fields["fallback_level"]) == 0
+
+
+def test_annotation_request_log_fallback_steps_and_level(
+        real_env, monkeypatch: pytest.MonkeyPatch, tmp_path,
+        capsys) -> None:
+    """一次回退：按顺序记录 image_size/jpeg_quality，finalized level=步数。"""
+    outcome, fake, fake_materialize, _plan_seen, _adapter = \
+        _run_fake_annotation_with_log(
+            real_env, monkeypatch, tmp_path,
+            fn_size=lambda edge, quality: (
+                3_000_000 if (edge, quality) == (480, 84) else 10_000),
+            accepted_jpeg_size=10_000)
+    assert outcome.success is True
+    assert len(fake.calls) == 1
+
+    v_lines = _request_log_lines(capsys.readouterr().out)
+    v_steps = [line for line in v_lines if "fallback_step=" in line]
+    v_final = [line for line in v_lines if "fallback_level=" in line]
+    assert len(v_final) == 1
+    assert [_request_log_fields(line)["fallback_step"]
+            for line in v_steps] == ["image_size", "jpeg_quality"]
+    for line in v_steps:
+        assert int(_request_log_fields(line)["request_bytes"]) > \
+            task_run.k_max_request_bytes
+    js_final = _request_log_fields(v_final[0])
+    assert int(js_final["request_bytes"]) == \
+        len(fake.calls[0]["request_body"])
+    assert int(js_final["fallback_level"]) == len(v_steps) == 2
+
+
+def test_annotation_request_log_is_value_free(
+        real_env, monkeypatch: pytest.MonkeyPatch, tmp_path,
+        capsys) -> None:
+    """日志只含非秘密整数与冻结 token，不含 prompt/帧/摘要/token/lease。"""
+    outcome, _fake, _mat, plan, _adapter = \
+        _run_fake_annotation_with_log(
+            real_env, monkeypatch, tmp_path,
+            fn_size=lambda edge, quality: (
+                3_000_000 if (edge, quality) == (480, 84) else 10_000),
+            accepted_jpeg_size=10_000)
+    assert outcome.success is True
+    str_out = capsys.readouterr().out
+    v_lines = _request_log_lines(str_out)
+    assert v_lines
+    for str_line in v_lines:
+        assert re.fullmatch(
+            r"ai: request_bytes=\d+ "
+            r"(fallback_level=\d+|"
+            r"fallback_step=(image_size|jpeg_quality|sample_period|resample))",
+            str_line), str_line
+    for str_secret in (
+            k_lease_token,
+            plan.workspace_raw_digest,
+            k_call_key,
+            "sk-test-fake",
+            "pick",
+            "data:image",
+            "/9j/",
+    ):
+        assert str_secret not in str_out
+    assert re.search(r"[0-9a-f]{64}", str_out) is None
+
+
+def test_annotation_request_fallback_fails_before_begin_call(
+        real_env, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """编码阶梯与采样阶梯都放不进 2 MiB 时，在 begin-call 前稳定失败。"""
+    path_root, entries = real_env
+    plan = _plan(task_kind=task_plan.k_task_annotation,
+                 index_sha=entries[0].sha256, camera_sha=entries[1].sha256)
+    bundle = _preview_bundle(path_root, plan, entries)
+    fake_materialize = _FakeAnnotationMaterializer(
+        lambda _edge, _quality: 3_000_000)
+    monkeypatch.setattr(task_run, "_materialize_isolated", fake_materialize)
+    monkeypatch.setattr(
+        task_run, "_annotation_materialize_settings", lambda: ((480, 84),))
+    monkeypatch.setattr(
+        task_run, "_annotation_sample_period_ladder", lambda base: (base,))
+
+    v_lengths: List[int] = []
+    fn_real_build = task_run._build_request_for_capacity
+
+    def _capture_build(profile, prepared):
+        b_request = fn_real_build(profile, prepared)
+        v_lengths.append(len(b_request))
+        return b_request
+
+    monkeypatch.setattr(
+        task_run, "_build_request_for_capacity", _capture_build)
+
+    adapter = _FakeAdapter([])
+    port = worker_port.AiWorkerPort(_scope(), adapter)
+    send = _RecordSend()
+    outcome = _run(plan, _claim(), bundle, port, send, workspace=path_root)
+
+    assert outcome.success is False
+    assert outcome.code == task_run.k_err_capacity
+    assert outcome.outcome.possibly_sent is False
+    assert adapter.calls == [], "未发送请求前不得 begin-call"
+    assert send.calls == [], "仍放不进 2 MiB 时不得发送"
+
+    v_lines = _request_log_lines(capsys.readouterr().out)
+    assert len(v_lines) == 1
+    js_fields = _request_log_fields(v_lines[0])
+    assert set(js_fields) == {"request_bytes", "fallback_level"}
+    assert int(js_fields["request_bytes"]) == v_lengths[-1]
+    assert int(js_fields["request_bytes"]) > task_run.k_max_request_bytes
+    assert int(js_fields["fallback_level"]) == 0
+
+
+def test_annotation_tail_within_bound_is_disclosed_not_padded(
+        extended_env) -> None:
+    """16s 整集末尾 15.667ms 未采样尾部被披露，授权窗口与时间戳不变。"""
+    path_root, entries = extended_env
+    plan = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha=entries[0].sha256,
+        camera_sha=entries[1].sha256, start_us=0, end_us=k_extended_end,
+        max_output_tokens=4096)
+    task_run.validate_production_plan(plan)
+    bundle = _preview_bundle(path_root, plan, entries)
+
+    result = task_run._materialize(plan, bundle, path_root)
+    assert len(result.frames) == 32
+    assert result.window_start_us == plan.start_us
+    assert result.window_end_us == plan.end_us
+    assert max(frame.source_time_us for frame in result.frames) < \
+        k_extended_camera_duration
+
+    n_tail_us = task_run._annotation_unevidenced_tail_us(plan, bundle)
+    assert n_tail_us == k_extended_end - k_extended_camera_duration == 15_667
+    built = task_window.build_task_window(
+        plan, result, unevidenced_tail_us=n_tail_us)
+    js_data = json.loads(
+        built.prepared.prompt.user_text.split("\n", 1)[1])
+    assert js_data["unevidenced_tail_us"] == 15_667
+    # 绝不把采样时间填充/延长到未采样尾部。
+    assert all(frame.source_time_us < plan.end_us
+               for frame in result.frames)
+    assert all(frame.source_time_us <= k_extended_camera_duration
+               for frame in result.frames)
+
+
+def test_annotation_tail_larger_than_bound_fails_closed(
+        extended_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """实际尾部超过 min(50ms, 一个观测帧间隔) 时用现有稳定 code 拒绝。"""
+    path_root, entries = extended_env
+    plan = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha=entries[0].sha256,
+        camera_sha=entries[1].sha256, start_us=0, end_us=k_extended_end,
+        max_output_tokens=4096)
+    bundle = _preview_bundle(path_root, plan, entries)
+    assert task_run._annotation_unevidenced_tail_us(plan, bundle) == 15_667
+    assert task_run._annotation_camera_tail_budget_us(plan, bundle) == 50_000
+
+    # 模拟实际 metadata 尾部大于冻结允许值。
+    monkeypatch.setattr(
+        task_run, "_annotation_camera_tail_budget_us",
+        lambda _plan, _bundle: 10_000)
+    with pytest.raises(media.AiWindowMediaError) as exc:
+        task_run._materialize(plan, bundle, path_root)
+    assert exc.value.code == media.k_err_camera_gap
+
+
 def test_qc_one_shot_real_media_sends_only_frozen_events(
-        real_env, monkeypatch, tmp_path) -> None:
+        real_env, monkeypatch, tmp_path, capsys) -> None:
     path_root, entries = real_env
     plan = _plan(task_kind=task_plan.k_task_qc,
                  index_sha=entries[0].sha256, camera_sha=entries[1].sha256)
@@ -754,6 +1174,12 @@ def test_qc_one_shot_real_media_sends_only_frozen_events(
         assert segment.label_name in str_wire
     assert "annotations/episode-7.json" not in str_wire
     assert adapter.calls[1][2]["result"] == js_model
+
+    v_lines = _request_log_lines(capsys.readouterr().out)
+    assert len(v_lines) == 1
+    js_fields = _request_log_fields(v_lines[0])
+    assert int(js_fields["request_bytes"]) == len(body)
+    assert int(js_fields["fallback_level"]) == 0
 
 
 def test_invalid_inputs_never_grant_or_send(
@@ -984,17 +1410,22 @@ def test_production_qc_plan_allows_arbitrary_episode_time_and_three_segments() -
     assert len(plan.qc_segments) == 3
 
 
-def test_production_annotation_keeps_256_output_cap() -> None:
-    plan_256 = _production_plan(
+def test_production_annotation_allows_4096_output_tokens() -> None:
+    plan_4096 = _production_plan(
         task_kind=task_plan.k_task_annotation, index_sha="a" * 64,
-        camera_sha="b" * 64, max_output_tokens=256)
-    task_run.validate_production_plan(plan_256)
+        camera_sha="b" * 64, max_output_tokens=4096)
+    task_run.validate_production_plan(plan_4096)
 
     plan_257 = _production_plan(
         task_kind=task_plan.k_task_annotation, index_sha="a" * 64,
         camera_sha="b" * 64, max_output_tokens=257)
+    task_run.validate_production_plan(plan_257)
+
+    plan_4097 = _production_plan(
+        task_kind=task_plan.k_task_annotation, index_sha="a" * 64,
+        camera_sha="b" * 64, max_output_tokens=4097)
     with pytest.raises(task_run.AiTaskRunError) as exc:
-        task_run.validate_production_plan(plan_257)
+        task_run.validate_production_plan(plan_4097)
     assert exc.value.code == task_run.k_err_plan
 
 

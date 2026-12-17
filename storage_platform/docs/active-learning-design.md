@@ -20,6 +20,8 @@
 [模型部署设计](model-deployment-design.md)、[HTTP API](api.md)、
 [标注数据契约](annotation-data-contract.md)与[标注、质检与固定训练交付](annotation-quality-delivery-workflow.md)。
 
+利用实际训练消费与逐案例评估生成待确认复采请求的新增能力见[从训练反馈生成定向复采请求](active-learning-recollection-design.md)。
+
 ## 1. 目标、已确认选择与职责
 
 首版将主动学习定义为**消费验证反馈，规划下一轮数据投入**：

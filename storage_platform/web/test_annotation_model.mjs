@@ -41,7 +41,8 @@ const mod = await import(pathToFileURL(strModulePath).href);
 const {
   assignTracks, clamp, cloneEvents, formatTick, formatTickAt, formatUs, hitTest,
   kMaxEvents, makeIntervalEvent, makePointEvent, moveEventTo, nearestFrameIndex, nearestFrameUs,
-  nudgeEventEdge, noteBytes,
+  nudgeEventEdge, noteBytes, noteExceedsByteLimit, noteValidationError,
+  resolveCreationLabel, createIntervalEvent, createPointEvent,
   resizeEventTo, sortEvents, tickStepUs, trackCount, validateEvents, kMaxNoteBytes,
   kRenewIntervalMs, renewIntervalFor, leaseTtlFor, renewIntervalForTtl,
   resolveReviewKey, reviewFingerprint, validateEpisodeRecord, kMaxFailures,
@@ -104,6 +105,39 @@ check(validateEvents([{ ...okEvents[0], note: "x".repeat(kMaxNoteBytes + 1) }], 
   "备注超字节上限被拒");
 check(noteBytes("中文") === 6, "备注按 UTF-8 字节计数");
 check(validateEvents([{ ...okEvents[0], kind: "span" }], 1000) !== null, "非法 kind 被拒");
+
+// ---- 备注自由文本（caption）：字节上限按 UTF-8 字节而非字符数 ----
+// 服务端按 UTF-8 字节判定 512，CJK/emoji 的字符数远小于字节数，边界必须按字节算。
+check(noteBytes("a".repeat(kMaxNoteBytes)) === kMaxNoteBytes, "ASCII 512 字符 = 512 字节");
+check(noteBytes("😀") === 4, "emoji 按 4 个 UTF-8 字节计数");
+check(noteValidationError(undefined) === null && noteValidationError(null) === null &&
+  noteValidationError("") === null, "备注可缺省（undefined/null/空串合法）");
+check(noteValidationError("a".repeat(kMaxNoteBytes)) === null, "恰好 512 字节通过");
+check(noteValidationError("a".repeat(kMaxNoteBytes + 1)) !== null, "513 字节被拒");
+check(noteExceedsByteLimit("a".repeat(kMaxNoteBytes)) === false &&
+  noteExceedsByteLimit("a".repeat(kMaxNoteBytes + 1)) === true, "字节上限判据边界");
+// 170 个 CJK 字 = 510 字节；再补 2 个 ASCII 恰好 512。
+const strCjk512 = "中".repeat(170) + "ab";
+check(noteBytes(strCjk512) === 512 && noteValidationError(strCjk512) === null,
+  "CJK 恰好 512 字节通过（按字节不是按字符）");
+check(noteValidationError(strCjk512 + "c") !== null, "CJK 补 1 字节 → 513 被拒");
+// 128 个 emoji = 512 字节（JS length 256，但 UTF-8 是 512 字节）。
+const strEmoji512 = "😀".repeat(128);
+check(noteBytes(strEmoji512) === 512 && noteValidationError(strEmoji512) === null,
+  "128 个 emoji 恰好 512 UTF-8 字节通过");
+check(noteValidationError(strEmoji512 + "a") !== null, "emoji 再补 1 字节 → 513 被拒");
+check(validateEvents([{ ...okEvents[0], note: strCjk512 }], 1000) === null,
+  "模型预检接受 512 字节的 CJK 备注");
+check(validateEvents([{ ...okEvents[0], note: strCjk512 + "c" }], 1000) !== null,
+  "模型预检拒绝 513 字节的 CJK 备注");
+check(noteValidationError("第一行\n第二行") === null,
+  "备注接受换行（服务端只校验字符串/字节/UTF-8，AI caption 可含换行）");
+check(noteValidationError("行尾\r\n\t缩进") === null, "备注接受 CR/LF/TAB 控制字符");
+check(noteValidationError("bad\u0000note") === null, "备注接受 NUL 控制字符（服务端口径）");
+check(noteValidationError("\ud800") !== null, "备注拒绝非法 UTF-8（孤立代理项）");
+check(validateEvents([{ ...okEvents[0], note: "第一行\n第二行" }], 1000) === null,
+  "模型预检接受含换行的备注");
+check(noteValidationError("合法 caption 😀") === null, "普通自由文本走 note 字段");
 
 // ---- v2 事件 attrs 预检（方案 §11.1）----
 check(validateEvents([{ ...okEvents[0], attrs: { arm: "left" } }], 1000) === null,
@@ -176,6 +210,61 @@ check(madeDegenerate.start_us < madeDegenerate.end_us, "退化拖拽撑开最小
 const madePoint = makePointEvent(frames, 51000, "d".repeat(32));
 check(madePoint.kind === "point" && madePoint.start_us === madePoint.end_us,
   "瞬时事件 start==end 且吸附到帧");
+
+// ---- 新建事件标签解析（标签可缺省：片段标签就是事件 note）----
+const kLabelA = { label_id: "1".repeat(32), name: "抓取", color: "#112233", active: true };
+const kLabelB = { label_id: "2".repeat(32), name: "放置", color: "#445566", active: true };
+const kLabelOff = { label_id: "3".repeat(32), name: "旧标签", color: "#778899", active: false };
+{
+  const sole = resolveCreationLabel([kLabelA]);
+  check(sole.kind === "ok" && sole.labelId === kLabelA.label_id,
+    "唯一启用标签：无需显式选择即可解析");
+  const madeSole = createIntervalEvent(frames, 0, 1000, [kLabelA]);
+  check(madeSole.ok === true && madeSole.event.label_id === kLabelA.label_id &&
+    madeSole.event.event_id.length === 32,
+    "唯一启用标签：区间创建不要求显式选择，且 label_id 仍为 32 位十六进制");
+  const madeSolePoint = createPointEvent(frames, 50000, [kLabelA]);
+  check(madeSolePoint.ok === true && madeSolePoint.event.label_id === kLabelA.label_id,
+    "唯一启用标签：瞬时创建不要求显式选择");
+
+  const multiNoChoice = resolveCreationLabel([kLabelA, kLabelB]);
+  check(multiNoChoice.kind === "ok" && multiNoChoice.labelId === undefined,
+    "多个启用标签：未显式选择也允许创建（不猜标签）");
+  const madeMulti = createIntervalEvent(frames, 0, 1000, [kLabelA, kLabelB]);
+  check(madeMulti.ok === true && madeMulti.event.label_id === undefined &&
+    !Object.prototype.hasOwnProperty.call(madeMulti.event, "label_id"),
+    "多个启用标签：未显式选择创建不带 label_id 的事件（片段标签 = note）");
+  const madeMultiPoint = createPointEvent(frames, 50000, [kLabelA, kLabelB]);
+  check(madeMultiPoint.ok === true && madeMultiPoint.event.label_id === undefined,
+    "多个启用标签：瞬时事件同样可创建且不带 label_id");
+
+  const multiWithChoice = resolveCreationLabel([kLabelA, kLabelB], kLabelB.label_id);
+  check(multiWithChoice.kind === "ok" && multiWithChoice.labelId === kLabelB.label_id,
+    "多个启用标签：显式选择路径仍然可用");
+  const madeChoice = createIntervalEvent(frames, 0, 1000, [kLabelA, kLabelB], kLabelB.label_id);
+  check(madeChoice.ok === true && madeChoice.event.label_id === kLabelB.label_id,
+    "多个启用标签：显式选择的区间事件使用所选标签");
+
+  const noneActive = resolveCreationLabel([kLabelOff]);
+  check(noneActive.kind === "ok" && noneActive.labelId === undefined,
+    "没有启用标签：允许创建，片段标签由 note 承载");
+  const madeNone = createIntervalEvent(frames, 0, 1000, [kLabelOff]);
+  check(madeNone.ok === true && madeNone.event.label_id === undefined,
+    "没有启用标签：创建不带 label_id 的事件");
+  check(resolveCreationLabel([]).kind === "ok", "空标签列表：仍允许创建");
+
+  const badExplicit = resolveCreationLabel([kLabelA, kLabelB], "f".repeat(32));
+  check(badExplicit.kind === "none" && badExplicit.error.includes("未启用"),
+    "显式选择未启用/不存在的标签：拒绝而不静默回退");
+  const badIfActive = resolveCreationLabel([kLabelA, kLabelB], "not-32-hex");
+  check(badIfActive.kind === "none", "显式选择非法 label_id：拒绝（不放宽显式选择）");
+}
+check(validateEvents([{ ...okEvents[0], label_id: undefined }], 1000) === null,
+  "缺少 label_id 的事件通过预检（片段标签由 note 承载）");
+check(validateEvents([{ ...okEvents[0], label_id: "not-32-hex" }], 1000) !== null,
+  "提供 label_id 时仍必须是 32 位十六进制（未放宽）");
+check(validateEvents([{ ...okEvents[0], label_id: "A".repeat(32) }], 1000) !== null,
+  "label_id 必须是小写十六进制");
 
 // ---- 平移与调整（保持整数微秒与吸附）----
 const moved = moveEventTo(frames, { ...made }, 40000, 133333);

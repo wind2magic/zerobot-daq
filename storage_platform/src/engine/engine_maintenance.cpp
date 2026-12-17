@@ -27,6 +27,10 @@
 #include "engine/chunkstore.h"
 #include "engine/command.h"
 #include "engine/engine_internal.h"
+#include "engine/lineage_auth.h"
+#include "engine/lineage_report_adoption.h"
+#include "engine/lineage_report_blob.h"
+#include "engine/lineage_report_retire.h"
 #include "engine/keycodec.h"
 #include "engine/metastate.h"
 #include "engine/placement.h"
@@ -773,6 +777,8 @@ int DistributedEngine::processPendingChunkGcV2(int nLimit) {
         // RPC 两侧与完成命令的 CAS 因此指向同一份不可变任务。
         const std::string strTaskDigest = chunkGcTaskDigest(entry.m_strValue);
         bool bAllConfirmed = true;
+        std::vector<lineage_report_retire::ReplicaRetireOutcome> vOutcomes;
+        vOutcomes.reserve(optTask->m_vReplicaNodes.size());
         for (const std::string &strNode : optTask->m_vReplicaNodes) {
             if (strNode == m_config.m_strNodeId) {
                 // 本地副本与 RPC 接收端走同一个处理函数，判据只有一份。
@@ -782,6 +788,11 @@ int DistributedEngine::processPendingChunkGcV2(int nLimit) {
                 if (!chunkRetireOutcomeIsConfirmed(eLocal)) {
                     bAllConfirmed = false;
                 }
+                lineage_report_retire::ReplicaRetireOutcome localOutcome;
+                localOutcome.m_strReplica = strNode;
+                localOutcome.m_u64Generation = u64Generation;
+                localOutcome.m_eOutcome = eLocal;
+                vOutcomes.push_back(std::move(localOutcome));
                 continue;
             }
             if (m_upRpcTransport == nullptr) {
@@ -794,6 +805,11 @@ int DistributedEngine::processPendingChunkGcV2(int nLimit) {
             std::string strReason;
             const ChunkRetireOutcome ePeer = m_upRpcTransport->retireChunkGeneration(
                 strNode, strChunkId, u64Generation, strTaskDigest, &strReason);
+            lineage_report_retire::ReplicaRetireOutcome peerOutcome;
+            peerOutcome.m_strReplica = strNode;
+            peerOutcome.m_u64Generation = u64Generation;
+            peerOutcome.m_eOutcome = ePeer;
+            vOutcomes.push_back(std::move(peerOutcome));
             if (!chunkRetireOutcomeIsConfirmed(ePeer)) {
                 bAllConfirmed = false;
                 if (strReason == kChunkRetireReasonRpcUnavailable) {
@@ -816,6 +832,62 @@ int DistributedEngine::processPendingChunkGcV2(int nLimit) {
         }
         // 收齐确认才提交完成：完整任务值 CAS。
         // 任务已被别的线程完成时 apply 把“任务不存在”视为幂等成功，不会误清另一代。
+        // 报告 Blob 的 pending 必须先走 atomic owner RETIRED + pending CAS，不能由 generic
+        // ack 先清 pending。
+        bool bReportRetire = false;
+        std::string strProjectId;
+        std::string strBlobId;
+        uint64_t u64OwnerGeneration = 0;
+        try {
+            const std::optional<std::string> optIdentity = m_meta->getGeneric(
+                MetaState::cfMeta(),
+                lineage_report_retire::retireByChunkKey(strChunkId, u64Generation));
+            if (optIdentity.has_value()) {
+                const Json jsIdentity = parseJsonStrict(*optIdentity, "retire identity");
+                strProjectId = jsIdentity.value("project_id", std::string());
+                strBlobId = jsIdentity.value("blob_id", std::string());
+                u64OwnerGeneration =
+                    jsIdentity.value("owner_generation", uint64_t{0});
+                bReportRetire = !strBlobId.empty() && u64OwnerGeneration != 0;
+            }
+        } catch (const std::exception &) {
+            continue;  // 读不到 identity 不猜，保留 pending
+        }
+        if (bReportRetire) {
+            std::optional<std::string> optRetireRaw;
+            std::optional<std::string> optOwnerRaw;
+            try {
+                optRetireRaw = m_meta->getGeneric(
+                    MetaState::cfMeta(), lineage_report_retire::retireKey(strBlobId));
+                optOwnerRaw = m_meta->getGeneric(
+                    MetaState::cfMeta(), lineage_report_ownership::ownerKey(strBlobId));
+            } catch (const std::exception &) {
+                continue;
+            }
+            if (!optRetireRaw.has_value() || !optOwnerRaw.has_value()) {
+                continue;
+            }
+            std::vector<Json> vJsOutcomes;
+            vJsOutcomes.reserve(vOutcomes.size());
+            for (const lineage_report_retire::ReplicaRetireOutcome &outcome : vOutcomes) {
+                vJsOutcomes.push_back({{"replica", outcome.m_strReplica},
+                                       {"generation", outcome.m_u64Generation},
+                                       {"outcome", static_cast<int>(outcome.m_eOutcome)}});
+            }
+            // 内部维护提交：显式 internal principal，项目与命令一致；不经 HTTP
+            // 授权上下文，apply 侧仍按 op 复核 lineage_auth。
+            const auto optComplete = commitLineage(
+                cmd::encodeLineageReportBlobRetireComplete(
+                    strProjectId, strBlobId, strChunkId, u64Generation,
+                    u64OwnerGeneration, *optRetireRaw, *optOwnerRaw, vJsOutcomes),
+                lineage::makeAuth(strProjectId, lineage::kActorInternal, std::string(),
+                                  std::string(), std::string(), 0, 0));
+            if (!commitSucceeded(optComplete)) {
+                continue;  // 保留 pending/owner RETIRING，下一轮重试
+            }
+            ++nCompleted;
+            continue;
+        }
         if (!commitSucceeded(commit(cmd::encodeCompleteChunkGcPending(
                 strChunkId, u64Generation, entry.m_strValue, strTaskDigest)))) {
             continue;  // 提交失败/CAS 不匹配：保留任务，下一轮重试
@@ -1177,6 +1249,29 @@ int DistributedEngine::reclaimOrphans(int nLimit) {
     }
     int nRetried = bChunkGcV2 ? processPendingChunkGcV2(nLimit)
                               : processPendingChunkGc(nLimit);
+    // CV47 bounded post-restart maintenance cursor：Phase A gate 后做 protection-only
+    // legacy adoption；Phase B gate 后扫描 PURGED 候选并尝试一个 exact retire。
+    // 两条都是 fixed-CV47 命令，cursor 与写入在 apply 内同批落盘。
+    {
+        // 全局扫描没有项目域：内部 principal 携带空 project_id，apply 侧只要求
+        // 内部白名单与结构完整。
+        bool bGateOk = true;
+        if (lineage_report_blob::readReportBlobGate(*m_meta, &bGateOk) && bGateOk) {
+            static_cast<void>(commitSucceeded(commitLineage(
+                cmd::encodeLineageReportBlobAdoptScan(
+                    lineage_report_adoption::kAdoptionPageLimit),
+                lineage::makeAuth(std::string(), lineage::kActorInternal, std::string(),
+                                  std::string(), std::string(), 0, 0))));
+        }
+        bool bRetireGateOk = true;
+        if (lineage_report_retire::readReportBlobRetireGate(*m_meta, &bRetireGateOk) &&
+            bRetireGateOk) {
+            static_cast<void>(commitSucceeded(commitLineage(
+                cmd::encodeLineageReportBlobRetireScan(16, epochMsNow()),
+                lineage::makeAuth(std::string(), lineage::kActorInternal, std::string(),
+                                  std::string(), std::string(), 0, 0))));
+        }
+    }
     // GC 兜底的引用集合来自统一枚举，读不到或解不开时放弃本轮孤儿回收。
     // 不完整集合当成“没有引用”会删掉仍被引用的块。
     std::set<std::string> setReferenced;
@@ -2140,6 +2235,8 @@ size_t DistributedEngine::scrubLocalChunks(size_t nMax) {
 // 维护主循环连同 GC 与快照检查一起拖住。
 // - 单节点（无 RPC 或无 ChunkStore）直接返回 0。
 int DistributedEngine::repairMissingReplicas(int nLimit) {
+    // 自动 Placement 先推进规划/启动；随后复用同一迁移 worker。budget=0 时是常数级早退。
+    advanceAutoPlacement();
     advancePlacementMigration(std::min(nLimit, 32));
     // 每个节点发现自己的缺失副本，向 Leader 领取持久化任务后执行可续传传输。
     // 目标副本以 ChunkRecord 为准，不能以尚未切换的 Placement 推导迁移中归属。

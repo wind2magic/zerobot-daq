@@ -133,7 +133,7 @@
                   "maxItems": 128,
                   "uniqueItems": true
                 },
-                "rationale": {
+                "note": {"type": "string", "minLength": 1, "maxLength": 512}, "rationale": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -165,7 +165,7 @@
                 "end_us",
                 "attrs",
                 "evidence_ids",
-                "rationale",
+                "note", "rationale",
                 "confidence"
               ],
               "additionalProperties": false

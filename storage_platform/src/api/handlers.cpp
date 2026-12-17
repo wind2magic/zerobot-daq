@@ -227,6 +227,14 @@ Router ApiService::buildRouter() {
                 BodyMode::kBuffered, 0, "POST /v1/admin/projects/{id}/ai-qc-activation/disable",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kAdminSession, "admin"});
+    router.add({"GET", "/v1/admin/projects/{id}/qc-worker-readiness", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/admin/projects/{id}/qc-worker-readiness",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession});
+    router.add({"PUT", "/v1/admin/projects/{id}/qc-worker-readiness", {}, true, true,
+                BodyMode::kBuffered, 0, "PUT /v1/admin/projects/{id}/qc-worker-readiness",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
     // 标注工作区换绑不可变 VFR 预览 v2（仅管理端）：与 PUT ai-qc-activation 同一
     // 管理会话语义——只接受有效管理员用户会话、不要求当前项目；Cookie 写请求过 CSRF。
     // 正文是封闭字段集，旧绑定（版本 + 索引 blob）作为 CAS 条件，因此不另设
@@ -280,6 +288,10 @@ Router ApiService::buildRouter() {
                 "GET /v1/active-learning/inventories",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kSession, "data.read"});
+    router.add({"POST", "/v1/active-learning/recollection-preview", {}, true, false,
+                BodyMode::kBuffered, 0, "POST /v1/active-learning/recollection-preview",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "data.manage"});
     router.add({"POST", "/v1/active-learning/plans", {}, true, true, BodyMode::kBuffered, 0,
                 "POST /v1/active-learning/plans",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
@@ -413,6 +425,12 @@ Router ApiService::buildRouter() {
                 true, BodyMode::kBuffered, 0,
                 "POST /v1/collection-tasks/{id}/revisions/{revision}/discard",
                 fnCollection, AuthMode::kSession, "data.manage"});
+    router.add({"GET", "/v1/collection-tasks/{id}/handovers", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/collection-tasks/{id}/handovers",
+                fnCollection, AuthMode::kSession, "data.read"});
+    router.add({"GET", "/v1/collection-tasks/{id}/returns", {}, true, false,
+                BodyMode::kNone, 0, "GET /v1/collection-tasks/{id}/returns",
+                fnCollection, AuthMode::kSession, "data.read"});
     router.add({"GET", "/v1/collection-tasks/{id}/handovers/{transfer_id}", {}, true, false,
                 BodyMode::kNone, 0, "GET /v1/collection-tasks/{id}/handovers/{transfer_id}",
                 fnCollection, AuthMode::kSession, "data.read"});
@@ -520,6 +538,19 @@ Router ApiService::buildRouter() {
                 "POST /v1/admin/features/lineage",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kAdminSession, "admin"});
+    // CV47 Phase A：固定 report Blob gate 激活；管理员会话 + Idempotency-Key，最终 CAS/
+    // 幂等/审计在 apply 内完成。没有通用功能名或 forward 字段。
+    router.add({"POST", "/v1/admin/lineage/report-blob-gate/enable", {}, true, false,
+                BodyMode::kBuffered, 0, "POST /v1/admin/lineage/report-blob-gate/enable",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
+    // CV47 Phase B：独立 report Blob retire gate；同 AdminSession/CSRF/Idempotency-Key，
+    // 最终 gate/CAS/幂等/审计在 apply 内完成。固定路径，不接受通用功能名/forward。
+    router.add({"POST", "/v1/admin/lineage/report-blob-retire-gate/enable", {}, true, false,
+                BodyMode::kBuffered, 0,
+                "POST /v1/admin/lineage/report-blob-retire-gate/enable",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kAdminSession, "admin"});
     router.add({"POST", "/v1/admin/lineage/rebuilds", {}, true, false, BodyMode::kBuffered, 0,
                 "POST /v1/admin/lineage/rebuilds",
                 [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
@@ -571,6 +602,11 @@ Router ApiService::buildRouter() {
     router.add({"GET", "/v1/quality/capability", {}, true, false, BodyMode::kNone, 0,
                 "GET /v1/quality/capability", [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kSession});
+    router.add({"POST", "/v1/quality/worker-heartbeat", {}, true, true,
+                BodyMode::kBuffered, kQcWorkerHeartbeatMaxBodyBytes,
+                "POST /v1/quality/worker-heartbeat",
+                [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
+                AuthMode::kSession, "engine", true});
     router.add({"GET", "/v1/quality/episodes", {}, true, false, BodyMode::kNone, 0,
                 "GET /v1/quality/episodes", [this](RequestContext &ctxRequest) { handleBusiness(ctxRequest); },
                 AuthMode::kSession});
@@ -859,9 +895,15 @@ void ApiService::handleMetrics(RequestContext &ctxRequest) {
         const int64_t i64Now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t i64Age = m_i64TemporarySampleMs == 0 ? -1 : std::max<int64_t>(0, i64Now - m_i64TemporarySampleMs);
-        const bool bFresh = i64Age >= 0 && i64Age <= static_cast<int64_t>(m_config.m_nMetricsRefreshSeconds) * 3000;
+        const bool bFresh = metricsSampleFresh(i64Now, m_i64TemporarySampleMs,
+                                               m_config.m_nMetricsRefreshSeconds);
         Metrics::instance().setGaugeDouble("sp_disk_available_ratio",
             bFresh ? m_dDiskAvailableRatio : std::numeric_limits<double>::quiet_NaN());
+        // 主机 CPU busy 比例：与临时指标同一新鲜度口径；未知/过期时渲染 NaN，绝不报 0。
+        const bool bCpuFresh = metricsSampleFresh(i64Now, m_i64HostCpuSampleMs,
+                                                  m_config.m_nMetricsRefreshSeconds);
+        Metrics::instance().setGaugeDouble("sp_host_cpu_busy_ratio",
+            bCpuFresh ? m_dHostCpuBusyRatio : std::numeric_limits<double>::quiet_NaN());
         if (bFresh && m_optTemporaryBytes.has_value()) {
             Metrics::instance().setGauge("sp_tmp_bytes", static_cast<int64_t>(*m_optTemporaryBytes));
         } else {

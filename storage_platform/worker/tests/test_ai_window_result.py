@@ -30,6 +30,7 @@ k_window_id = "77777777777777777777777777777777"
 k_label_id = "99999999999999999999999999999999"
 k_evidence_id = "88888888888888888888888888888888"
 k_window_end_us = 10_000_000
+k_note = "机械臂接近并抓取目标物体，随后抬升。"
 
 
 def _fixture_json(str_name: str) -> dict:
@@ -38,8 +39,11 @@ def _fixture_json(str_name: str) -> dict:
 
 
 def _annotation_result() -> dict:
-    """返回一份可修改的合法标注结果。"""
-    return copy.deepcopy(_fixture_json("model-annotation.json"))
+    """返回一份可修改的合法标注结果；每个 suggestion 带自由文本 note。"""
+    js_result = copy.deepcopy(_fixture_json("model-annotation.json"))
+    for js_item in js_result["items"]:
+        js_item["note"] = k_note
+    return js_result
 
 
 def _qc_result() -> dict:
@@ -115,12 +119,17 @@ def _parse_fixture(str_name: str) -> dict:
 def test_annotation_fixture_through_codec_validates_and_does_not_mutate():
     """官方标注响应经 codec 后通过，且输入对象不被修改。"""
     js_result = _parse_fixture("responses-annotation-json_schema-response.json")
+    js_expected = _fixture_json("model-annotation.json")
+    for js_item in js_result["items"]:
+        js_item["note"] = k_note
+    for js_item in js_expected["items"]:
+        js_item["note"] = k_note
     js_before = copy.deepcopy(js_result)
 
     js_validated = win.validate_window_result(
         js_result, **_annotation_kwargs())
 
-    assert js_validated == _fixture_json("model-annotation.json")
+    assert js_validated == js_expected
     assert type(js_validated) is dict
     assert js_result == js_before
 
@@ -367,6 +376,138 @@ def test_rationale_null_or_bounded_string():
         win.k_err_invalid_result
 
 
+def test_annotation_note_is_carried_through_unchanged():
+    """合法 note 原样保留在校验结果中（不裁剪、不改写）。"""
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = "  接触并夹持目标物体。  "
+    assert _validate_annotation(js_result)["items"][0]["note"] == \
+        "  接触并夹持目标物体。  "
+
+
+def test_annotation_note_accepts_exactly_512_utf8_bytes():
+    """恰好 512 UTF-8 字节的 note 通过。"""
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = "a" * 512
+    assert len(js_result["items"][0]["note"].encode("utf-8")) == 512
+    assert _validate_annotation(js_result)["items"][0]["note"] == "a" * 512
+
+
+def test_annotation_note_multibyte_counts_bytes_not_chars():
+    """多字节字符按 UTF-8 字节计数：512 字节通过，513 字节拒绝。"""
+    str_two_byte = "中" * 170 + "ab"  # 170*3 + 2 = 512 字节
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = str_two_byte
+    assert len(str_two_byte.encode("utf-8")) == 512
+    assert _validate_annotation(js_result)["items"][0]["note"] == str_two_byte
+
+    str_over = "中" * 171  # 513 字节
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = str_over
+    assert _error(_validate_annotation, js_result).code == win.k_err_note
+
+
+@pytest.mark.parametrize("note", [
+    "a" * 513,
+    "",
+    "   ",
+    "\t\n",
+    123,
+    None,
+    ["caption"],
+    True,
+    "\ud800",
+])
+def test_annotation_note_invalid_fails_with_stable_code(note):
+    """非字符串/空/仅空白/无效 UTF-8/超长 note 都以稳定 code 拒绝。"""
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = note
+    assert _error(_validate_annotation, js_result).code == win.k_err_note
+
+
+def test_annotation_note_with_newlines_and_tabs_is_carried_through():
+    """控制字符（换行/回车/制表）与后端一致，不拒绝且原样保留。"""
+    str_note = "第一行：接近。\n第二行：抓取。\r\n\t结束。\x00"
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = str_note
+    assert _validate_annotation(js_result)["items"][0]["note"] == str_note
+
+
+def test_annotation_missing_note_is_rejected():
+    """缺失 note 是错误：本变更要求 AI 必须产出字幕。"""
+    js_result = _annotation_result()
+    js_result["items"][0].pop("note")
+    assert _error(_validate_annotation, js_result).code == win.k_err_note
+
+
+def test_annotation_suggestion_with_only_note_is_accepted():
+    """没有 label_id、只有非空自由文本 note 的建议合法。"""
+    js_result = _annotation_result()
+    js_result["items"][0].pop("label_id")
+    js_result["items"][0]["note"] = "机械臂接近并抓取目标物体。"
+    js_validated = _validate_annotation(js_result)
+    assert "label_id" not in js_validated["items"][0]
+    assert js_validated["items"][0]["note"] == "机械臂接近并抓取目标物体。"
+
+
+def test_annotation_suggestion_label_id_is_optional_allowlist_checked():
+    """带 label_id 的建议仍按 kind 白名单校验；非激活标签继续拒绝。"""
+    js_result = _annotation_result()
+    assert _validate_annotation(js_result)["items"][0]["label_id"] == k_label_id
+
+    js_result = _annotation_result()
+    js_result["items"][0]["label_id"] = "a" * 32
+    assert _error(
+        _validate_annotation, js_result,
+        allowed_labels={"interval": {k_label_id}, "point": set()}
+    ).code == win.k_err_label
+
+
+def test_annotation_suggestion_with_neither_label_nor_note_is_rejected():
+    """既无 label_id 也无 note 的建议以稳定 code 拒绝。"""
+    js_result = _annotation_result()
+    js_result["items"][0].pop("label_id")
+    js_result["items"][0].pop("note")
+    error = _error(_validate_annotation, js_result)
+    assert error.code == win.k_err_note
+    assert error.item_index == 0
+
+
+def test_annotation_suggestion_with_only_note_and_empty_allowlist():
+    """冻结空白名单下，只带 note 的建议通过校验。"""
+    js_result = _annotation_result()
+    js_result["items"][0].pop("label_id")
+    js_result["items"][0]["note"] = "从接近到放置的完整阶段描述。"
+    js_validated = _validate_annotation(
+        js_result, allowed_labels={"interval": set(), "point": set()})
+    assert "label_id" not in js_validated["items"][0]
+
+
+def test_annotation_blank_note_rejected_even_without_label_id():
+    """不带 label_id 时，空白 note 仍按 note 错误拒绝。"""
+    js_result = _annotation_result()
+    js_result["items"][0].pop("label_id")
+    js_result["items"][0]["note"] = "   "
+    assert _error(_validate_annotation, js_result).code == win.k_err_note
+
+
+def test_annotation_note_error_does_not_echo_value():
+    """note 校验错误不回显模型文本。"""
+    js_result = _annotation_result()
+    js_result["items"][0]["note"] = "secret-provider-note" + "x" * 513
+    error = _error(_validate_annotation, js_result)
+    assert error.code == win.k_err_note
+    assert "secret-provider-note" not in str(error)
+
+
+@pytest.mark.parametrize("str_key", ["caption", "note_text", "notes"])
+def test_annotation_unknown_note_like_keys_still_rejected(str_key):
+    """未知键（包括近似 note 的键）仍按闭键拒绝。"""
+    js_result = _annotation_result()
+    js_result["items"][0][str_key] = "x"
+    assert _error(_validate_annotation, js_result).code == \
+        win.k_err_invalid_result
+
+
 # ---------------------------------------------------------------------------
 # 证据
 # ---------------------------------------------------------------------------
@@ -452,6 +593,13 @@ def test_qc_item_closed_keys():
 
     js_result = _qc_result()
     js_result["items"][0].pop("recommendation")
+    assert _error(_validate_qc, js_result).code == win.k_err_invalid_result
+
+
+def test_qc_item_with_note_is_rejected():
+    """QC 结果不得携带标注 note；闭键校验拒绝。"""
+    js_result = _qc_result()
+    js_result["items"][0]["note"] = "不属于 QC 的字幕"
     assert _error(_validate_qc, js_result).code == win.k_err_invalid_result
 
 

@@ -35,6 +35,8 @@ struct HttpRequest {
     const std::string *findHeader(std::string_view vName) const;
     std::string headerOr(std::string_view vName, const std::string &strFallback = "") const;
     bool hasHeader(std::string_view vName) const;
+    /** @brief 同名原始头的出现次数；用于"恰好一个 Authorization"等基数门禁。 */
+    int headerCount(std::string_view vName) const;
     /**
      * @brief 同名请求头的合并值。
      * @return 不存在返回 nullopt，与"存在但为空"区分；存在时按出现顺序用 ", " 连接。

@@ -1119,12 +1119,373 @@ void testTopologyAndResumableRepair(const fs::path &pathRoot) {
     restored.close();
 }
 
+void testAutoPlacementApply(const fs::path &pathRoot) {
+    using namespace sp::engine;
+    const auto fnApply = [](DistributedEngine &engine, const sp::Json &js,
+                            uint64_t u64Index = 0) {
+        const std::string strCommand = sp::dumpJson(cmd::withCommandVersion(js));
+        const std::string strResult = u64Index == 0
+                                          ? applyCommandForTest(engine, strCommand)
+                                          : applyCommandForTest(engine, strCommand, u64Index);
+        return sp::parseJsonStrict(strResult, "auto placement apply");
+    };
+    const auto fnBegin = []() {
+        return sp::Json{{"op", cmd::kPlacementAutoBegin},
+                        {"expected_epoch", 0ULL},
+                        {"conf_index", 0ULL},
+                        {"plan_seq", 1ULL},
+                        {"leader_term", 1ULL},
+                        {"leader_epoch", 1ULL},
+                        {"attempt_id", "auto-0-1-deadbeef"},
+                        {"nodes", {"src-1", "src-2", "src-3"}},
+                        {"target_nodes", {"node-1", "node-2", "node-3"}},
+                        {"sample_digest", std::string(64, 'd')},
+                        {"budget_bytes_per_sec", 1000ULL},
+                        {"effective_bandwidth_bytes_per_sec", 300ULL}};
+    };
+
+    // ---- begin -> PLANNING，手动 begin / 成员变更 / 块登记全部被暂停 ----
+    fs::remove_all(pathRoot / "auto-placement-apply");
+    sp::Config config = makeEngineConfig(pathRoot / "auto-placement-apply");
+    config.m_strNodeId = "node-1";
+    config.m_vClusterNodes = {"node-1"};
+    DistributedEngine engine(config);
+    check(engine.start(), "自动放置：引擎启动");
+    waitEngineLeader(engine, "自动放置");
+
+    const std::string strBegin = sp::dumpJson(cmd::withCommandVersion(fnBegin()));
+    const auto jsBegin = sp::parseJsonStrict(
+        applyCommandForTest(engine, strBegin, 1000), "auto begin");
+    check(jsBegin.value("ok", false), "自动放置：begin 提交成功");
+    const sp::Json jsPlanning = jsBegin.at("response");
+    check(jsPlanning.value("state", "") == "PLANNING", "自动放置：begin 进入 PLANNING");
+    check(jsPlanning.value("epoch", ~0ULL) == 0ULL, "自动放置：begin 不推进 epoch");
+    check(jsPlanning.value("auto", false), "自动放置：持久化自动标记");
+    check(jsPlanning.at("prior_state").value("state", "") == "IDLE",
+          "自动放置：持久化 prior 状态");
+    check(jsPlanning.at("nodes") ==
+              sp::Json::array({"src-1", "src-2", "src-3"}) &&
+              jsPlanning.at("prior_state").at("nodes") == jsPlanning.at("nodes"),
+          "自动放置：源节点取自命令，不写入本机 CLUSTER_NODES 默认值");
+    check(jsPlanning.value("cursor", std::string("sentinel")) == "",
+          "自动放置：规划不继承旧游标");
+    const auto jsReplayBegin =
+        sp::parseJsonStrict(applyCommandForTest(engine, strBegin, 1000), "auto begin replay");
+    check(jsReplayBegin.at("response") == jsBegin.at("response"),
+          "自动放置：同索引 begin 重放返回同一持久状态");
+
+    // 手动 begin 在 PLANNING 必须拒绝（状态机串行化）。
+    cmd::AdminEnvelope env;
+    env.m_strAdminOpId = "manual-during-auto";
+    env.m_strSource = cmd::kAdminSourceOfflineQueue;
+    env.m_i64NowMs = 2000000;
+    const auto jsManual = fnApply(engine, cmd::withAdminEnvelopeVersion(
+        {{"op", "placement_begin"},
+         {"expected_epoch", 0},
+         {"nodes", {"node-1", "node-2", "node-3"}},
+         {"target_nodes", {"node-2", "node-3", "node-4"}}},
+        env, 5));
+    check(jsManual.value("code", "") == "placement_conflict",
+          "自动放置：PLANNING 期间手动 begin 被拒");
+    // 成员变更同样拒绝（engine_rpc_backend 已要求 IDLE/COMPLETE）。
+    std::string strMembershipError;
+    const auto optMembership = engine.changeMembership({"node-1"}, {}, strMembershipError);
+    check(!optMembership.has_value() && strMembershipError == "placement_migration_active",
+          "自动放置：PLANNING 期间成员变更被拒");
+
+    // 块登记在 apply 侧被权威写暂停挡住（applyCommandForTest 绕过 preflight）。
+    ChunkRecord chunk;
+    chunk.m_strChunkId = std::string(64, 'a');
+    chunk.m_u64Length = 4096;
+    chunk.m_strSha256 = chunk.m_strChunkId;
+    chunk.m_u32PgId = 7;
+    chunk.m_vReplicaNodes = {"node-1", "node-2", "node-3"};
+    const auto jsChunkRejected = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodePutChunk(chunk)), "auto planning put_chunk");
+    check(jsChunkRejected.value("code", "") == "reservation_stale",
+          "自动放置：PLANNING 期间 put_chunk apply 被拒");
+    // 错误身份（attempt / epoch / conf / 目标）一律不能进入 RUNNING。
+    auto jsStart = sp::Json{{"op", cmd::kPlacementAutoStart},
+                            {"attempt_id", "auto-0-1-deadbeef"},
+                            {"expected_epoch", 0ULL},
+                            {"conf_index", 0ULL},
+                            {"plan_seq", 1ULL},
+                            {"leader_term", 1ULL},
+                            {"leader_epoch", 1ULL},
+                            {"target_nodes", {"node-1", "node-2", "node-3"}},
+                            {"post_sample_digest", std::string(64, 'e')},
+                            {"effective_bandwidth_bytes_per_sec", 300ULL},
+                            {"transition", "start"}};
+    auto jsBad = jsStart;
+    jsBad["attempt_id"] = "wrong-attempt";
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：错误 attempt 的 start 被拒");
+    jsBad = jsStart;
+    jsBad["expected_epoch"] = 9ULL;
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：错误 epoch 的 start 被拒");
+    jsBad = jsStart;
+    jsBad["conf_index"] = 1ULL;
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：错误 conf index 的 start 被拒");
+    jsBad = jsStart;
+    jsBad["plan_seq"] = 2ULL;
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：错误 plan_seq 的 start 被拒");
+    jsBad = jsStart;
+    jsBad["post_sample_digest"] = std::string(64, 'x');
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：非法 post 样本摘要的 start 被拒");
+    jsBad = jsStart;
+    jsBad["target_nodes"] = {"node-1", "node-2", "node-4"};
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：目标集合改变的 start 被拒");
+    jsBad = jsStart;
+    jsBad["effective_bandwidth_bytes_per_sec"] = 999ULL;
+    check(fnApply(engine, jsBad).value("code", "") == "placement_conflict",
+          "自动放置：规划中途改变生效带宽被拒");
+    const std::string strStart = sp::dumpJson(cmd::withCommandVersion(jsStart));
+    const auto jsRunningRaw =
+        sp::parseJsonStrict(applyCommandForTest(engine, strStart, 1001), "auto start");
+    check(jsRunningRaw.value("ok", false), "自动放置：合法 start 提交成功");
+    const sp::Json jsRunning = jsRunningRaw.at("response");
+    check(jsRunning.value("state", "") == "RUNNING", "自动放置：start 进入 RUNNING");
+    check(jsRunning.value("epoch", 0ULL) == 1ULL, "自动放置：start 推进 epoch");
+    check(jsRunning.value("auto", false), "自动放置：RUNNING 保留自动标记");
+    check(jsRunning.value("auto_effective_bandwidth_bytes_per_sec", 0ULL) == 300ULL,
+          "自动放置：start 持久化生效带宽");
+    const auto jsReplayStart =
+        sp::parseJsonStrict(applyCommandForTest(engine, strStart, 1001), "auto start replay");
+    check(jsReplayStart.at("response") == jsRunning,
+          "自动放置：同索引 start 重放返回同一持久状态");
+    const auto jsChunkAgain = sp::parseJsonStrict(
+        applyCommandForTest(engine, cmd::encodePutChunk(chunk)), "auto running put_chunk");
+    check(jsChunkAgain.value("code", "") == "reservation_stale",
+          "自动放置：RUNNING 期间块登记仍被拒（既有语义）");
+    // 旧 cv43 的二进制不能提交 cv44：下调本节点自报版本后，提交侧门控必须先拒绝。
+    setCommandVersionReportForTest(engine, 43);
+    const auto optRejected = commitForTest(engine, sp::dumpJson(cmd::withCommandVersion(fnBegin())));
+    check(optRejected.has_value() &&
+              sp::parseJsonStrict(*optRejected).value("code", "") ==
+                  "cluster_version_too_old",
+          "自动放置：仅支持 cv43 的成员不能提交 cv44");
+    setCommandVersionReportForTest(engine, 0);
+    engine.stop();
+    // ---- abort：恢复 prior IDLE 与活动节点，不推进 epoch ----
+    fs::remove_all(pathRoot / "auto-placement-abort");
+    sp::Config configAbort = makeEngineConfig(pathRoot / "auto-placement-abort");
+    configAbort.m_strNodeId = "node-1";
+    configAbort.m_vClusterNodes = {"node-1"};
+    DistributedEngine engineAbort(configAbort);
+    check(engineAbort.start(), "自动放置 abort：引擎启动");
+    waitEngineLeader(engineAbort, "自动放置 abort");
+    const auto jsAbortBegin = sp::parseJsonStrict(
+        applyCommandForTest(engineAbort,
+                            sp::dumpJson(cmd::withCommandVersion(fnBegin())), 2000),
+        "auto abort begin");
+    check(jsAbortBegin.value("ok", false), "自动放置 abort：begin 成功");
+    const sp::Json jsPrior = jsAbortBegin.at("response").at("prior_state");
+    const auto jsAbort = fnApply(engineAbort,
+        {{"op", cmd::kPlacementAutoAbort},
+         {"attempt_id", "auto-0-1-deadbeef"},
+         {"expected_epoch", 0ULL},
+         {"conf_index", 0ULL},
+         {"plan_seq", 1ULL},
+         {"leader_term", 1ULL},
+         {"leader_epoch", 1ULL},
+         {"reason", "test_abort"}},
+        2001);
+    check(jsAbort.value("ok", false), "自动放置 abort：abort 成功");
+    const sp::Json jsAborted = jsAbort.at("response");
+    check(jsAborted.value("state", "") == "IDLE", "自动放置 abort：恢复 prior IDLE");
+    check(jsAborted.value("epoch", 0ULL) == 0ULL, "自动放置 abort：epoch 不变");
+    check(!jsAborted.value("auto", false), "自动放置 abort：清除自动标记");
+    check(jsAborted.at("nodes") == jsPrior.at("nodes"),
+          "自动放置 abort：活动节点原样保留");
+    // 迟到重复 begin：abort 已把 plan_seq=1 持久化为围栏，不能用同一序列重开。
+    const auto jsDelayedBegin = fnApply(engineAbort, fnBegin(), 2002);
+    check(jsDelayedBegin.value("code", "") == "placement_conflict",
+          "自动放置 abort：迟到重复 begin 被 plan_seq 围栏拒绝");
+    // 零生效带宽（预算<4 派生）与超过 30% 预算的生效带宽都必须在 apply 拒绝。
+    auto jsBadPolicy = fnBegin();
+    jsBadPolicy["plan_seq"] = 2ULL;
+    jsBadPolicy["budget_bytes_per_sec"] = 3ULL;
+    jsBadPolicy["effective_bandwidth_bytes_per_sec"] = 0ULL;
+    check(fnApply(engineAbort, jsBadPolicy, 2003).value("code", "") == "invalid_argument",
+          "自动放置：零生效带宽 begin 被拒（不得退化为不限速）");
+    jsBadPolicy = fnBegin();
+    jsBadPolicy["plan_seq"] = 2ULL;
+    jsBadPolicy["effective_bandwidth_bytes_per_sec"] = 301ULL;
+    check(fnApply(engineAbort, jsBadPolicy, 2004).value("code", "") == "invalid_argument",
+          "自动放置：生效带宽超过 30% 预算被拒");
+    jsBadPolicy = fnBegin();
+    jsBadPolicy["plan_seq"] = 2ULL;
+    jsBadPolicy["sample_digest"] = "not-a-sha256";
+    check(fnApply(engineAbort, jsBadPolicy, 2005).value("code", "") == "invalid_argument",
+          "自动放置：非法样本摘要被拒");
+    auto jsDriftBegin = fnBegin();
+    jsDriftBegin["plan_seq"] = 2ULL;
+    jsDriftBegin["nodes"] = sp::Json::array({"other-1", "other-2", "other-3"});
+    check(fnApply(engineAbort, jsDriftBegin, 2006).value("code", "") == "placement_conflict",
+          "自动放置：epoch>0 持久化源节点改变被拒");
+    auto jsSecondBegin = fnBegin();
+    jsSecondBegin["plan_seq"] = 2ULL;
+    check(fnApply(engineAbort, jsSecondBegin, 2007).value("ok", false),
+          "自动放置：abort 后新 plan_seq 可正常 begin");
+    engineAbort.stop();
+    // ---- 同一 begin 命令在本地默认节点不同的两个新库上必须得到同一持久化状态 ----
+    fs::remove_all(pathRoot / "auto-placement-replay-a");
+    fs::remove_all(pathRoot / "auto-placement-replay-b");
+    sp::Config configReplayA = makeEngineConfig(pathRoot / "auto-placement-replay-a");
+    configReplayA.m_strNodeId = "local-a-1";
+    configReplayA.m_vClusterNodes = {"local-a-1"};
+    DistributedEngine engineReplayA(configReplayA);
+    check(engineReplayA.start(), "自动放置 replay-a：引擎启动");
+    waitEngineLeader(engineReplayA, "自动放置 replay-a");
+    const auto jsReplayA = sp::parseJsonStrict(
+        applyCommandForTest(engineReplayA, strBegin, 5000), "replay-a begin");
+    check(jsReplayA.value("ok", false) &&
+              jsReplayA.at("response").at("nodes") ==
+                  sp::Json::array({"src-1", "src-2", "src-3"}),
+          "自动放置 replay-a：源节点来自命令而非本地默认");
+    engineReplayA.stop();
+    sp::Config configReplayB = makeEngineConfig(pathRoot / "auto-placement-replay-b");
+    configReplayB.m_strNodeId = "local-b-1";
+    configReplayB.m_vClusterNodes = {"local-b-1"};
+    DistributedEngine engineReplayB(configReplayB);
+    check(engineReplayB.start(), "自动放置 replay-b：引擎启动");
+    waitEngineLeader(engineReplayB, "自动放置 replay-b");
+    const auto jsReplayB = sp::parseJsonStrict(
+        applyCommandForTest(engineReplayB, strBegin, 5000), "replay-b begin");
+    check(jsReplayB.at("response") == jsReplayA.at("response"),
+          "自动放置：不同本地默认值的副本重放同一命令得到同一状态");
+    engineReplayB.stop();
+    // ---- FailNextBatch：原子无状态/水位更新，可安全重试 ----
+    fs::remove_all(pathRoot / "auto-placement-failbatch");
+    sp::Config configFail = makeEngineConfig(pathRoot / "auto-placement-failbatch");
+    configFail.m_strNodeId = "node-1";
+    configFail.m_vClusterNodes = {"node-1"};
+    DistributedEngine engineFail(configFail);
+    check(engineFail.start(), "自动放置 FailNextBatch：引擎启动");
+    waitEngineLeader(engineFail, "自动放置 FailNextBatch");
+    const uint64_t u64WatermarkBefore = metaStateForTest(engineFail)->maxCommandVersion();
+    metaStateForTest(engineFail)->failNextBatchForTest();
+    const auto jsBeginFailed =
+        sp::parseJsonStrict(applyCommandForTest(engineFail, strBegin, 3000),
+                            "auto begin failed");
+    check(!jsBeginFailed.value("ok", true), "自动放置：begin 落盘失败返回失败");
+    check(metaStateForTest(engineFail)->maxCommandVersion() == u64WatermarkBefore,
+          "自动放置：begin 失败不推进命令版本水位");
+    const auto jsBeginRetry =
+        sp::parseJsonStrict(applyCommandForTest(engineFail, strBegin, 3002),
+                            "auto begin retry");
+    check(jsBeginRetry.value("ok", false) &&
+              jsBeginRetry.at("response").value("state", "") == "PLANNING",
+          "自动放置：begin 失败后可安全重试");
+    // append 前守卫：命令里的 term/leader_epoch/conf 必须与 Raft 锁内实际值一致。
+    uint64_t u64OriginTerm = 0;
+    uint64_t u64OriginLeaderEpoch = 0;
+    uint64_t u64OriginConf = 0;
+    std::vector<std::string> vOriginVoters;
+    std::string strOriginReason;
+    check(captureAutoPlacementOriginForTest(engineFail, u64OriginTerm,
+                                            u64OriginLeaderEpoch, u64OriginConf,
+                                            vOriginVoters, strOriginReason),
+          "自动放置守卫：可捕获当前 Leader 的 Raft 起始身份");
+    auto jsGuardStart = jsStart;
+    jsGuardStart["leader_term"] = u64OriginTerm;
+    jsGuardStart["leader_epoch"] = u64OriginLeaderEpoch;
+    jsGuardStart["conf_index"] = u64OriginConf;
+    check(placementAutoTransitionAllowedForTest(engineFail, jsGuardStart, strOriginReason),
+          "自动放置守卫：term/epoch/conf 一致时 start 通过");
+    jsGuardStart["leader_term"] = u64OriginTerm + 1;
+    check(!placementAutoTransitionAllowedForTest(engineFail, jsGuardStart, strOriginReason) &&
+              strOriginReason == "leadership_changed",
+          "自动放置守卫：term 改变时拒绝 stale start");
+    jsGuardStart = jsStart;
+    jsGuardStart["leader_term"] = u64OriginTerm;
+    jsGuardStart["leader_epoch"] = u64OriginLeaderEpoch;
+    jsGuardStart["conf_index"] = u64OriginConf + 1;
+    check(!placementAutoTransitionAllowedForTest(engineFail, jsGuardStart, strOriginReason) &&
+              strOriginReason == "membership_conf_changed",
+          "自动放置守卫：committed conf 改变时拒绝 stale start");
+    // start 失败。
+    const uint64_t u64WatermarkBeforeStart = metaStateForTest(engineFail)->maxCommandVersion();
+    metaStateForTest(engineFail)->failNextBatchForTest();
+    const auto jsStartFailed =
+        sp::parseJsonStrict(applyCommandForTest(
+                                engineFail,
+                                sp::dumpJson(cmd::withCommandVersion(jsStart)), 3003),
+                            "auto start failed");
+    check(!jsStartFailed.value("ok", true), "自动放置：start 落盘失败返回失败");
+    check(metaStateForTest(engineFail)->maxCommandVersion() == u64WatermarkBeforeStart,
+          "自动放置：start 失败不推进命令版本水位");
+    const auto jsStillPlanning =
+        sp::parseJsonStrict(applyCommandForTest(engineFail, strBegin, 3004),
+                            "auto begin replay after start failure");
+    check(jsStillPlanning.value("ok", false) &&
+              jsStillPlanning.at("response").value("state", "") == "PLANNING",
+          "自动放置：start 失败后仍是 PLANNING");
+    const auto jsStartRetry =
+        sp::parseJsonStrict(applyCommandForTest(
+                                engineFail,
+                                sp::dumpJson(cmd::withCommandVersion(jsStart)), 3005),
+                            "auto start retry");
+    check(jsStartRetry.value("ok", false) &&
+              jsStartRetry.at("response").value("state", "") == "RUNNING",
+          "自动放置：start 失败后可安全重试");
+    engineFail.stop();
+    // abort FailNextBatch 单独现场。
+    fs::remove_all(pathRoot / "auto-placement-abort-failbatch");
+    sp::Config configAbortFail = makeEngineConfig(pathRoot / "auto-placement-abort-failbatch");
+    configAbortFail.m_strNodeId = "node-1";
+    configAbortFail.m_vClusterNodes = {"node-1"};
+    DistributedEngine engineAbortFail(configAbortFail);
+    check(engineAbortFail.start(), "自动放置 abort FailNextBatch：引擎启动");
+    waitEngineLeader(engineAbortFail, "自动放置 abort FailNextBatch");
+    check(sp::parseJsonStrict(
+              applyCommandForTest(engineAbortFail, strBegin, 4000), "abort fb begin")
+              .value("ok", false),
+          "自动放置 abort FailNextBatch：begin 成功");
+    metaStateForTest(engineAbortFail)->failNextBatchForTest();
+    const uint64_t u64WatermarkBeforeAbort =
+        metaStateForTest(engineAbortFail)->maxCommandVersion();
+    const auto jsAbortFailed = fnApply(engineAbortFail,
+        {{"op", cmd::kPlacementAutoAbort},
+         {"attempt_id", "auto-0-1-deadbeef"},
+         {"expected_epoch", 0ULL},
+         {"conf_index", 0ULL},
+         {"plan_seq", 1ULL},
+         {"leader_term", 1ULL},
+         {"leader_epoch", 1ULL},
+         {"reason", "test_abort_fail"}},
+        4001);
+    check(!jsAbortFailed.value("ok", true), "自动放置：abort 落盘失败返回失败");
+    check(metaStateForTest(engineAbortFail)->maxCommandVersion() == u64WatermarkBeforeAbort,
+          "自动放置：abort 失败不推进命令版本水位");
+    const auto jsAbortRetry = fnApply(engineAbortFail,
+        {{"op", cmd::kPlacementAutoAbort},
+         {"attempt_id", "auto-0-1-deadbeef"},
+         {"expected_epoch", 0ULL},
+         {"conf_index", 0ULL},
+         {"plan_seq", 1ULL},
+         {"leader_term", 1ULL},
+         {"leader_epoch", 1ULL},
+         {"reason", "test_abort_retry"}},
+        4002);
+    check(jsAbortRetry.value("ok", false) &&
+              jsAbortRetry.at("response").value("state", "") == "IDLE",
+          "自动放置：abort 失败后可安全重试");
+    engineAbortFail.stop();
+}
+
 int runEngineAdminBootstrapUnitTests(const fs::path &pathRoot) {
     testBootstrapWriteGateRejectsOnSnapshot(pathRoot);
     testBootstrapWriteGateWarnsWhenLogNonEmpty(pathRoot);
     testBootstrapProjectKeyspace(pathRoot);
     testRepairTaskApply(pathRoot);
     testTopologyAndResumableRepair(pathRoot);
+    testAutoPlacementApply(pathRoot);
     testInspectMembershipDowngradeBlocked(pathRoot);
     testInspectDowngradeCriterionCostIsO1(pathRoot);
     testBootstrapAdminFlagCommand(pathRoot);

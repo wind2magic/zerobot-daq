@@ -87,6 +87,24 @@ bool isKnownQcStatus(const std::string &strValue) {
            strValue == kStatusInsufficient;
 }
 
+// 是否含非空白字符：只按 ASCII 空白裁剪，非 ASCII 内容一律视为有效文本。
+bool hasNonBlankText(const std::string &strValue) {
+    for (const char cChar : strValue) {
+        switch (cChar) {
+            case ' ':
+            case '\t':
+            case '\n':
+            case '\r':
+            case '\f':
+            case '\v':
+                continue;
+            default:
+                return true;
+        }
+    }
+    return false;
+}
+
 bool isObjectIdText(const std::string &strValue) {
     if (strValue.empty() || strValue.size() > kAiResultMaxObjectIdChars) return false;
     for (const char cChar : strValue) {
@@ -333,10 +351,7 @@ std::optional<ContextFailure> prepareContext(const AiResultFrozenContext &contex
     }
 
     if (context.m_eTaskKind == AiResultTaskKind::kAnnotationV1) {
-        if (context.m_vLabels.empty()) {
-            return ContextFailure{AiResultStatus::kInvalidContext,
-                                  "allowed labels are empty"};
-        }
+        // 空白名单合法：未提升的 clip 标签以 note 表达，标注项可以不引用项目标签。
         std::set<std::pair<std::string, std::string>> setLabelPairs;
         for (const AiResultLabel &label : context.m_vLabels) {
             if (!isId32(label.m_strLabelId) || !isKnownKind(label.m_strKind)) {
@@ -513,10 +528,28 @@ bool ResultValidator::validateAnnotationItem(const Json &jsItem,
                                              Json &jsOutItem,
                                              AiResultItemProjection &projection,
                                              std::size_t &nTotalEvidenceRefs) {
-    if (!hasExactKeys(jsItem, {"kind", "label_id", "start_us", "end_us", "attrs",
-                               "evidence_ids", "rationale", "confidence"})) {
+    // `label_id` 与 `note` 都是标注项的可选键：闭键集合允许 8 键（旧结果/仅一侧）
+    // 或 9 键（两者都有）。缺省 `label_id` 表示 clip 标签尚未提升为项目标签，此时必须
+    // 由非空 `note` 承载标签文本。QC 走独立分支，两者在那里仍是未知键。
+    const bool bHasNote = jsItem.is_object() && jsItem.contains("note");
+    const bool bHasLabelId = jsItem.is_object() && jsItem.contains("label_id");
+    const std::size_t nExpectedKeys =
+        std::size_t{7} + (bHasLabelId ? std::size_t{1} : std::size_t{0}) +
+        (bHasNote ? std::size_t{1} : std::size_t{0});
+    if (!jsItem.is_object() || jsItem.size() != nExpectedKeys) {
         return fail(AiResultStatus::kInvalidResult,
                     "annotation item has unknown or missing keys", nItemIndex);
+    }
+    for (const char *szKey : {"kind", "start_us", "end_us", "attrs",
+                              "evidence_ids", "rationale", "confidence"}) {
+        if (!jsItem.contains(szKey)) {
+            return fail(AiResultStatus::kInvalidResult,
+                        "annotation item has unknown or missing keys", nItemIndex);
+        }
+    }
+    if (!bHasLabelId && !bHasNote) {
+        return fail(AiResultStatus::kLabel,
+                    "label_id or non-empty note is required", nItemIndex);
     }
 
     const Json &jsKind = jsItem.at("kind");
@@ -525,18 +558,21 @@ bool ResultValidator::validateAnnotationItem(const Json &jsItem,
     }
     const std::string &strKind = jsKind.get_ref<const std::string &>();
 
-    const Json &jsLabelId = jsItem.at("label_id");
-    if (!jsLabelId.is_string() ||
-        !isId32(jsLabelId.get_ref<const std::string &>())) {
-        return fail(AiResultStatus::kLabel, "label_id is not a 32hex ID", nItemIndex);
-    }
-    const std::string &strLabelId = jsLabelId.get_ref<const std::string &>();
-    const std::set<std::string> &setAllowedLabels =
-        strKind == kKindInterval ? m_prepared.m_setIntervalLabels
-                                 : m_prepared.m_setPointLabels;
-    if (!setAllowedLabels.contains(strLabelId)) {
-        return fail(AiResultStatus::kLabel,
-                    "label_id is not allowed for this item kind", nItemIndex);
+    std::string strLabelId;
+    if (bHasLabelId) {
+        const Json &jsLabelId = jsItem.at("label_id");
+        if (!jsLabelId.is_string() ||
+            !isId32(jsLabelId.get_ref<const std::string &>())) {
+            return fail(AiResultStatus::kLabel, "label_id is not a 32hex ID", nItemIndex);
+        }
+        strLabelId = jsLabelId.get_ref<const std::string &>();
+        const std::set<std::string> &setAllowedLabels =
+            strKind == kKindInterval ? m_prepared.m_setIntervalLabels
+                                     : m_prepared.m_setPointLabels;
+        if (!setAllowedLabels.contains(strLabelId)) {
+            return fail(AiResultStatus::kLabel,
+                        "label_id is not allowed for this item kind", nItemIndex);
+        }
     }
 
     const Json &jsStartUs = jsItem.at("start_us");
@@ -636,9 +672,35 @@ bool ResultValidator::validateAnnotationItem(const Json &jsItem,
                     nItemIndex);
     }
 
+    std::optional<std::string> optNote;
+    if (bHasNote) {
+        const Json &jsNote = jsItem.at("note");
+        if (!jsNote.is_string()) {
+            return fail(AiResultStatus::kInvalidResult, "note is not a string",
+                        nItemIndex);
+        }
+        const std::string &strNote = jsNote.get_ref<const std::string &>();
+        if (strNote.size() > m_context.m_nMaxNoteBytes) {
+            return fail(AiResultStatus::kInvalidResult,
+                        "note exceeds the byte limit", nItemIndex);
+        }
+        if (!utf8CodePointLength(strNote).has_value()) {
+            return fail(AiResultStatus::kInvalidResult,
+                        "note is not valid UTF-8", nItemIndex);
+        }
+        if (!bHasLabelId && !hasNonBlankText(strNote)) {
+            return fail(AiResultStatus::kLabel,
+                        "label_id or non-empty note is required", nItemIndex);
+        }
+        optNote = strNote;
+    }
+
     jsOutItem = Json::object();
     jsOutItem["kind"] = strKind;
-    jsOutItem["label_id"] = strLabelId;
+    // 缺省 label_id 时不写该键，保持“未提升 clip 标签”的事件形状。
+    if (bHasLabelId) {
+        jsOutItem["label_id"] = strLabelId;
+    }
     jsOutItem["start_us"] = optStartUs.has_value() ? Json(*optStartUs) : Json(nullptr);
     jsOutItem["end_us"] = optEndUs.has_value() ? Json(*optEndUs) : Json(nullptr);
     jsOutItem["attrs"] = Json{
@@ -653,6 +715,10 @@ bool ResultValidator::validateAnnotationItem(const Json &jsItem,
         optRationale.has_value() ? Json(*optRationale) : Json(nullptr);
     jsOutItem["confidence"] =
         optConfidence.has_value() ? Json(jsItem.at("confidence")) : Json(nullptr);
+    // 缺省不写 note，保证无 note 旧结果的规范化字节与摘要完全不变。
+    if (optNote.has_value()) {
+        jsOutItem["note"] = *optNote;
+    }
 
     projection.m_nSourceIndex = nItemIndex;
     projection.m_strKind = strKind;
@@ -662,6 +728,7 @@ bool ResultValidator::validateAnnotationItem(const Json &jsItem,
     projection.m_strArm = optArm;
     projection.m_strObjectId = optObjectId;
     projection.m_strRationale = optRationale;
+    projection.m_strNote = optNote;
     projection.m_optConfidence = optConfidence;
     projection.m_vEvidenceIds = vEvidenceIds;
     return true;

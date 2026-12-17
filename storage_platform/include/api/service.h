@@ -11,8 +11,12 @@
  *   - 并发许可超限立即失败（429 concurrency_limit），不排队。
  */
 
+#include <array>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "api/gateway.h"
@@ -24,6 +28,35 @@
 #include "http/server.h"
 
 namespace sp {
+
+/**
+ * @brief Linux /proc/stat 聚合 `cpu` 行的前 8 个累计计数器。
+ * @note 顺序固定为 user/nice/system/idle/iowait/irq/softirq/steal。guest 与 guest_nice
+ *       是 guest 时间的拆分，不重复计入本进程的 busy 口径。
+ */
+struct HostCpuCounters {
+    std::array<uint64_t, 8> m_arrCounters{};
+};
+
+/**
+ * @brief 从 /proc/stat 文本解析聚合 `cpu` 行。
+ * @note 只接受名为 cpu 的聚合行（cpu0 等分核行忽略）。字段少于 8 个、含非十进制或
+ *       负值、或整份文本缺少聚合行时返回 false，且不修改 out。
+ */
+bool parseHostCpuStat(const std::string &strStat, HostCpuCounters &out);
+
+/**
+ * @brief 由相邻两次累计样本计算区间 CPU busy 比例。
+ * @return 0..1 的 busy 比例（idle 与 iowait 计入分母、不计入 busy）；任一计数器回退、
+ *         总增量或 busy 增量溢出、总增量为 0 时返回 NaN（未知），绝不返回 0。
+ */
+double hostCpuBusyRatio(const HostCpuCounters &prev, const HostCpuCounters &cur);
+
+/**
+ * @brief 指标样本新鲜度：首次采样前或超过三倍刷新周期视为过期。
+ * @note 与 /metrics 既有的临时指标口径一致；采样时刻晚于当前时刻时按 0 龄处理。
+ */
+bool metricsSampleFresh(int64_t i64NowMs, int64_t i64SampleMs, int nRefreshSeconds);
 
 /** @brief 计数信号量：超过上限立即失败，不排队。 */
 class Semaphore {
@@ -107,6 +140,8 @@ public:
     bool checkReady(std::string &strDatabase, std::string &strStorage);
 
 private:
+    /** @brief 采样 /proc/stat 聚合 CPU 累计计数器，并计算与上次样本的 busy 比例。 */
+    void sampleHostCpuMetrics();
     void handleHealthLive(RequestContext &ctxRequest);
     void handleHealthReady(RequestContext &ctxRequest);
     void handleMetrics(RequestContext &ctxRequest);
@@ -136,6 +171,11 @@ private:
     std::optional<uint64_t> m_optTemporaryBytes;
     double m_dDiskAvailableRatio = 0;
     int64_t m_i64TemporarySampleMs = 0;
+    // 主机 CPU 样本与 /metrics 缓存：采样在周期任务内完成，抓取只读缓存。
+    // 没有相邻样本、样本损坏/回退/溢出或样本过期时，比例为 NaN（未知），不是 0。
+    std::optional<HostCpuCounters> m_optPreviousHostCpu;
+    double m_dHostCpuBusyRatio = std::numeric_limits<double>::quiet_NaN();
+    int64_t m_i64HostCpuSampleMs = 0;
     // 账号会话后端指向网关（唯一实现）。
     WebAuthBackend *m_upWebAuth = nullptr;
     Semaphore m_semUploads;

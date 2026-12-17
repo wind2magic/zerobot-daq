@@ -102,6 +102,8 @@ export interface AiSegmentQcPanelProps {
    * 调用方的真实 QC 运行入口；收到确认时冻结的 submission/round/digest scope。
    */
   onAuthorizeRun?: (scope: Readonly<AiQcRunProfile>) => void;
+  /** 仅在审核租约缺失时复用本集现有领取动作。 */
+  onLeaseMissing?: () => void;
   /** 可选择的窗口；为空时不渲染选择器（能力未开放/无法规划窗口）。 */
   runWindows?: readonly AiQcWindowOption[];
   selectedWindowId?: string | null;
@@ -112,10 +114,7 @@ export interface AiSegmentQcPanelProps {
   statusNote?: string | null;
   /** 新一次尝试失败时的提示：保留的旧结论标为“上一轮”，不当作新结论。 */
   previousNotice?: string | null;
-  /**
-   * 是否在本面板内渲染启动入口。审核工作台把入口放在播放栏（同一个确认实例），
-   * 这时传 false：本面板只保留结果与就绪/状态说明，不出现第二个启动按钮。
-   */
+  /** Whether to show the QC start control in the panel. */
   bShowRunEntry?: boolean;
 }
 
@@ -197,14 +196,6 @@ function syncCameraNames(jsProfile: Readonly<AiQcRunProfile>): string {
     .join("、");
 }
 
-/** 本次冻结的段数：窗口段数优先，其次整集总数。 */
-function frozenSegmentCount(jsProfile: Readonly<AiQcRunProfile>): number | null {
-  if (typeof jsProfile.window_segment_count === "number") {
-    return jsProfile.window_segment_count;
-  }
-  if (typeof jsProfile.total_segments === "number") return jsProfile.total_segments;
-  return null;
-}
 
 function sameQcRunScope(
   a: Readonly<AiQcRunProfile>,
@@ -440,9 +431,10 @@ export function AiSegmentQcPanel({
   rows,
   loading = false,
   error = null,
-  onSeekEvidence,
-  runReadiness,
+  onLeaseMissing,
+  runReadiness = { kind: "not_ready", reason: "调用方未提供 QC 运行入口" },
   onAuthorizeRun,
+  onSeekEvidence,
   runWindows,
   selectedWindowId = null,
   onSelectWindow,
@@ -454,10 +446,7 @@ export function AiSegmentQcPanel({
   const strTitleId = useId();
   const strError = error === null ? null : safePanelText(error, "读取 AI 分段检查失败");
   const bEmpty = !loading && strError === null && rows.length === 0;
-  const jsQcReadiness: AiQcRunReadiness = runReadiness ?? {
-    kind: "not_ready",
-    reason: "调用方未提供 QC 运行入口",
-  };
+  const jsQcReadiness = runReadiness;
   const {
     elConfirm, bInFlight, consentError, requestConsent,
   } = useGatedRunConsent<AiQcRunProfile>({
@@ -470,160 +459,69 @@ export function AiSegmentQcPanel({
       "端点/模型/范围/相机/冻结段落或运行入口）；请重新确认当前冻结上下文。",
     fnBuildConfirm: buildAiQcRunConfirm,
   });
-  const bCanStart = runReadiness?.kind === "ready" &&
+  const bCanStart = jsQcReadiness.kind === "ready" &&
     onAuthorizeRun !== undefined && !loading && !bInFlight;
+  const bCanRequestQc = bShowRunEntry &&
+    (onAuthorizeRun !== undefined || onLeaseMissing !== undefined);
   const vWindowOptions = runWindows ?? [];
-  // not_ready 的可执行信息：原因码只展示服务端给的稳定码，下一步是调用方给的一句话。
-  const strBlockerCode = runReadiness?.kind === "not_ready"
-    ? safePanelText(runReadiness.code ?? null, "", 80) || null
+  const strBlockerHint = jsQcReadiness.kind === "not_ready"
+    ? safePanelText(jsQcReadiness.hint ?? null, "", 240) || null
     : null;
-  const strBlockerHint = runReadiness?.kind === "not_ready"
-    ? safePanelText(runReadiness.hint ?? null, "", 240) || null
-    : null;
-  // 就绪摘要的三路同步/legacy 判定：与确认框用同一个判断，避免两处说法不一致。
-  const jsReadyProfile = runReadiness?.kind === "ready" ? runReadiness.profile : null;
-  const bSyncReady = jsReadyProfile !== null && isEpisodeSyncQcProfile(jsReadyProfile);
-  const vReadyCameraKeys = jsReadyProfile === null
-    ? [] : stringList(jsReadyProfile.camera_keys);
-  const nReadyFrozen = jsReadyProfile === null ? null : frozenSegmentCount(jsReadyProfile);
-  const vReadyLabels = jsReadyProfile === null
-    ? [] : stringList(jsReadyProfile.segment_labels)
-      .map((strLabel) => safePanelText(strLabel, "未知标签", 80));
-
   return (
-    <section className="card" aria-labelledby={strTitleId}>
-      <div className="row">
-        <h2 id={strTitleId} style={{ margin: 0 }}>AI 分段检查</h2>
-        <span className="muted small">{kSegmentQcPromptContract}</span>
-      </div>
-      <p className="muted small">
-        按稳定 event_id 逐段展示 AI 检查。支持不等于审核通过，本面板不改变机器三态
-        或人工审核决定；规则 QA 结果独立，不在此合并。
-      </p>
-
-      {runReadiness !== undefined && (
-        <div style={{ marginTop: 8 }}>
-          {vWindowOptions.length > 0 && onSelectWindow !== undefined && (
-            <div className="row">
-              <label className="small">
-                检查窗口
-                <select
-                  value={selectedWindowId ?? vWindowOptions[0].window_id}
-                  disabled={loading || bInFlight}
-                  onChange={(evt) => onSelectWindow(evt.target.value)}
-                >
-                  {vWindowOptions.map((jsWindow) => (
-                    <option key={jsWindow.window_id} value={jsWindow.window_id}>
-                      {`${formatRange(jsWindow.start_us, jsWindow.end_us)} · ` +
-                        `${jsWindow.segment_count} 段`}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span className="muted small">
-                每个窗口单独确认外发；只运行所选窗口，不会一次授权整集。
-              </span>
-            </div>
-          )}
-          {bShowRunEntry && (
-            <div className="row">
-              {runReadiness.kind === "ready" && onAuthorizeRun !== undefined ? (
-                <button
-                  className="primary"
-                  type="button"
-                  disabled={!bCanStart}
-                  onClick={() => void requestConsent()}
-                >
-                  {bInFlight ? "等待确认…" : "启动 AI 分段检查…"}
-                </button>
-              ) : runReadiness.kind === "ready" ? (
-                <p className="muted small" role="status">
-                  运行入口由调用方接入后才会出现；本面板不会伪造请求。
-                </p>
-              ) : null}
-            </div>
-          )}
-          {runReadiness.kind === "checking" && (
-            <p className="muted" role="status">正在确认 QC 运行条件…</p>
-          )}
-          {runReadiness.kind === "not_ready" && (
-            <>
-              <p className="banner" role="status">
-                {safePanelText(runReadiness.reason, "QC 运行条件尚未就绪。")}
-              </p>
-              {strBlockerCode !== null && (
-                <p className="muted small">
-                  服务端原因码：<code className="mono">{strBlockerCode}</code>
-                </p>
-              )}
-              {strBlockerHint !== null && (
-                <p className="muted small">下一步：{strBlockerHint}</p>
-              )}
-            </>
-          )}
-          {runReadiness.kind === "ready" && (
-            <>
-              <p className="muted small">
-                冻结 submission {safePanelText(runReadiness.profile.submission_id, "未提供", 128)}
-                {" · "}round {String(runReadiness.profile.round)}
-                {" · "}端点 {safePanelText(runReadiness.profile.host, "未提供", 128)}
-                {" · "}模型 {safePanelText(runReadiness.profile.model, "未提供", 128)}
-                {" · "}模态 {runReadiness.profile.modalities.length > 0
-                  ? runReadiness.profile.modalities.join("、")
-                  : "未声明"}
-                {" · "}范围 {formatRange(
-                  runReadiness.profile.range.start_us,
-                  runReadiness.profile.range.end_us,
-                )}
-                {" · "}相机 {bSyncReady
-                  ? `三路同步 ${syncCameraNames(runReadiness.profile)}`
-                  : safePanelText(runReadiness.profile.camera_key, "未提供", 80)}
-                {" · "}运行可能产生 provider 费用。
-              </p>
-              {bSyncReady && (
-                <p className="muted small" role="status">
-                  整集冻结 {nReadyFrozen === null ? "未提供" : String(nReadyFrozen)} 段
-                  {vReadyLabels.length > 0 ? `（标签 ${vReadyLabels.join("、")}）` : ""}
-                  {" · "}发送三路同步采样帧，不是原始视频
-                  {" · "}一次请求；任一路或任一段无法完整覆盖即整体拒绝，不做部分回退
-                  {" · "}三路在同一条预览时间轴上按同一时间戳对齐，不是各相机物理曝光的实测同步。
-                </p>
-              )}
-              {!bSyncReady && (
-                <p className="muted small" role="status">
-                  旧单相机策略：本次只发送{" "}
-                  {safePanelText(runReadiness.profile.camera_key, "未提供", 80)} 一路画面
-                  {runReadiness.profile.episode_scope === true ? "、整集一次调用" : ""}
-                  ；不是三路同步输入。
-                </p>
-              )}
-              {vReadyCameraKeys.length > 0 && !bSyncReady && (
-                <p className="banner" role="status">
-                  声明的同步相机不是三路互不相同的有效相机键（当前{" "}
-                  {vReadyCameraKeys.length} 路）：不做部分回退，不会以部分相机冒充三路同步。
-                </p>
-              )}
-              {bSyncReady && typeof runReadiness.profile.not_checked_count === "number" &&
-                runReadiness.profile.not_checked_count > 0 && (
-                <p className="banner" role="status">
-                  本次无法完整覆盖整集：仍有 {runReadiness.profile.not_checked_count}
-                  {typeof runReadiness.profile.total_segments === "number"
-                    ? ` / ${runReadiness.profile.total_segments}` : ""}{" "}
-                  段未纳入。不做部分回退，不会声称整集已全部检查。
-                </p>
-              )}
-              {!bSyncReady && typeof runReadiness.profile.not_checked_count === "number" && (
-                <p className="banner" role="status">
-                  本次仅完整发送上述范围；未检查{" "}
-                  {runReadiness.profile.not_checked_count}
-                  {typeof runReadiness.profile.total_segments === "number"
-                    ? ` / ${runReadiness.profile.total_segments}` : ""}{" "}
-                  段。不会声称整集已全部检查。
-                </p>
-              )}
-            </>
-          )}
-        </div>
+    <section className="card rwc-ai-qc-panel" aria-labelledby={strTitleId}>
+      <header className="rwc-ai-qc-header">
+        <h2 id={strTitleId}>AI 分段质检</h2>
+        {bCanRequestQc && (
+          <button
+            className="primary rwc-ai-qc-start"
+            id="rwc-ai-qc-entry"
+            type="button"
+            disabled={jsQcReadiness.kind === "checking" ||
+              (jsQcReadiness.kind === "ready" && !bCanStart && onLeaseMissing === undefined) ||
+              (jsQcReadiness.kind === "not_ready" && onLeaseMissing === undefined)}
+            onClick={jsQcReadiness.kind === "ready" && bCanStart
+              ? () => void requestConsent() : onLeaseMissing}
+          >
+            {bInFlight ? "等待确认…" : jsQcReadiness.kind === "ready"
+              ? bCanStart ? "启动 AI 质检" : "领取审核权"
+              : jsQcReadiness.kind === "checking" ? "检查中…"
+                : onLeaseMissing !== undefined ? "领取审核权" : "AI 质检未就绪"}
+          </button>
+        )}
+      </header>
+      {jsQcReadiness.kind === "checking" && (
+        <p className="muted" role="status">正在检查运行条件…</p>
+      )}
+      {jsQcReadiness.kind === "not_ready" && (
+        <p className="banner" role="status">
+          {safePanelText(jsQcReadiness.reason, "QC 运行条件尚未就绪。")}
+          {strBlockerHint !== null ? ` · ${strBlockerHint}` : ""}
+        </p>
+      )}
+      {jsQcReadiness.kind === "ready" && vWindowOptions.length > 1 && (
+        <label className="small rwc-ai-qc-window">
+          检查窗口
+          <select
+            value={selectedWindowId ?? vWindowOptions[0].window_id}
+            disabled={loading || bInFlight}
+            onChange={(evt) => onSelectWindow?.(evt.target.value)}
+          >
+            {vWindowOptions.map((jsWindow) => (
+              <option key={jsWindow.window_id} value={jsWindow.window_id}>
+                {`${formatRange(jsWindow.start_us, jsWindow.end_us)} · ` +
+                  `${jsWindow.segment_count} 段`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {jsQcReadiness.kind === "ready" && (
+        <p className="muted small" role="status">
+          {formatRange(jsQcReadiness.profile.range.start_us, jsQcReadiness.profile.range.end_us)}
+          {" · "}{jsQcReadiness.profile.window_segment_count ?? 0} 段
+          {typeof jsQcReadiness.profile.not_checked_count === "number" &&
+            ` · 未检查 ${jsQcReadiness.profile.not_checked_count} 段`}
+        </p>
       )}
       {previousNotice !== null && (
         <p className="banner" role="status">
@@ -639,13 +537,11 @@ export function AiSegmentQcPanel({
         </p>
       )}
       {consentError !== null && <p className="error" role="alert">{consentError}</p>}
-
       {loading && (
-        <p className="muted" role="status" aria-live="polite">正在读取 AI 分段检查…</p>
+        <p className="muted" role="status" aria-live="polite">正在读取检查结果…</p>
       )}
       {strError !== null && <p className="error" role="alert">{strError}</p>}
-      {bEmpty && <p className="muted">尚未检查任何固定分段。</p>}
-
+      {bEmpty && <p className="muted">尚未运行分段质检。</p>}
       {rows.length > 0 && (
         <table className="list">
           <caption className="visually-hidden">
@@ -676,9 +572,7 @@ export function AiSegmentQcPanel({
                   <td data-label="段落">
                     <code className="mono small" title={row.event_id}>{shortId(row.event_id)}</code>
                     <div className="muted small">
-                      {strLabel}
-                      {" · "}
-                      {formatRange(row.event.start_us, row.event.end_us)}
+                      {strLabel}{" · "}{formatRange(row.event.start_us, row.event.end_us)}
                     </div>
                   </td>
                   <td data-label="结论 / 建议">
@@ -700,3 +594,4 @@ export function AiSegmentQcPanel({
     </section>
   );
 }
+

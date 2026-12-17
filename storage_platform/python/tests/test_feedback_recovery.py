@@ -382,7 +382,7 @@ def test_raw_pin_survives_evidence_failure_and_new_transfer_reuses(
 
 def test_lineage_claim_conflict_keeps_first_accepted_claim(
         monkeypatch, tmp_path):
-    """同 episode/同 raw 的变更绑定只登记冲突，不覆盖既有规范化 claim。"""
+    """同物理 episode 的变更绑定只登记冲突，不覆盖既有规范化 claim。"""
 
     client = _FakeClient()
     path_state = tmp_path / "state"
@@ -393,20 +393,52 @@ def test_lineage_claim_conflict_keeps_first_accepted_claim(
     assert js_first["items"][0]["lineage"]["payload_sha256"], js_first
     str_first_claim = js_first["items"][0]["lineage"]["payload_sha256"]
     store = feedback._StateStore(path_state, client.endpoint, client.project)
-    str_before = store.load_episode("robot-1/batch-1/attempt-1")["lineage_payload_sha256"]
+    str_before = store.load_episode(
+        "robot-1/batch-1/attempt-1")["lineage_payload_sha256"]
 
+    root_alias = tmp_path / "bundle-alias"
+    _install_bundle(monkeypatch, _bundle(
+        root_alias, "transfer-alias", "raw/alias.hdf5", b"RAW-A"))
+    js_alias = _receive(root_alias, path_state, client)["items"][0]
+    assert js_alias["receipt_status"] == "already_received", js_alias
+    assert js_alias["lineage"]["payload_sha256"] == str_first_claim
+    assert not any(issue["reason"] == "lineage_claim_conflict"
+                   for issue in js_alias["issues"]), js_alias
     root_second = tmp_path / "bundle-second"
     _install_bundle(monkeypatch, _bundle(
         root_second, "transfer-second", "raw/b.hdf5", b"RAW-A",
+        str_episode="robot-1/batch-1/attempt-000001",
         opt_binding={"identity_status": "not_applicable"}))
+    assert feedback._lineage_record_id(
+        "robot-1/batch-1/attempt-1") == feedback._lineage_record_id(
+            "robot-1/batch-1/attempt-000001")
     js_second = _receive(root_second, path_state, client)
     js_item = js_second["items"][0]
     assert js_item["receipt_status"] == "already_received", js_item
     assert any(js_issue["reason"] == "lineage_claim_conflict"
                for js_issue in js_item["issues"]), js_item
     assert js_item["lineage"] is None, js_item
-    str_after = store.load_episode("robot-1/batch-1/attempt-1")["lineage_payload_sha256"]
+    str_after = store.load_episode(
+        "robot-1/batch-1/attempt-1")["lineage_payload_sha256"]
     assert str_after == str_before == str_first_claim
+
+
+def test_legacy_episode_index_is_found_through_padded_attempt_alias(tmp_path):
+    client = _FakeClient()
+    path_state = tmp_path / "state"
+    store = feedback._StateStore(path_state, client.endpoint, client.project)
+    store.ensure()
+    js_legacy = {
+        "schema_version": 1,
+        "episode_id": "robot-1/batch-1/attempt-3",
+        "raw": {"package_id": "legacy-package"},
+    }
+    path_legacy = store.path_episodes / (
+        _sha(b"robot-1/batch-1/attempt-3") + ".json")
+    path_legacy.write_text(json.dumps(js_legacy), encoding="utf-8")
+
+    assert store.load_episode(
+        "robot-1/batch-1/attempt-000003") == js_legacy
 
 
 def test_disabled_lineage_retries_and_requires_retry(monkeypatch, tmp_path):

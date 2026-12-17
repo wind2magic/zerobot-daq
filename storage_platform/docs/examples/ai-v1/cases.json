@@ -1,162 +1,172 @@
 [
-  {
-    "file": "endpoint-public.json",
-    "definition": "endpoint_write",
-    "valid": true
-  },
-  {
-    "file": "prompt-create.json",
-    "definition": "prompt_write",
-    "valid": true
-  },
-  {
-    "file": "profile-responses.json",
-    "definition": "profile_write",
-    "valid": true
-  },
-  {
-    "file": "profile-chat.json",
-    "definition": "profile_write",
-    "valid": true
-  },
-  {
-    "file": "task-create-annotation.json",
-    "definition": "task_create",
-    "valid": true
-  },
-  {
-    "file": "task-create-qc.json",
-    "definition": "task_create",
-    "valid": true
-  },
-  {
-    "file": "model-annotation.json",
-    "definition": "model_annotation",
-    "valid": true
-  },
-  {
-    "file": "model-qc.json",
-    "definition": "model_qc",
-    "valid": true
-  },
-  {
-    "file": "model-empty.json",
-    "definition": "model_annotation",
-    "valid": true
-  },
-  {
-    "file": "invalid-confidence.json",
-    "definition": "model_annotation",
-    "valid": false
-  },
-  {
-    "file": "invalid-extra-field.json",
-    "definition": "model_annotation",
-    "valid": false
-  },
-  {
-    "file": "invalid-source-version.json",
-    "definition": "task_create",
-    "valid": false
-  },
-  {
-    "file": "invalid-transport.json",
-    "definition": "profile_write",
-    "valid": false
-  },
-  {
-    "file": "worker-claim.json",
-    "definition": "claim_request",
-    "valid": true
-  },
-  {
-    "file": "worker-heartbeat.json",
-    "definition": "heartbeat_request",
-    "valid": true
-  },
-  {
-    "file": "worker-begin-call.json",
-    "definition": "begin_call",
-    "valid": true
-  },
-  {
-    "file": "worker-window-success.json",
-    "definition": "window_result",
-    "valid": true
-  },
-  {
-    "file": "worker-window-retryable.json",
-    "definition": "window_result",
-    "valid": true
-  },
-  {
-    "file": "draft-import.json",
-    "definition": "draft_import",
-    "valid": true
-  },
-  {
-    "file": "finding-ack.json",
-    "definition": "finding_ack",
-    "valid": true
-  },
-  {
-    "file": "idempotency-conflict.json",
-    "definition": "error_response",
-    "valid": true
-  },
-  {
-    "file": "features-enable.json",
-    "definition": "feature_write",
-    "valid": true
-  },
-  {
-    "file": "worker-register.json",
-    "definition": "worker_register",
-    "valid": true
-  },
-  {
-    "file": "input-manifest.json",
-    "definition": "input_manifest",
-    "valid": true
-  },
-  {
-    "file": "materialization.json",
-    "definition": "materialization",
-    "valid": true
-  },
-  {
-    "file": "invalid-frame-time.json",
-    "definition": "materialization",
-    "valid": false
-  },
-  {
-    "file": "task-queued.json",
-    "definition": "task_response",
-    "valid": true
-  },
-  {
-    "file": "invalid-window-counts.json",
-    "definition": "task",
-    "valid": false
-  },
-  {
-    "file": "profile-check-claim.json",
-    "definition": "profile_check_claim",
-    "valid": true
-  },
-  {
-    "file": "profile-check-complete.json",
-    "definition": "profile_check_complete",
-    "valid": true
-  },
-  {
-    "file": "formal-event.json",
-    "definition": "formal_event",
-    "valid": true
-  },
-  {
-    "file": "invalid-formal-attrs.json",
-    "definition": "formal_event",
-    "valid": false
-  }
+ {
+  "file": "endpoint-public.json",
+  "definition": "endpoint_write",
+  "valid": true
+ },
+ {
+  "file": "prompt-create.json",
+  "definition": "prompt_write",
+  "valid": true
+ },
+ {
+  "file": "profile-responses.json",
+  "definition": "profile_write",
+  "valid": true
+ },
+ {
+  "file": "profile-chat.json",
+  "definition": "profile_write",
+  "valid": true
+ },
+ {
+  "file": "task-create-annotation.json",
+  "definition": "task_create",
+  "valid": true
+ },
+ {
+  "file": "task-create-qc.json",
+  "definition": "task_create",
+  "valid": true
+ },
+ {
+  "file": "model-annotation.json",
+  "definition": "model_annotation",
+  "valid": true
+ },
+ {
+  "file": "model-qc.json",
+  "definition": "model_qc",
+  "valid": true
+ },
+ {
+  "file": "model-empty.json",
+  "definition": "model_annotation",
+  "valid": true
+ },
+ {
+  "file": "invalid-confidence.json",
+  "definition": "model_annotation",
+  "valid": false
+ },
+ {
+  "file": "invalid-extra-field.json",
+  "definition": "model_annotation",
+  "valid": false
+ },
+ {
+  "file": "invalid-source-version.json",
+  "definition": "task_create",
+  "valid": false
+ },
+ {
+  "file": "invalid-transport.json",
+  "definition": "profile_write",
+  "valid": false
+ },
+ {
+  "file": "worker-claim.json",
+  "definition": "claim_request",
+  "valid": true
+ },
+ {
+  "file": "worker-heartbeat.json",
+  "definition": "heartbeat_request",
+  "valid": true
+ },
+ {
+  "file": "worker-begin-call.json",
+  "definition": "begin_call",
+  "valid": true
+ },
+ {
+  "file": "worker-window-success.json",
+  "definition": "window_result",
+  "valid": true
+ },
+ {
+  "file": "worker-window-retryable.json",
+  "definition": "window_result",
+  "valid": true
+ },
+ {
+  "file": "draft-import.json",
+  "definition": "draft_import",
+  "valid": true
+ },
+ {
+  "file": "finding-ack.json",
+  "definition": "finding_ack",
+  "valid": true
+ },
+ {
+  "file": "idempotency-conflict.json",
+  "definition": "error_response",
+  "valid": true
+ },
+ {
+  "file": "features-enable.json",
+  "definition": "feature_write",
+  "valid": true
+ },
+ {
+  "file": "worker-register.json",
+  "definition": "worker_register",
+  "valid": true
+ },
+ {
+  "file": "input-manifest.json",
+  "definition": "input_manifest",
+  "valid": true
+ },
+ {
+  "file": "materialization.json",
+  "definition": "materialization",
+  "valid": true
+ },
+ {
+  "file": "invalid-frame-time.json",
+  "definition": "materialization",
+  "valid": false
+ },
+ {
+  "file": "task-queued.json",
+  "definition": "task_response",
+  "valid": true
+ },
+ {
+  "file": "invalid-window-counts.json",
+  "definition": "task",
+  "valid": false
+ },
+ {
+  "file": "profile-check-claim.json",
+  "definition": "profile_check_claim",
+  "valid": true
+ },
+ {
+  "file": "profile-check-complete.json",
+  "definition": "profile_check_complete",
+  "valid": true
+ },
+ {
+  "file": "formal-event.json",
+  "definition": "formal_event",
+  "valid": true
+ },
+ {
+  "file": "invalid-formal-attrs.json",
+  "definition": "formal_event",
+  "valid": false
+ },
+ {
+  "file": "model-annotation-clip-label.json",
+  "definition": "model_annotation",
+  "valid": true
+ },
+ {
+  "file": "invalid-no-label-no-note.json",
+  "definition": "model_annotation",
+  "valid": false
+ }
 ]

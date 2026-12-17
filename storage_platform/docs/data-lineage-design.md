@@ -1221,9 +1221,135 @@ CSV列顺序固定为row_type,query_id,as_of_registration_seq,observed_at,entity
 runtime_basis,is_inherited,path_json,evidence_ids_json,gap_codes_json,truncated,truncation_reasons_json。
 数组/实体列使用紧凑JSON，布尔输出true/false，REPORT行的entity_json=null、classification为空，其余缺口仍填写。
 
-报告与登记记录默认保留至人工清理。报告purge仅释放自己的Blob引用，保留轻量墓碑，GET/导出410。
+报告与登记记录默认保留至人工清理。报告purge在逻辑上释放自己的Blob引用并保留轻量墓碑，GET/导出410；
+物理 Blob 释放按 §13.3.1 的两阶段设计执行，当前尚未实现/验收。
 每项目最多10000份未清理报告，触顶429；不后台静默删除旧报告。规范事实和冲突历史首版无物理删除接口。
-源证据不因血缘自动永久pin，源删除保留摘要；运行中导入和已保存报告的自有Blob仍受引用保护。
+源证据不因血缘自动永久pin，源删除保留摘要；运行中导入和已保存报告的自有Blob按 §13.3.1 受引用保护
+（新报告由 typed hold，legacy 仅 protection-only）。
+
+#### 13.3.1 报告 Blob 保护与回收（P2 目标设计）
+
+本节是待实现设计，不是现状。现有血缘报告路径已有正文 Blob 发布编码、读取、墓碑/配额维护和
+`lineage_report_audit.h` 只读判定；审计不写键、不授权 GC，`legacy_unprotected` 只是
+“没有已落盘 owner”，不是删除授权。staging、typed owner/Phase A hold、legacy adoption 与
+Phase B 回收均未实现/未验收。cv11/24 命令字节、apply 分支和已有 v1/v2 记录语义不变；
+新增键只由新固定版本 op 写；实现时不改共享命令版本常量、parser/SDK 或通用对象读取语义；
+通用对象写入仅增加 reservation 冲突拒绝，不改变既有对象内容/摘要规则。
+
+**ID、保留与落点。** 不引入 `report-` 前缀；复用现有 opaque 32hex 对象 ID，避免 parser、SDK、
+读取与对象校验的全面改动。stage op 用真实 replicated typed reservation 分配 ID：写
+`lineage/report-stage/<seg(blob)>`，并检查 owner/object 冲突；通用对象/块写入在 `put_object`
+前必须拒绝已有 report-stage/owner 的 ID，stage/publish 也必须拒绝已有 object/owner 的 ID。
+报告语义只由 typed owner 表达，不靠 ID 形状。复用现有 CF，不新增 CF：
+
+| 键族（CF） | 作用 |
+|---|---|
+| `lineage/report-stage/<seg(blob)>`（meta） | 写前 reservation：stage epoch、content identity、chunk/代际计划、目标副本、状态 |
+| `lineage/report-owner/<seg(blob)>`（meta） | typed owner/hold：`owner_kind=report`、project/query/blob/sha/size、generation、state、adopted、gc_eligible |
+| `lineage/report-retire/<seg(blob)>`（meta） | Phase B 精确证明：owner generation、purged revision、object digest、chunk 集/代际 |
+| `lineage/query/<len>:<project>/<query_id>`（meta） | 现有 v2 receipt；不新增字段 |
+| `lineage/quota/<project>`、`lineage/report-staging/<project>`（meta） | `reports` 计数；staging 数量/字节与保留的歧义 stage |
+| `object/<blob>/chunk/<index>`（meta）、`chunkref/`（chunkrefs）、`chunkgc_pending/`（chunks） | 权威 hold、反向索引与既有逐代回收 |
+| 幂等回执（idempotency） | 发布/清理重放 |
+
+不写 `blob-owner/`：该键族是数据包归属，不是报告 hold；`chunkref/` 的 `o`/`s` 与
+`blob-owner/` 都不能当作报告保护或删除授权。
+
+**Phase A：写前 hold，禁止泛化 orphan 清理。** Phase A 只保护，不物理删除对象/块。
+
+1. **STAGE**：计算规范报告、`query_id`、摘要/大小（≤16MiB），在项目内分配单调 stage
+   generation 和 32hex 对象 ID。apply 严格读取报告记录和 `lineage/quota/<project>`：
+   已有可见同摘要报告返回 `already_received`；已清理 410；异内容 409。staging 上限建议
+   `LINEAGE_REPORT_STAGING_MAX_COUNT_PER_PROJECT=64`、
+   `LINEAGE_REPORT_STAGING_MAX_BYTES_PER_PROJECT=268435456`；超限 429/413，损坏计数 fail closed。
+   **保留的歧义 stage 也计入 count/bytes；不得靠丢弃未验证 hold 腾容量。**
+   stage 记录与全部 chunk hold 必须在写任何副本文件前落盘；hold 未齐不得开始副本写入。
+2. **写前 hold**：对每个 chunk index，在写任何副本文件前持久化 exact stage epoch、content
+   identity（chunk_id/sha/length）、generation reservation、target replica list，并写
+   `object/<blob>/chunk/<index>` 权威 hold；启用索引时同批写 `chunkref/<chunk>/o/<blob>/<index>`。
+   hold 值至少含 `chunk_id`/`length`/`generation`/stage epoch/target replica list；既有 GC
+   只取 `chunk_id`，附加字段不影响引用枚举。该键族由现有
+   `collectAuthoritativeChunkRefs`/`decodeObjectFamilyChunkRefs` 读取，泛化 orphan sweep
+   会把它算作引用。Phase A 失败/放弃的 stage 仍被 hold 保护，不得落入 generic orphan sweep；
+   Phase A 不清理这些 hold，容量按 count/bytes 封顶并在满时拒绝新 stage。只有后续独立精确
+   放弃流程/Phase B 证明才可交换其精确 chunk 集，或继续保留。
+3. **写副本**：持 hold 写文件/复制；现有块提交路径不得用缺少 stage 元数据的值覆盖该 hold
+   （同键写必须保持 stage epoch/generation/replica list），只补充块记录/代际。失败即返回；
+   stage 与 hold 保留，不写 receipt/owner/配额，同请求可复用精确 stage，其他情况保留待审计。
+4. **PUBLISH**：不使用 generic final `put_object`。一个新 publish applyBatch 一次安装
+   COMMITTED object 记录、最终 `object/<blob>/chunk/<index>` holds、`chunkref/` 反向引用、
+   报告 v2 receipt、typed owner `HELD`、`reports+1`、staging 计数/字节释放与幂等回执；同批用
+   最终 hold 覆盖 stage hold（同键交换）并删 stage-only 键，保证没有“最后一个 hold 消失”的窗口。
+   任一项失败则整批不生效：stage/hold 保留，报告、owner、配额均不写。
+
+**失败与 purge 状态。** STAGE 拒绝 = 不写文件；写文件失败 = stage/hold 保留；PUBLISH 失败 =
+对象/hold/stage 保留但报告不可见；以上均不进入 orphan sweep。新 purge op 在同一批次写轻量
+墓碑、`reports-1`、owner `PURGED` 与 `purged_revision`；不物理删除对象/块。读取见墓碑即 410。
+legacy 无 owner 时 purge 只写墓碑和配额，不补造 owner。发布重试遇到已清理 query 返回 410，
+不得借同摘要复活。
+
+**启用 fence。** 新增 replicated `report_blob_gate` 状态，由独立固定 op 登记；在其 apply 条目
+之前，旧 cv11/24 日志按原字节重放。新 stage/publish 只在 gate 启用后可用。启用后，旧 publish
+只能对已存在且无 typed/adopted row 的 legacy 报告做幂等重放，不得新建报告键；目标已有
+typed/adopted row 时返回 409 且不写。旧 cv11/24 purge 在写墓碑/配额前必须检查
+typed/adopted row；命中即 409，不得用旧墓碑覆盖 typed record。任何路径都不得从 legacy
+tombstone 推断 owner 或 PURGED；typed row 与 legacy tombstone 并存时保留并记 gap，
+Phase B 跳过。
+
+**Legacy adoption（只保护）。** Phase A 维护 op 按页扫描可见 v2 记录；报告记录、
+`report_blob_id`、对象 tenant/COMMITTED/摘要/大小全部精确一致才写 typed owner
+`adopted=true`、`gc_eligible=false`、`state=HELD`，不改记录、revision 或配额。v1 内联无
+Blob owner；已清理、损坏、缺对象、异项目、同一 blob 多报告引用等歧义记 gap、不写 owner、
+保留对象。adoption 永不授权 GC。
+
+**Phase B：原子交换，不先删对象再 `releaseChunks`。** Phase A 完成后才启用。候选仅限
+owner `state=PURGED`、`gc_eligible=true`、`adopted=false`、exact generation 的 typed 报告；
+报告墓碑 `purged_revision` 与 owner 一致，object digest/chunk 集与记录一致。
+变更前做权威引用检查：object holds、chunkrefs、OPEN/ASSEMBLING 会话、其他在途 stage
+reservation/assembly 全部计入，包括 stage 记录中已预留但尚未落 hold 的 chunk/代际；
+只排除本报告自己的精确 hold。每个 chunk 必须由本报告独占且
+当前代际与记录代际精确相等；出现任何其他引用、共享、旧/歧义、未注册/不完整、或在登记前
+已存在的文件窗口而未独立证明者，保留对象与全部 hold，不进入 GC。
+检查通过后，一个 applyBatch 原子地把每个精确代际交换为现有 v2 删除意图（与
+`delete_chunks_v2` 同一写集）：写 `chunkgc/<chunk>` 墓碑、推进 `chunkgen` max_gc、写
+`chunkgc_pending/<chunk>/<be64 generation>`（generation/target replica list 取 hold 记录），
+并删 chunk 记录；同批删除报告 object 记录、本报告 own `object/<blob>/chunk/<index>` holds、
+own `chunkref/` 与 stage 键，owner 置 `RETIRING`。删除目标只取 final hold 记录的 exact
+generation；chunk 记录当前代际只作等值
+核对，绝不重读 latest generation 决定删除。任何代际/引用/摘要不符则整批放弃并保留。之后由
+现有 `processPendingChunkGcV2`/`ChunkRetireOutcome` 逐副本 retirement：仅
+`kDeleted`/`kAlreadyAbsent`/`kNewerPreserved` 算确认，`kRetry` 保留 pending；全部确认后
+owner 置 `RETIRED`，报告墓碑保留。
+
+**设计决定。** D1：32hex opaque ID + replicated typed reservation，不引入前缀。
+D2：Phase A hold 放现有 `object/<id>/chunk/<index>` 键族，靠既有 GC/反向引用枚举生效。
+D3：发布不用 generic `put_object`，object/report/owner/receipt/quota/staging 同一 applyBatch。
+D4：Phase B 用一次原子交换复用 `chunkgc`/`max_gc`/`chunkgc_pending`，不先删对象后 `releaseChunks`。
+D5：legacy/共享/歧义/未注册/登记前文件窗口一律保留；启用后旧 publish/purge 先 fence。
+
+**判定用例。**
+
+| 用例 | 期望 |
+|---|---|
+| 新报告 happy path | STAGE→写前 hold→副本写入→PUBLISH 单批 receipt/owner/quota；无 hold 空窗 |
+| staging/quota 超限 | 写文件前拒绝；保留的歧义 stage 仍占 count/bytes |
+| 写文件失败 | stage/hold 保留；无 receipt/owner/quota；不进入 generic orphan sweep |
+| PUBLISH 失败 | stage/hold 保留；报告不可见；无 owner/配额；可复用精确 stage |
+| 同 query 同摘要/已 purge 重试 | 幂等返回或 410；不覆盖、不复活 |
+| purge | 墓碑+配额递减+owner PURGED 单批；不物理删除；读取 410 |
+| 启用后旧 publish/purge 命中 typed/adopted | 409 且不写；不得用 legacy tombstone 推 owner/PURGED |
+| legacy 可见 v2 无 owner | adoption 写 adopted HELD、gc_eligible=false；记录/配额不变 |
+| Phase B 精确独占 | 单批交换 tombstone/max_gc/pending；逐副本确认后 owner RETIRED |
+| Phase B 共享/歧义/未注册/登记前窗口 | 整对象与 hold 保留，不进入 GC |
+
+**已知证明缺口。**
+
+- 当前只有只读审计和发布编码；没有 staging/owner/Phase A hold/Phase B 写入路径或活跃报告 GC。
+- 未验证真实多节点逐副本 retirement、崩溃/掉电、RPC 不可达、部分副本失败与报告专用引用检查。
+- 未验证 replicated gate、旧 publish/purge fence、混合版本旧 Leader 行为及历史重放边界。
+- 未盘点 legacy 报告与 retained ambiguous stage 数量；adoption 未实现，容量/配额压力未验收。
+- 未审计所有通用对象/块写入路径对 report-stage/owner reservation 的冲突拒绝；也未证明
+  报告 retire 与 orphan/快照/在线重建并发无删除竞态。
 
 ## 14. 引擎接口、复制和运维
 
@@ -1272,11 +1398,16 @@ getLineageEvidence/list/get/resolveLineageConflict、create/getLineageBackfill�
 
 ### 14.3 命令版本、快照和索引
 
-当前源码 `include/engine/command.h` 的最高版本为 `kCurrentCommandVersion=11`；
-已登记的 QC 固定使用 cv=10（安全阈值 9、写请求/配置/提交/能力领取均为 10），血缘固定使用
-`kLineageCommandVersion=11`，均不得回改。
-尚未实现的 AI 命令仅预留 cv=12；仓库内没有对应常量、op 登记或 apply 分支，该预留不计入当前
-节点能力，也不得据此抬高最高版本或放行 AI 写入（2026-11-17 核对）。
+当前源码 `include/engine/command.h` 的最高版本为 `kCurrentCommandVersion=44`（2026-12-07
+核对；旧文“当前最高版本 11”是已过期的历史快照）。最高版本只表示本二进制可理解的命令版本
+上限，不改变各命令的固定字面版本：QC 固定使用 cv=10（安全阈值 9、写请求/配置/提交/能力
+领取均为 10），血缘固定使用 `kLineageCommandVersion=11`，血缘维护固定使用
+`kLineageMaintenanceCommandVersion=24`，均不得回改；当前最高版本由主动学习 cv41/42/43 与自动 Placement cv44
+等独立登记的固定字面量抬高，不改变旧命令语义。
+
+历史记录：AI 曾仅预留 cv=12、血缘曾讨论 cv=13 协议草案；二者在仓库内仍无对应登记常量与
+apply 分支，属未实现的早期预留，不计入当前节点能力，也不得据此放行对应写入。已落盘的
+QC=10、血缘=11、血缘维护=24 不回改。
 
 `quality_interpretation_version=2` 一类语义版本字段只解决**历史回放**区分，不阻止运行中的旧
 cv=10 或旧血缘 cv=11 写入方忽略新字段而混跑分叉；启动水位是事后防降级，不证明提交前能力。

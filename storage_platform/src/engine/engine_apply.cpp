@@ -84,9 +84,82 @@ private:
     bool m_bFinalized = false;
 };
 
+/**
+ * @brief 精确 CV45 允许携带的生产者形状。
+ *
+ * CV45 只覆盖原生 producer 边界。任何其它 op 带 45 都必须 halt，防止无关命令借版本号
+ * 在没有 marker/outbox 的情况下抬高水位。失败/心跳/回收/停用等 no-fact 形状不在允许集。
+ */
+bool isAtomicOutboxProducerCv45(const std::string &strOp, const Json &js) {
+    if (strOp == cmd::kPublishVersion || strOp == cmd::kPublishVersionV2 ||
+        strOp == cmd::kPublishVersionV3) {
+        return true;
+    }
+    if (strOp == cmd::kTransitionConversion) {
+        Json jsTask;
+        try {
+            const auto iterTask = js.find("task_json");
+            if (iterTask == js.end()) {
+                return false;
+            }
+            if (iterTask->is_string()) {
+                jsTask = parseJsonStrict(iterTask->get<std::string>(), "task_json");
+            } else if (iterTask->is_object()) {
+                jsTask = *iterTask;
+            } else {
+                return false;
+            }
+        } catch (const std::exception &) {
+            return false;
+        }
+        return jsTask.value("state", "") == "SUCCEEDED";
+    }
+    if (strOp == cmd::kSubmitAnnotationEpisode ||
+        strOp == "submit_annotation_episode_v2" ||
+        strOp == cmd::kSubmitAnnotationEpisodeV3 ||
+        strOp == cmd::kSubmitAnnotationEpisodeAi) {
+        return true;
+    }
+    if (strOp == "quality_workflow") {
+        const std::string strOperation = stringOrEmpty(js, "operation");
+        return strOperation == "review" || strOperation == "snapshot-freeze";
+    }
+    return false;
+}
+
+bool isAtomicOutboxCv45Command(const std::string &strOp, const Json &js) {
+    return strOp == cmd::kLineageAtomicOutboxActivateV1 ||
+           isAtomicOutboxProducerCv45(strOp, js);
+}
+
+/**
+ * @brief cv47 只允许已登记的 report Blob / Phase B op；其它 op 不得借版本号施加。
+ *
+ * gate 激活与 retire/adopt/retire-scan 是全局管理/维护动作；stage/chunk-commit/
+ * publish/purge 都必须走各自 apply 分支的精确 gate/fence/幂等校验。这里只登记精确
+ * op，不提供通用 forward/bypass 形状。
+ */
+bool isLineageReportBlobCv47Command(const std::string &strOp) {
+    return strOp == cmd::kLineageReportBlobGateActivateV1 ||
+           strOp == cmd::kLineageReportBlobRetireGateActivateV1 ||
+           strOp == cmd::kLineageReportBlobRetire ||
+           strOp == cmd::kLineageReportBlobRetireComplete ||
+           strOp == cmd::kLineageReportBlobAdoptScan ||
+           strOp == cmd::kLineageReportBlobRetireScan ||
+           strOp == cmd::kLineageReportBlobStageV1 ||
+           strOp == cmd::kLineageReportBlobChunkCommitV1 ||
+           strOp == cmd::kLineageReportBlobPublishV1 ||
+           strOp == cmd::kLineageReportBlobPurgeV1;
+}
+
 }  // namespace
 
 std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string &strCommand) {
+    return applyCommand(u64Index, strCommand, 0);
+}
+
+std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string &strCommand,
+                                            uint64_t u64EntryTerm) {
     // fail-stop：已 halt 后不再执行任何命令。applyCommitted 已短路，
     // 正常路径不会走到这里；此处重复防护以免测试缝/未来调用点绕过。诊断字段在锁内读取。
     if (m_bApplyHalted.load()) {
@@ -126,10 +199,79 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
     if (u64CommandVersion == 12 || u64CommandVersion == 13) {
         return haltApply(strOp, u64Index);
     }
+    // cv45 只能出现在独立激活 op 或明确的原生 producer 形状上。其它命令即使版本上限已
+    // 认识 45，也不得借该版本号施加；失败/回收/停用等 no-fact 形状也不在允许集。
+    if (u64CommandVersion == cmd::kAtomicOutboxCommandVersion &&
+        !isAtomicOutboxCv45Command(strOp, js)) {
+        return haltApply(strOp, u64Index);
+    }
+    if (strOp == cmd::kLineageAtomicOutboxActivateV1 &&
+        u64CommandVersion != cmd::kAtomicOutboxCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // cv46 只能出现在投影 op 上；投影 op 也只接受精确 46。旧组合/手工构造不得借版本号
+    // 把新 op 当成旧维护命令，或把旧命令按投影语义施加。
+    if (u64CommandVersion == cmd::kLineageProjectionCommandVersion &&
+        strOp != cmd::kLineageProjectionV1) {
+        return haltApply(strOp, u64Index);
+    }
+    if (strOp == cmd::kLineageProjectionV1 &&
+        u64CommandVersion != cmd::kLineageProjectionCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
+    // cv47 只能出现在五个独立 report Blob op 上；这些 op 也只接受精确 47。
+    if (u64CommandVersion == cmd::kLineageReportBlobCommandVersion &&
+        !isLineageReportBlobCv47Command(strOp)) {
+        return haltApply(strOp, u64Index);
+    }
+    if (isLineageReportBlobCv47Command(strOp) &&
+        u64CommandVersion != cmd::kLineageReportBlobCommandVersion) {
+        return haltApply(strOp, u64Index);
+    }
     // 主动学习只有一个合法命令版本：旧 op 固定 cv=14，类型化结果 op 固定 cv=15。
     // 错误版本的对应 op 不得按其它版本的语义施加。
+    // cv49 严格复采结项/取消恢复/范围检查边界：只允许精确的复采与采集受影响操作使用，
+    // 旧 <=48 命令沿用各自历史语义，避免升级后重放历史日志出现副本分叉。
+    const std::string strSubOp = stringOrEmpty(js, "operation");
+    const bool bRecollectionStrictCv49 =
+        u64CommandVersion == cmd::kRecollectionStrictCloseCommandVersion;
+    const auto fnIsRecollectionStrictCv49 = [&]() -> bool {
+        if (strOp == cmd::kActiveLearningV1 || strOp == cmd::kActiveLearningProposalV1) {
+            return strSubOp == "plan-confirm";
+        }
+        if (strOp == cmd::kCollectionTaskV1) {
+            return strSubOp == "create" || strSubOp == "confirm" ||
+                   strSubOp == "assign" || strSubOp == "close" ||
+                   strSubOp == "reopen" || strSubOp == "issue";
+        }
+        if (strOp == cmd::kCollectionTaskV2) {
+            return strSubOp == "confirm" || strSubOp == "assign" ||
+                   strSubOp == "close" || strSubOp == "reopen" ||
+                   strSubOp == "issue" || strSubOp == "activate" ||
+                   strSubOp == "order-revise" || strSubOp == "cancel-request" ||
+                   strSubOp == "cancel-confirm";
+        }
+        if (strOp == cmd::kCollectionTaskAttributionV2) {
+            return strSubOp == "close";
+        }
+        if (strOp == cmd::kCollectionTaskCompletionV1) {
+            return strSubOp == "close" || strSubOp == "cancel-request" ||
+                   strSubOp == "cancel-confirm" || strSubOp == "confirm" ||
+                   strSubOp == "assign" || strSubOp == "issue" ||
+                   strSubOp == "reopen" || strSubOp == "activate" ||
+                   strSubOp == "order-revise";
+        }
+        if (strOp == cmd::kCollectionTaskPlanV1) {
+            return strSubOp == "create";
+        }
+        return false;
+    };
+    if (bRecollectionStrictCv49 && !fnIsRecollectionStrictCv49()) {
+        return haltApply(strOp, u64Index);
+    }
     if (strOp == cmd::kActiveLearningV1 &&
-        u64CommandVersion != cmd::kActiveLearningCommandVersion) {
+        u64CommandVersion != cmd::kActiveLearningCommandVersion &&
+        !(bRecollectionStrictCv49 && strSubOp == "plan-confirm")) {
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kActiveLearningTypedResultV1 &&
@@ -142,18 +284,38 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         u64CommandVersion != cmd::kActiveLearningRecollectionRecheckCommandVersion) {
         return haltApply(strOp, u64Index);
     }
-    // 采集任务与执行单管理自 cv=17 起才存在：只接受精确的 17，低版本号不得按该 op
-    // 施加，旧 op 也不会被解释成采集任务命令。
+    if ((strOp == cmd::kActiveLearningProposalV1) !=
+        (u64CommandVersion == cmd::kActiveLearningProposalCommandVersion ||
+         (bRecollectionStrictCv49 && strOp == cmd::kActiveLearningProposalV1 &&
+          strSubOp == "plan-confirm"))) {
+        return haltApply(strOp, u64Index);
+    }
+    // cv43 是待标注提案的独立 op/版本：不允许 cv41 复采提案与 cv43 待标注提案互相
+    // 借用语义或错误版本重放。
+    if ((strOp == cmd::kActiveLearningAnnotationProposalV1) !=
+        (u64CommandVersion == cmd::kActiveLearningAnnotationProposalCommandVersion)) {
+        return haltApply(strOp, u64Index);
+    }
+    if ((strOp == cmd::kActiveLearningRecollectionCancelV1 ||
+         strOp == cmd::kCollectionTaskRecollectionSettlementV1) !=
+        (u64CommandVersion == cmd::kRecollectionSettlementCommandVersion)) {
+        return haltApply(strOp, u64Index);
+    }
+    // 采集任务与执行单管理自 cv=17 起才存在：除显式 cv49 严格复采结项/恢复写操作外，
+    // 只接受各自原始命令版本，低/错版本号不得施加。
     if (strOp == cmd::kCollectionTaskV1 &&
-        u64CommandVersion != cmd::kCollectionTaskCommandVersion) {
+        u64CommandVersion != cmd::kCollectionTaskCommandVersion &&
+        !(bRecollectionStrictCv49 && fnIsRecollectionStrictCv49())) {
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskV2 &&
-        u64CommandVersion != cmd::kCollectionTaskV2CommandVersion) {
+        u64CommandVersion != cmd::kCollectionTaskV2CommandVersion &&
+        !(bRecollectionStrictCv49 && fnIsRecollectionStrictCv49())) {
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskPlanV1 &&
-        u64CommandVersion != cmd::kCollectionTaskPlanCommandVersion) {
+        u64CommandVersion != cmd::kCollectionTaskPlanCommandVersion &&
+        !(bRecollectionStrictCv49 && fnIsRecollectionStrictCv49())) {
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskAttributionV1 &&
@@ -161,7 +323,8 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskAttributionV2 &&
-        u64CommandVersion != cmd::kCollectionTaskAttributionV2CommandVersion) {
+        u64CommandVersion != cmd::kCollectionTaskAttributionV2CommandVersion &&
+        !(bRecollectionStrictCv49 && fnIsRecollectionStrictCv49())) {
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskOrderReportV1 &&
@@ -169,7 +332,8 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         return haltApply(strOp, u64Index);
     }
     if (strOp == cmd::kCollectionTaskCompletionV1 &&
-        u64CommandVersion != cmd::kCollectionTaskCompletionCommandVersion) {
+        u64CommandVersion != cmd::kCollectionTaskCompletionCommandVersion &&
+        !(bRecollectionStrictCv49 && fnIsRecollectionStrictCv49())) {
         return haltApply(strOp, u64Index);
     }
     // AI 配置、旧任务创建与过期只接受精确 cv=27；旧/中间版本号不得按该 op 施加。
@@ -248,9 +412,11 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         u64CommandVersion != cmd::kAiAnnotationDraftCommandVersion) {
         return haltApply(strOp, u64Index);
     }
-    // 带来源的正式提交只接受精确 cv=32；不得用旧提交 op 解释。
+    // 带来源的正式提交只接受精确 cv=32；cv45 是激活后的 producer 边界，仍保留 AI 字段
+    // 复核。不得用旧提交 op 解释。
     if (strOp == cmd::kSubmitAnnotationEpisodeAi &&
-        u64CommandVersion != cmd::kAiAnnotationSubmitCommandVersion) {
+        u64CommandVersion != cmd::kAiAnnotationSubmitCommandVersion &&
+        u64CommandVersion != cmd::kAtomicOutboxCommandVersion) {
         return haltApply(strOp, u64Index);
     }
     // 预览重绑只接受精确 cv38；低/中间版本不得按该 op 施加。
@@ -307,6 +473,13 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
         u64CommandVersion != cmd::kStateConsistencyCommandVersion) {
         return haltApply(strOp, u64Index);
     }
+    // cv48 只允许两个独立 QC Worker 就绪 op；它们也只接受精确 48。旧组合/手工构造
+    // 不得借版本号把新 op 按旧语义施加，或把旧命令按就绪语义施加。
+    const bool bQcReadinessOp = strOp == cmd::kQcWorkerReadinessSetV1 ||
+                                strOp == cmd::kQcWorkerHeartbeatV1;
+    if (bQcReadinessOp != (u64CommandVersion == cmd::kQcWorkerReadinessCommandVersion)) {
+        return haltApply(strOp, u64Index);
+    }
     // 旧错误日志的窄范围恢复语义（cv=9 恢复节见 docs/distributed-operations.md，
     // 发布门槛见 docs/release-acceptance.md；均不涉及本文件的一般 fail-stop 规则）
     //
@@ -334,11 +507,19 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
     // 按结果决定是否承认（storage_failure / apply_halted 不得推进；它们表示本节点未真正施加）。
     // - 水位是 max(存量, 本命令 cv)：重放同一命令幂等，且 apply 不读时钟/配置（确定性）。
     // - 成对守卫：命令体抛异常时由析构补 finalize(false)（见 ApplyVersionScope）。
-    ApplyVersionScope versionScope(m_meta.get(), u64InterpretVersion);
+    // - cv45 的 pending 必须从 0 开始：激活 apply 只在唯一合法批次前调用
+    //   beginApplyCommand(45)；生产者不提升水位，避免业务拒绝留下 markerless 水位。
+    uint64_t u64VersionScope = u64InterpretVersion;
+    if (u64CommandVersion == cmd::kAtomicOutboxCommandVersion &&
+        isAtomicOutboxCv45Command(strOp, js)) {
+        u64VersionScope = 0;
+    }
+    ApplyVersionScope versionScope(m_meta.get(), u64VersionScope);
     bool bFeedbackLegacyNarrow = false;
     std::string strResult;
     try {
-        strResult = applyCommandBody(u64Index, strOp, js, &bFeedbackLegacyNarrow);
+        strResult = applyCommandBody(u64Index, u64EntryTerm, strOp, js,
+                                     &bFeedbackLegacyNarrow);
     } catch (const std::exception &errApply) {
         // 命令体抛出说明本节点无法施加该命令（命令形状/CF 损坏、内存不足）
         //
@@ -392,8 +573,8 @@ std::string DistributedEngine::applyCommand(uint64_t u64Index, const std::string
     return strResult;
 }
 
-std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::string &strOp,
-                                                const Json &js,
+std::string DistributedEngine::applyCommandBody(uint64_t u64Index, uint64_t u64EntryTerm,
+                                                const std::string &strOp, const Json &js,
                                                 bool *pbFeedbackLegacyNarrow) {
     if (js.contains("request_authorization")) {
         const Json &jsActor = js["request_authorization"];
@@ -595,7 +776,10 @@ std::string DistributedEngine::applyCommandBody(uint64_t u64Index, const std::st
                                "装配块登记必须携带装配代次（put_chunk_v3）", Json::object());
         }
         const Json jsPlacement = placementState();
-        if (jsPlacement.value("state", "IDLE") == "RUNNING" ||
+        // PLANNING 是自动 Placement 的权威写暂停：完整块扫描期间不得出现新的 committed
+        // 块登记。手动 RUNNING 的既有拒绝保持逐字节不变。
+        const std::string strPlacementState = jsPlacement.value("state", "IDLE");
+        if (strPlacementState == "RUNNING" || strPlacementState == "PLANNING" ||
             js.value("placement_epoch", 0ULL) != jsPlacement.value("epoch", 0ULL)) {
             return applyResult(false, "reservation_stale", "Placement 代次已变化或迁移中", Json::object());
         }
@@ -1222,9 +1406,17 @@ if (strOp == cmd::kDeleteLoginAttempt) {
     if (strOp == cmd::kCreateQualityProjectConfig || strOp == cmd::kSetQualityProjectActivation) {
         return applyQualityProjectCommand(js);
     }
-    if (strOp == cmd::kLineageMaintenanceV1 || strOp == cmd::kLineageQueryPurgeV2) {
-        // 把实际 apply 索引带入 cv24/cv26 维护命令，供分页/回收/复核排空在崩溃重放时
-        // 做精确幂等判定（cv26 续租终结也依赖同一 authoritative 索引）。
+    if (strOp == cmd::kQcWorkerReadinessSetV1) {
+        return applyQcWorkerReadinessEnrollment(js, u64Index);
+    }
+    if (strOp == cmd::kQcWorkerHeartbeatV1) {
+        return applyQcWorkerReadinessHeartbeat(js, u64Index, u64EntryTerm);
+    }
+    if (strOp == cmd::kLineageMaintenanceV1 || strOp == cmd::kLineageQueryPurgeV2 ||
+        strOp == cmd::kLineageProjectionV1 ||
+        isLineageReportBlobCv47Command(strOp)) {
+        // 把实际 apply 索引带入 cv24/cv26/46/47 维护命令，供分页/回收/复核排空/投影目标代/
+        // 报告 Blob stage generation 的崩溃重放与 chunk 预约判定使用同一 authoritative 索引。
         Json jsWithIndex = js;
         jsWithIndex["apply_index"] = u64Index;
         return applyLineageCommand(jsWithIndex);
@@ -1236,7 +1428,8 @@ if (strOp == cmd::kDeleteLoginAttempt) {
         jsWithIndex["apply_index"] = u64Index;
         return applyLineageCommand(jsWithIndex);
     }
-    if (strOp == cmd::kLineageAdmin || strOp == cmd::kLineageIngest ||
+    if (strOp == cmd::kLineageAtomicOutboxActivateV1 ||
+        strOp == cmd::kLineageAdmin || strOp == cmd::kLineageIngest ||
         strOp == cmd::kLineageImportCommit || strOp == cmd::kLineageConflictResolve ||
         strOp == cmd::kLineageRebuild || strOp == cmd::kLineageBackfillTask || strOp == cmd::kLineageOutboxAck || strOp == cmd::kLineageReviewDrain || strOp == cmd::kLineageImportState || strOp == cmd::kLineageImportTransition || strOp == cmd::kLineageQueryPublish ||
         strOp == cmd::kLineageQueryPurge) {
@@ -1246,15 +1439,23 @@ if (strOp == cmd::kDeleteLoginAttempt) {
     // 主动学习人工工作流（cv=14）、类型化结果（cv=15）与复采复核（cv=16）：权限、
     // CAS、证据守卫与占用复核都在 apply 内完成，Blob 读取与外部解析已由 Leader 在提交前完成。
     if (strOp == cmd::kActiveLearningV1 || strOp == cmd::kActiveLearningTypedResultV1 ||
-        strOp == cmd::kActiveLearningRecollectionRecheckV1) {
+        strOp == cmd::kActiveLearningRecollectionRecheckV1 ||
+        strOp == cmd::kActiveLearningRecollectionCancelV1) {
         return applyActiveLearningCommand(js);
+    }
+    if (strOp == cmd::kActiveLearningProposalV1 ||
+        strOp == cmd::kActiveLearningAnnotationProposalV1) {
+        Json jsCommand = js;
+        jsCommand["apply_index"] = u64Index;
+        return applyActiveLearningCommand(jsCommand);
     }
     // 采集任务与执行单管理（cv=17）：权限、状态版本、执行单归属、固定 Episode 引用与
     // 证据守卫都在 apply 内复核；Blob 读取与外部解析已由 Leader 在提交前完成。
     if (strOp == cmd::kCollectionTaskV1) {
         return applyCollectionTaskCommand(js);
     }
-    if (strOp == cmd::kCollectionTaskV2) {
+    if (strOp == cmd::kCollectionTaskV2 ||
+        strOp == cmd::kCollectionTaskRecollectionSettlementV1) {
         return applyCollectionTaskV2Command(js);
     }
     if (strOp == cmd::kCollectionTaskPlanV1) {
@@ -1682,7 +1883,15 @@ uint64_t DistributedEngine::applyHaltedIndex() const {
 
 std::string DistributedEngine::applyCommandChecked(uint64_t u64Index,
                                                    const std::string &strCommand) {
-    std::string strResult = applyCommand(u64Index, strCommand);
+    // 单一口径：无任期调用点委托带任期重载（任期 0 = 该命令不使用日志项任期），
+    // 避免两处维护结构化失败判定。
+    return applyCommandChecked(u64Index, strCommand, 0);
+}
+
+std::string DistributedEngine::applyCommandChecked(uint64_t u64Index,
+                                                   const std::string &strCommand,
+                                                   uint64_t u64EntryTerm) {
+    std::string strResult = applyCommand(u64Index, strCommand, u64EntryTerm);
     // 落盘失败的失败结果不是业务裁决
     //
     // - 而是本节点无法推进状态机。

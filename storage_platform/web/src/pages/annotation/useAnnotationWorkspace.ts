@@ -41,6 +41,8 @@ import { useAnnotationStatus } from "./useAnnotationStatus";
 import { usePreviewIndex } from "./usePreviewIndex";
 import { useReviewQueue } from "./useReviewQueue";
 import { useNavGuardState } from "../../annotation/useNavGuardState";
+import { promoteClipLabel } from "./promoteClipLabel";
+import type { PromoteClipLabelResult } from "./promoteClipLabel";
 import { useAiAnnotationRun } from "../../ai/useAiAnnotationRun";
 import type {
   AiServerImportOutcome,
@@ -57,6 +59,7 @@ import {
 import {
   cloneEvents,
   makeEventId,
+  noteValidationError,
   resolveAnnotationKey,
   sortEvents,
   timelineDeleteAllowed,
@@ -83,15 +86,76 @@ function reviewRequiredFromSources(
     .map((source) => source.event_id);
 }
 
+/** 从 409 `label_not_promoted` 的 details 里读取服务端点名的未提升事件。 */
+function readEventIdList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const vIds: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item !== "") {
+      vIds.push(item);
+    } else if (item !== null && typeof item === "object") {
+      const strId = (item as Record<string, unknown>).event_id;
+      if (typeof strId === "string" && strId !== "") vIds.push(strId);
+    }
+  }
+  return vIds;
+}
+
+/**
+ * 汇总未提升标签的事件 ID。
+ *
+ * 优先使用服务端 details（`event_ids` / `unpromoted_event_ids` / `events`）点名的
+ * 事件；服务端未提供时回退为本地草稿里确实没有 label_id 的事件，保证提示可操作。
+ */
+function labelNotPromotedEventIds(
+  err: SpApiError,
+  vEvents: readonly AnnotationEvent[],
+): string[] {
+  const jsDetails = err.details as Record<string, unknown> | undefined;
+  if (jsDetails !== undefined && jsDetails !== null) {
+    for (const strKey of ["event_ids", "unpromoted_event_ids", "events"]) {
+      const vIds = readEventIdList(jsDetails[strKey]);
+      if (vIds.length > 0) return [...new Set(vIds)];
+    }
+    if (typeof jsDetails.event_id === "string" && jsDetails.event_id !== "") {
+      return [jsDetails.event_id];
+    }
+  }
+  return vEvents.filter((event) => !event.label_id).map((event) => event.event_id);
+}
+
+/**
+ * 找出本次编辑里第一条不合法的备注（编辑器侧守卫）。
+ *
+ * 只检查新增或被改动的 note：历史数据里若已有旧备注，不应因一次时间轴拖动而被整批
+ * 拒绝。长度/UTF-8 口径与服务端一致；控制字符（含换行）合法。
+ */
+function firstInvalidNotePatch(
+  vPrevEvents: readonly AnnotationEvent[],
+  vNextEvents: readonly AnnotationEvent[],
+): string | null {
+  const mapPrev = new Map(vPrevEvents.map((event) => [event.event_id, event]));
+  for (const event of vNextEvents) {
+    const optPrev = mapPrev.get(event.event_id);
+    if (optPrev !== undefined && optPrev.note === event.note) continue;
+    const strError = noteValidationError(event.note);
+    if (strError !== null) return strError;
+  }
+  return null;
+}
+
 /**
  * 用现有浏览器 prompt 收集一条人工修改理由；取消返回 null。
  * 仅接受非空且 UTF-8 ≤512 字节的输入，与服务端校验一致。
  */
-function promptAiEditReason(strLabel: string): string | null {
+function promptAiEditReason(
+  strLabel: string,
+  strContext = "AI 来源事件已被人工修改",
+): string | null {
   if (typeof window === "undefined" || typeof window.prompt !== "function") return null;
   for (;;) {
     const strInput = window.prompt(
-      `AI 来源事件「${strLabel}」已被人工修改。\n` +
+      `${strContext}「${strLabel}」。\n` +
       `请填写提交理由（必填，UTF-8 ≤ ${kAiReasonMaxBytes} 字节）；取消将不提交。`,
       "",
     );
@@ -150,7 +214,7 @@ export function useAnnotationWorkspace({
   const [strReadError, setReadError] = useState<string | null>(null);
   const auxDirtyRef = useRef(bAuxDirty);
   auxDirtyRef.current = bAuxDirty;
-  const { labels, labelRevision, saveLabels } = useLabels(api, setNote);
+  const { labels, labelRevision, saveLabels, applyLabelSet } = useLabels(api, setNote);
   const [busy, setBusy] = useState(false);
 
   // 编辑会话
@@ -183,6 +247,7 @@ export function useAnnotationWorkspace({
     | { kind: "submitting" }
     | { kind: "published"; version: number }
     | { kind: "conflict"; message: string; currentVersion?: number }
+    | { kind: "label_not_promoted"; message: string; eventIds: string[] }
   >({ kind: "idle" });
   // 撤销栈（§7 撤销）：只记录编辑历史，不入服务端。
   const undoRef = useRef<AnnotationEvent[][]>([]);
@@ -486,6 +551,13 @@ export function useAnnotationWorkspace({
       // revision 对应内容与提交成功后残留的编辑不一致。
       if (bBlockedFromEditing()) return;
       const sorted = sortEvents(next);
+      // 备注是自由文本但仍有界：长度按 UTF-8 字节、必须是合法 UTF-8（控制字符合法）。
+      // 在进入撤销栈与自动保存之前拦下，避免把服务端必拒的内容留在草稿里。
+      const strNoteError = firstInvalidNotePatch(events, sorted);
+      if (strNoteError !== null) {
+        setNote(`备注未保存：${strNoteError}`);
+        return;
+      }
       if (bCoalesce) {
         if (!gesturePushedRef.current) {
           undoRef.current.push(events);
@@ -510,7 +582,7 @@ export function useAnnotationWorkspace({
         episodeRecord,
       );
     },
-    [bBlockedFromEditing, episodeRecord, events, fnSyncAiOverlayIds, saver],
+    [bBlockedFromEditing, episodeRecord, events, fnSyncAiOverlayIds, saver, setNote],
   );
 
   // episode 记录变更（§11.1）：与事件共用草稿自动保存。
@@ -909,29 +981,28 @@ export function useAnnotationWorkspace({
         let nRevision = await saver.flush();
         // 异步返回后校验代际：期间切换了 episode/版本则丢弃结果。
         if (nGen !== nEditGenRef.current) return false;
-        // 服务端在每次 PUT 返回当前修订仍缺人工理由的 AI 来源事件。只在明确提交时
-        // 收集理由：为每个 review_required 事件填一条有界 UTF-8 理由，并用同一
-        // expected_revision 保存后再走原有提交；取消/失败都不自动提交。
-        const vReviewRequired = reviewRequiredRef.current.filter((strId) =>
-          events.some((event) => event.event_id === strId));
-        if (vReviewRequired.length > 0) {
+        const fnSaveAiReasons = async (
+          vEventIds: readonly string[],
+          strContext?: string,
+        ): Promise<boolean> => {
           const jsReasons: Record<string, string> = {};
-          for (const strEventId of vReviewRequired) {
+          for (const strEventId of vEventIds) {
             const optEvent = events.find((event) => event.event_id === strEventId);
-            const strLabel = optEvent?.label_name ?? optEvent?.label_id ?? strEventId;
-            const strReason = promptAiEditReason(strLabel);
+            if (optEvent === undefined) continue;
+            const strLabel = optEvent.label_name ?? optEvent.label_id ?? strEventId;
+            const strReason = promptAiEditReason(strLabel, strContext);
             if (strReason === null) {
-              setNote("已取消提交：AI 来源事件的修改理由未填写。草稿保留，不会自动提交。");
+              setNote("已取消提交：AI 来源事件未经确认。草稿保留，不会自动提交。");
               setSubmitState({ kind: "idle" });
               return false;
             }
             jsReasons[strEventId] = strReason;
           }
+          if (Object.keys(jsReasons).length === 0) return false;
           try {
             const jsReasonSaved = await api.saveAnnotationDraft(
               packageId, episode, strLease, nRevision, events, episodeRecord, jsReasons);
             if (nGen !== nEditGenRef.current) return false;
-            // 理由保存也是一次正常草稿 PUT：始终对齐 saver 修订号，避免后续保存冲突。
             nRevision = jsReasonSaved.draft_revision;
             saver.reset(nRevision);
             fnTrackAiProvenance(jsReasonSaved);
@@ -942,9 +1013,11 @@ export function useAnnotationWorkspace({
               setSubmitState({ kind: "idle" });
               return false;
             }
+            return true;
           } catch (errReason) {
             if (nGen !== nEditGenRef.current) return false;
-            if (errReason instanceof SpApiError && errReason.status === 409) {
+            if (errReason instanceof SpApiError &&
+                (errReason.code === "lease_conflict" || errReason.code === "draft_conflict")) {
               const strReason = errReason.code === "lease_conflict"
                 ? `编辑权已失效（租约过期或被接管）：${errReason.message}。请重新领取该 episode。`
                 : `草稿修订号冲突：${errReason.message}。请重新领取该 episode。`;
@@ -952,11 +1025,38 @@ export function useAnnotationWorkspace({
             }
             throw errReason;
           }
+        };
+        // 服务端在每次 PUT 返回当前修订仍缺人工理由的 AI 来源事件。只在明确提交时
+        // 收集理由：为每个 review_required 事件填一条有界 UTF-8 理由。
+        const vReviewRequired = reviewRequiredRef.current.filter((strId) =>
+          events.some((event) => event.event_id === strId));
+        if (vReviewRequired.length > 0 && !(await fnSaveAiReasons(vReviewRequired))) {
+          return false;
         }
-        const res = await api.submitAnnotation(
-          packageId, episode, strLease, nRevision, basePublishedVersion,
-          undefined, optReview as never,
-        );
+        let res;
+        try {
+          res = await api.submitAnnotation(
+            packageId, episode, strLease, nRevision, basePublishedVersion,
+            undefined, optReview as never,
+          );
+        } catch (submitError) {
+          if (!(submitError instanceof SpApiError) || submitError.code !== "ai_stale" ||
+              submitError.message !== "标签 revision 已变化") {
+            throw submitError;
+          }
+          const setEventIds = new Set(events.map((event) => event.event_id));
+          const vStaleSourceIds = [...new Set(aiSourcesRef.current
+            .filter((source) => source.state !== "REMOVED" && setEventIds.has(source.event_id))
+            .map((source) => source.event_id))];
+          if (vStaleSourceIds.length === 0) throw submitError;
+          const strContext = "项目标签集修订号已变化。请核对该 AI 来源事件仍符合当前标签含义并说明确认理由";
+          if (!(await fnSaveAiReasons(vStaleSourceIds, strContext))) return false;
+          if (nGen !== nEditGenRef.current) return false;
+          res = await api.submitAnnotation(
+            packageId, episode, strLease, nRevision, basePublishedVersion,
+            undefined, optReview as never,
+          );
+        }
         if (nGen !== nEditGenRef.current) return false;
         if (res.workflow) quality.accept(res.workflow);
         void quality.refresh();
@@ -980,6 +1080,19 @@ export function useAnnotationWorkspace({
         } else if (e instanceof SpApiError && e.code === "label_conflict") {
           setNote(`提交被拒：${e.message}。请重新选择标签后保存草稿再提交（§4.1）。`);
           setSubmitState({ kind: "idle" });
+        } else if (e instanceof SpApiError && e.code === "label_not_promoted") {
+          // 片段标签尚未提升为项目标签：这是可操作状态，不折进通用“提交失败”。
+          const vEventIds = labelNotPromotedEventIds(e, events);
+          const strIds = vEventIds.length > 0 ? vEventIds.join("、") : "（服务端未列出事件）";
+          setSubmitState({
+            kind: "label_not_promoted",
+            message: e.message,
+            eventIds: vEventIds,
+          });
+          setNote(
+            `提交被拒：${vEventIds.length} 个片段还没有对应的项目标签（label_not_promoted）：${strIds}。` +
+            `请先提升这些片段的标签再提交。`,
+          );
         } else if (e instanceof SpApiError && e.code === "qc_stale") {
           setNote("提交被拒：QC 依据的标注已变化（qc_stale）。草稿已保留，请刷新 QC 后重试（§5）。");
           setSubmitState({ kind: "idle" });
@@ -1032,6 +1145,73 @@ export function useAnnotationWorkspace({
       if (submitPromiseRef.current === p) submitPromiseRef.current = null;
     }
   }, [runSubmit]);
+
+  /**
+   * 把片段标签提升为项目标签并回绑事件（工作台绑定入口）。
+   *
+   * 先 flush 未保存草稿，再用最新草稿修订号做 CAS；标签创建/复用与回绑结果原样返回，
+   * 页面可据此展示“标签已创建但回绑失败”，且重试不会重复创建标签。
+   */
+  const promoteClipLabelForEpisode = useCallback(async (jsInput: {
+    eventIds: readonly string[];
+    name: string;
+    color?: string;
+    aiEditReason?: string;
+  }): Promise<PromoteClipLabelResult> => {
+    const vEventIds = [...jsInput.eventIds];
+    const fail = (strError: string, strCode: string | null = null): PromoteClipLabelResult => ({
+      ok: false, stage: "label", bLabelCreated: false, error: strError, code: strCode,
+      eventIds: vEventIds,
+    });
+    if (!bHasLease || leaseToken === null) return fail("当前没有 episode 编辑租约", "lease_conflict");
+    if (bBlockedFromEditing()) return fail("当前正在提交或导航，暂不能提升片段标签");
+    if (aiHistoryRef.current.current.size > 0) {
+      return fail("AI 草稿尚未持久化来源，不能提升片段标签；请先等服务端导入或删除 AI 盒子。");
+    }
+    let nRevision = saver.revision;
+    if (saver.hasPending) {
+      try {
+        nRevision = await saver.flush();
+      } catch (err) {
+        return fail(
+          `草稿保存失败：${err instanceof Error ? err.message : String(err)}`,
+          err instanceof SpApiError ? err.code : null,
+        );
+      }
+    }
+    const jsResult = await promoteClipLabel({
+      api,
+      packageId,
+      episode,
+      leaseToken,
+      expectedRevision: nRevision,
+      events: eventsRef.current,
+      episodeRecord,
+      eventIds: vEventIds,
+      name: jsInput.name,
+      color: jsInput.color,
+      aiSources: aiSourcesRef.current,
+      aiEditReason: jsInput.aiEditReason,
+      onLabelsChanged: applyLabelSet,
+    });
+    if (jsResult.ok) {
+      setEvents(jsResult.events);
+      resetSaver(jsResult.draftRevision, null);
+      setNLocalEditGeneration((n) => n + 1);
+      fnSyncAiOverlayIds(jsResult.events);
+      setNote(`已提升片段标签「${jsResult.label.name}」并保存草稿。`);
+    } else if (jsResult.stage === "label") {
+      setNote(`提升片段标签失败：${jsResult.error}`);
+    } else {
+      setNote(
+        `标签「${jsResult.label.name}」已就绪，但回绑事件保存失败：${jsResult.error}。` +
+        `可以直接重试；已创建的标签会被复用，不会重复创建。`,
+      );
+    }
+    return jsResult;
+  }, [api, applyLabelSet, bBlockedFromEditing, bHasLease, episode, episodeRecord,
+      fnSyncAiOverlayIds, leaseToken, packageId, resetSaver, saver, setNote]);
+
 
   // ---- 准备 ----
   const doPrepare = useCallback(async () => {
@@ -1169,6 +1349,7 @@ export function useAnnotationWorkspace({
     doClaim,
     doReview: doReviewSafe,
     doSubmit,
+    promoteClipLabel: promoteClipLabelForEpisode,
     doPrepare,
     saveLabels,
     selected,

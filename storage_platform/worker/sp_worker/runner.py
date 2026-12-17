@@ -83,6 +83,27 @@ k_heartbeat_max_consecutive_failures = 3
 # 停止心跳时等待心跳线程退出的上限（秒）。心跳请求可能卡在网络上超过该上限，此时
 # join 超时是正常路径而非异常：迟到的响应由任务代际判定丢弃。
 k_heartbeat_stop_join_seconds = 5.0
+# QC Worker 就绪心跳：默认 31s，且不得比 30s 更频繁。独立于任务租约心跳；服务端
+# 持久化登记以 30s 含界节奏裁决，客户端只按不更快的周期发送。
+k_qc_readiness_heartbeat_seconds = 31.0
+k_qc_readiness_heartbeat_min_seconds = 30.0
+# 就绪心跳的独立请求超时：停止 Worker 时不能因该请求阻塞主循环或关闭。
+k_qc_readiness_request_timeout_seconds = 5.0
+
+
+def is_qc_readiness_heartbeat_enabled(str_env_value: str,
+                                      b_has_program_login: bool) -> bool:
+    """就绪心跳是否启用。
+
+    Args:
+        str_env_value: `SP_QC_READINESS_HEARTBEAT` 原值。
+        b_has_program_login: 是否具备用户名/密码程序登录与续期回调。
+
+    Returns:
+        仅当显式 `1` 且具备程序登录时为 True。旧项目 Token、专用 AI 凭据或静态令牌
+        不满足该前提，不能启用就绪心跳。
+    """
+    return str_env_value == "1" and bool(b_has_program_login)
 
 
 def _validated_converter_output(path_local: Path, path_output_root: Path) -> Path:
@@ -376,7 +397,10 @@ class WorkerRunner:
                  n_convert_timeout_seconds: float = k_default_timeout_seconds,
                  n_preview_timeout_seconds: float = 0.0,
                  fn_refresh_session=None,
-                 n_session_seconds: float = k_session_seconds_default) -> None:
+                 n_session_seconds: float = k_session_seconds_default,
+                 b_qc_readiness_heartbeat: bool = False,
+                 n_qc_readiness_heartbeat_seconds: float =
+                 k_qc_readiness_heartbeat_seconds) -> None:
         """初始化端点、会话与心跳状态。
 
         Args:
@@ -391,6 +415,9 @@ class WorkerRunner:
             n_preview_timeout_seconds: 预览转换的专用超时（秒）；<=0 时回落通用超时。
             fn_refresh_session: 401 时的重新登录回调，返回新令牌；None 表示不支持续期。
             n_session_seconds: 程序会话绝对寿命（秒），下限 60 秒。
+            b_qc_readiness_heartbeat: 是否启用独立 QC 就绪心跳；只有显式 opt-in 且
+                具备程序登录续期回调时生效。
+            n_qc_readiness_heartbeat_seconds: 就绪心跳周期；下限 30 秒，默认 31 秒。
         """
         self.m_str_endpoint = str_endpoint.rstrip("/")
         self.m_str_token = str_token
@@ -423,6 +450,25 @@ class WorkerRunner:
                                   fn_token_provider=self.m_session.token,
                                   fn_token_refresher=self.m_session.refresh)
         self.m_b_stop = threading.Event()
+        # 独立 QC 就绪心跳：仅显式 opt-in 且存在程序会话续期回调时启用。使用独立
+        # TaskClient，避免与任务面并发刷新时共用同一个本地令牌副本；SessionManager
+        # 仍是唯一令牌来源。停止时只发信号，不等待网络请求。
+        self.m_b_qc_readiness_heartbeat = bool(
+            b_qc_readiness_heartbeat and self.m_fn_refresh_session is not None)
+        self.m_n_qc_readiness_heartbeat_seconds = max(
+            k_qc_readiness_heartbeat_min_seconds,
+            float(n_qc_readiness_heartbeat_seconds))
+        self.m_ev_qc_readiness_stop = threading.Event()
+        self.m_b_qc_readiness_unsupported = False
+        self.m_str_qc_readiness_last_reason = ""
+        self.m_thread_qc_readiness = threading.Thread(target=lambda: None, daemon=True)
+        self.m_qc_readiness_tasks: Optional[TaskClient] = None
+        if self.m_b_qc_readiness_heartbeat:
+            self.m_qc_readiness_tasks = TaskClient(
+                str_endpoint, str_token,
+                n_timeout=k_qc_readiness_request_timeout_seconds,
+                fn_token_provider=self.m_session.token,
+                fn_token_refresher=self.m_session.refresh)
         # 当前任务的心跳状态（_start_heartbeat/_stop_heartbeat 维护）。
         self.m_str_current_task = ""
         self.m_n_last_progress = 0
@@ -462,6 +508,8 @@ class WorkerRunner:
             语义记 CANCELED。
         """
         self.m_b_stop.set()
+        # 就绪心跳只发停止信号，不做网络 join：关闭时不能等待独立心跳请求。
+        self.m_ev_qc_readiness_stop.set()
         # 与心跳上下文切换、租约写入同一把锁：stop() 不能与“核对代际 + 写租约”交错。
         with self.m_mtx_heartbeat:
             self.m_b_abort.set()
@@ -570,6 +618,14 @@ class WorkerRunner:
         ensure_isolation_ready()
         logger.info("Worker %s 启动: endpoint=%s project=%s",
                     self.m_str_worker_id, self.m_str_endpoint, self.m_str_project)
+        self._start_qc_readiness_heartbeat()
+        try:
+            self._run_claim_loop()
+        finally:
+            self._stop_qc_readiness_heartbeat()
+
+    def _run_claim_loop(self) -> None:
+        """领取/处理循环；停止或沙箱失效时退出。"""
         while not self.m_b_stop.is_set():
             # 领取前先看会话是否临近过期。主动续期阈值必须封顶：若要求会话覆盖整段
             # 转换超时，默认 1 小时会话在空轮询时每轮都会登录（长任务配置下持续抖动）。
@@ -1559,6 +1615,70 @@ class WorkerRunner:
         # join 必须在锁外：心跳线程返回后要取同一把锁才能丢弃迟到响应，
         # 持锁 join 会让 join 超时变成互等。
         self.m_thread_heartbeat.join(timeout=k_heartbeat_stop_join_seconds)
+
+    def _start_qc_readiness_heartbeat(self) -> None:
+        """启动独立 QC 就绪心跳线程（若已 opt-in 且尚未停用）。"""
+        if (not self.m_b_qc_readiness_heartbeat or
+                self.m_qc_readiness_tasks is None or
+                self.m_b_qc_readiness_unsupported or
+                self.m_b_stop.is_set() or
+                self.m_thread_qc_readiness.is_alive()):
+            return
+        self.m_ev_qc_readiness_stop.clear()
+        self.m_thread_qc_readiness = threading.Thread(
+            target=self._run_qc_readiness_heartbeat, daemon=True,
+            name="sp-worker-qc-readiness")
+        self.m_thread_qc_readiness.start()
+
+    def _stop_qc_readiness_heartbeat(self, n_join_seconds: float = 0.0) -> None:
+        """通知就绪心跳线程退出；默认不 join，绝不阻塞 Worker 关闭。"""
+        self.m_ev_qc_readiness_stop.set()
+        if n_join_seconds > 0 and self.m_thread_qc_readiness.is_alive():
+            self.m_thread_qc_readiness.join(timeout=n_join_seconds)
+
+    def _run_qc_readiness_heartbeat(self) -> None:
+        """就绪心跳线程主体：首次立即发送，之后按不短于 30s 的周期发送。"""
+        while (not self.m_ev_qc_readiness_stop.is_set() and
+               not self.m_b_stop.is_set()):
+            self._send_qc_readiness_once()
+            if self.m_b_qc_readiness_unsupported:
+                return
+            self.m_ev_qc_readiness_stop.wait(
+                self.m_n_qc_readiness_heartbeat_seconds)
+
+    def _send_qc_readiness_once(self) -> None:
+        """发送一次就绪心跳；任何失败都被包含在本进程内，不影响任务处理。"""
+        if self.m_qc_readiness_tasks is None:
+            return
+        try:
+            self.m_qc_readiness_tasks.worker_heartbeat(build_capabilities())
+            self.m_str_qc_readiness_last_reason = ""
+        except TaskApiError as exc:
+            if exc.n_status in (404, 405):
+                # 旧服务端没有该端点：本进程停用并只记录一次。
+                self.m_b_qc_readiness_unsupported = True
+                logger.info("QC 就绪心跳端点不可用（HTTP %d），本进程停用", exc.n_status)
+                return
+            self._log_qc_readiness_reason(self._qc_readiness_reason(exc))
+        except Exception as exc:  # noqa: BLE001 心跳失败不能影响任务处理
+            self._log_qc_readiness_reason(f"unexpected:{type(exc).__name__}")
+
+    @staticmethod
+    def _qc_readiness_reason(exc: TaskApiError) -> str:
+        """把心跳失败收敛成有界、无令牌的诊断原因。"""
+        if exc.n_status == 0:
+            return "network"
+        str_code = "".join(
+            ch for ch in (exc.str_code or "http_error")
+            if ch.isalnum() or ch in "_.-")[:64] or "http_error"
+        return f"http_{exc.n_status}:{str_code}"
+
+    def _log_qc_readiness_reason(self, str_reason: str) -> None:
+        """同一原因只记录一次，避免 31s 周期放大日志；成功会重置。"""
+        if str_reason == self.m_str_qc_readiness_last_reason:
+            return
+        self.m_str_qc_readiness_last_reason = str_reason
+        logger.warning("QC 就绪心跳延后：%s", str_reason)
 
     def _lease_locally_expired_locked(self) -> bool:
         """本地确认的租约是否已经越过原截止（尚未扣减宽限余量）。

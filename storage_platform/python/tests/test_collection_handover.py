@@ -126,6 +126,14 @@ def test_offline_handover_return_is_fixed_and_resumable(server, tmp_path):
     assert _get(server, f"{suffix}/handovers/outbound-1")["files"] == outbound["files"]
     assert _issue(server, task, order, "outbound-1")["files"] == outbound["files"]
     _get(server, f"{suffix}/handovers/outbound-1", headers=server.other, n_status=404)
+    _issue(server, task, order, "outbound-2")
+    first = _get(server, f"{suffix}/handovers?limit=1", headers=server.reader)
+    assert [item["transfer_id"] for item in first["items"]] == ["outbound-1"]
+    second = _get(server, f"{suffix}/handovers?limit=1&cursor={first['next_cursor']}")
+    assert [item["transfer_id"] for item in second["items"]] == ["outbound-2"]
+    assert second["next_cursor"] is None
+    _get(server, f"{suffix}/returns?cursor={first['next_cursor']}", n_status=400)
+    _get(server, f"{suffix}/handovers", headers=server.other, n_status=404)
 
     valid = _attempt(task, order, "return-valid", "collection-batch", str_status="not_saved")
     wrong = {**valid, "episode_id": "return-wrong", "robot_id": "different-robot"}
@@ -157,6 +165,9 @@ def test_offline_handover_return_is_fixed_and_resumable(server, tmp_path):
                 assert result["received_at"] == receipt["received_at"]
                 assert result["items"] == receipt["items"]
         assert _get(server, f"{suffix}/returns/return-1")["items"] == receipt["items"]
+        returns = _get(server, f"{suffix}/returns", headers=server.reader)
+        assert [(item["transfer_id"], item["status"]) for item in returns["items"]] == [
+            ("return-1", "partial")]
         assert _get(server, suffix)["state_version"] == observed["state_version"]
         _get(server, f"{suffix}/returns/return-1", headers=server.other, n_status=404)
 

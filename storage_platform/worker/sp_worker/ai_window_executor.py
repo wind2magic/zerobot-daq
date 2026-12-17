@@ -71,6 +71,26 @@ k_protocol_chat_completions = chat_protocol.k_protocol
 k_output_mode_prompt_json = chat_protocol.k_output_mode_prompt_json
 k_chat_token_field_default = chat_protocol.k_token_field_max_tokens
 
+# 请求体积日志：只输出非秘密整数与冻结 step token，不输出任何请求内容。
+k_fallback_step_tokens = frozenset({
+    "image_size", "jpeg_quality", "sample_period", "resample",
+})
+
+
+def log_request_final(n_bytes: int, n_level: int = 0) -> None:
+    """输出最终请求字节数与回退层级；只含整数，不输出任何请求内容。"""
+    print(f"ai: request_bytes={int(n_bytes)} "
+          f"fallback_level={int(n_level)}", flush=True)
+
+
+def log_request_fallback_step(n_bytes: int, str_token: str) -> None:
+    """输出一次确定性回退步骤；token 只能来自冻结集合。"""
+    if str_token not in k_fallback_step_tokens:
+        return
+    print(f"ai: request_bytes={int(n_bytes)} "
+          f"fallback_step={str_token}", flush=True)
+
+
 # sender 只能回报传输层已定义的稳定错误常量；未知字符串一律收敛。
 k_safe_sender_codes = frozenset({
     transport.k_err_invalid_base_url,
@@ -166,6 +186,8 @@ class PreparedPromptWindow:
     expected_event_ids: Collection[str] = ()
     allowed_labels: Optional[Mapping[str, Collection[str]]] = None
     max_total_evidence_refs: int = result_validator.k_max_total_evidence_refs
+    # 本次执行应用的确定性质量/采样回退步数；仅用于值无关的请求日志。
+    fallback_level: int = 0
 
 
 @dataclass(frozen=True)
@@ -614,8 +636,14 @@ def _prompt_schema_annotation_window(
 def _normalize_prepared_labels(
     allowed_labels: Optional[Mapping[str, Collection[str]]],
 ) -> Optional[Dict[str, frozenset]]:
-    """冻结标注按 kind 的标签白名单；未知 kind/重复/空集合拒绝。"""
-    if not isinstance(allowed_labels, Mapping) or not allowed_labels:
+    """冻结标注按 kind 的标签白名单；未知 kind/重复/非法 ID 拒绝。
+
+    空映射与全空的 kind 集合现在是合法的：激活可能没有批准任何预设标签，
+    模型只输出自由文本 note。`None` 仍表示"本路径不带标签"（QC）。
+    """
+    if allowed_labels is None:
+        return None
+    if not isinstance(allowed_labels, Mapping):
         return None
     if set(allowed_labels.keys()) - result_validator.k_annotation_kinds:
         return None
@@ -631,9 +659,32 @@ def _normalize_prepared_labels(
                 return None
             set_ids.add(str_label_id)
         map_out[str_kind] = frozenset(set_ids)
-    if not any(map_out.values()):
-        return None
     return map_out
+
+
+def _prompt_schema_label_ids(prompt: prompts.PromptBundle) -> Optional[frozenset]:
+    """读 Schema 的 label_id 精确枚举；属性缺省表示"无预设标签"，返回空集。"""
+    try:
+        js_properties = prompt.json_schema["properties"]["items"]["items"] \
+            ["properties"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(js_properties, Mapping):
+        return None
+    if "label_id" not in js_properties:
+        return frozenset()
+    js_label = js_properties["label_id"]
+    if not isinstance(js_label, Mapping):
+        return None
+    enum = js_label.get("enum")
+    if not isinstance(enum, list) or not enum:
+        return None
+    set_out = set()
+    for str_value in enum:
+        if not _is_id(str_value):
+            return None
+        set_out.add(str_value)
+    return frozenset(set_out)
 
 
 def _normalize_expected_events(values: Collection[str]) -> Optional[List[str]]:
@@ -715,7 +766,7 @@ def _build_prompt_validator(
             prepared.allowed_labels)
         if map_allowed_labels is None:
             return None, k_code_invalid_input
-        set_schema_labels = _prompt_schema_ids(prompt, "label_id")
+        set_schema_labels = _prompt_schema_label_ids(prompt)
         if set_schema_labels is None:
             return None, k_code_invalid_input
         set_union = set()
@@ -802,6 +853,41 @@ def _safe_sender_code(value: Any) -> str:
     return k_code_send_failed
 
 
+def _debug_capture_failure(task_id: str, stage: str, exc: BaseException,
+                           raw_response: Any) -> None:
+    """诊断用：把失败原因与响应片段写入本机 0600 文件（默认关闭，不写日志）。
+
+    仅当环境变量 `SP_AI_DEBUG_CAPTURE_DIR` 非空时启用；内容包含错误码、静态消息、
+    item 下标与响应文本前 8 KiB，用于定位模型输出为何未通过校验。不含凭据。
+    """
+    import json as _json
+    import os as _os
+    import pathlib as _pathlib
+    import time as _time
+
+    str_dir = _os.environ.get("SP_AI_DEBUG_CAPTURE_DIR", "").strip()
+    if str_dir == "":
+        return
+    try:
+        js = {
+            "task_id": task_id,
+            "stage": stage,
+            "error_code": getattr(exc, "code", None),
+            "error_message": str(getattr(exc, "message", exc))[:500],
+            "item_index": getattr(exc, "item_index", None),
+            "response_text": bytes(raw_response)[:8192].decode("utf-8", "replace"),
+        }
+        str_path = _pathlib.Path(str_dir) / (
+            f"ai-debug-{task_id}-{int(_time.time() * 1000)}.json")
+        n_fd = _os.open(str(str_path),
+                        _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+        with _os.fdopen(n_fd, "w", encoding="utf-8") as fh:
+            fh.write(_json.dumps(js, ensure_ascii=False, indent=1))
+    except Exception:
+        # 诊断失败绝不影响执行结果。
+        return
+
+
 def _execute_request_core(
     *,
     task_id: str,
@@ -850,16 +936,20 @@ def _execute_request_core(
     try:
         parsed = parse_response(raw_response)
     except protocol.ResponsesProtocolError as exc:
+        _debug_capture_failure(task_id, "parse_response", exc, raw_response)
         return _failure(exc.code, True, str_request_digest, provider_response_received=True)
-    except Exception:
+    except Exception as exc:
+        _debug_capture_failure(task_id, "parse_response", exc, raw_response)
         return _failure(k_code_sender_output_invalid, True, str_request_digest)
 
     try:
         js_validated = validate_result(parsed.output)
     except (result_validator.AiWindowResultError, prompts.AiPromptError) as exc:
+        _debug_capture_failure(task_id, "validate_result", exc, raw_response)
         return _failure(exc.code, True, str_request_digest, provider_response_received=True)
-    except Exception:
+    except Exception as exc:
         # 校验器异常也 fail closed，但不回退其它类型或重复发送。
+        _debug_capture_failure(task_id, "validate_result", exc, raw_response)
         return _failure(k_code_invalid_input, True, str_request_digest)
 
     return WindowExecutionOutcome(
@@ -1275,6 +1365,8 @@ __all__ = [
     "k_output_mode_prompt_json",
     "k_protocol_chat_completions",
     "k_protocol_responses",
+    "log_request_fallback_step",
+    "log_request_final",
     "normalize_output_mode",
     "normalize_protocol",
 ]

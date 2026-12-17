@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <optional>
 #include <string>
 
 #include "common/auth_types.h"
@@ -43,6 +45,12 @@ enum class BodyMode { kNone, kBuffered, kStreamed };
 
 struct Route;
 
+// CV48 QC Worker heartbeat body is intentionally tiny. The route declares this limit and
+// the pre-auth validator below enforces it before any session/no-touch read.
+inline constexpr std::size_t kQcWorkerHeartbeatMaxCapabilityBytes = 16 * 1024;
+// The entire heartbeat POST body is bounded to 16 KiB (not payload + envelope).
+inline constexpr std::size_t kQcWorkerHeartbeatMaxBodyBytes = 16 * 1024;
+
 /**
  * @brief 单次请求的完整上下文。
  * @note 认证信息只来自服务端校验结果。
@@ -62,6 +70,7 @@ struct RequestContext {
     // 超过部分溢写到 m_pathBodySpill 临时文件，内存占用保持有界（设计文档 §9.1）。
     std::string m_strBody;
     bool m_bBodySpilled = false;
+    std::optional<Json> m_optQcWorkerHeartbeatBody;
     fs::path m_pathBodySpill;
     BodyReader *m_pBodyReader = nullptr;  // kStreamed 路由的请求体
     std::string m_strProjectId;
@@ -92,6 +101,15 @@ struct RequestContext {
 
     /** @brief 是否携带请求体（内存或溢写文件）。 */
     bool bodyPresent() const { return m_bBodySpilled || !m_strBody.empty(); }
+
+    /** @brief 实收正文长度；溢写时取临时文件大小。 */
+    std::size_t bodyByteLength() const {
+        if (!m_bBodySpilled) return m_strBody.size();
+        std::error_code resEc;
+        const auto u64Size = fs::file_size(m_pathBodySpill, resEc);
+        return resEc ? std::numeric_limits<std::size_t>::max()
+                     : static_cast<std::size_t>(u64Size);
+    }
 
     /**
      * @brief 解析请求体 JSON。
@@ -125,5 +143,24 @@ struct RequestContext {
      */
     std::multimap<std::string, std::string> queryParams() const { return m_request.queryParams(); }
 };
+
+inline Json validateQcWorkerHeartbeatBody(RequestContext &ctxRequest) {
+    if (ctxRequest.m_optQcWorkerHeartbeatBody.has_value()) {
+        return *ctxRequest.m_optQcWorkerHeartbeatBody;
+    }
+    if (ctxRequest.bodyByteLength() > kQcWorkerHeartbeatMaxBodyBytes) {
+        throw err::invalidRequest("QC Worker 心跳正文超过 16 KiB");
+    }
+    Json jsBody = ctxRequest.parseBodyJson("QC Worker 心跳正文");
+    if (!jsBody.is_object() || jsBody.size() != 1 ||
+        !jsBody.contains("capabilities") || !jsBody["capabilities"].is_object()) {
+        throw err::invalidRequest("QC Worker 心跳正文只允许 capabilities 对象");
+    }
+    if (dumpJson(jsBody["capabilities"]).size() > kQcWorkerHeartbeatMaxCapabilityBytes) {
+        throw err::invalidRequest("QC Worker 心跳能力声明超过 16 KiB");
+    }
+    ctxRequest.m_optQcWorkerHeartbeatBody = jsBody;
+    return jsBody;
+}
 
 }  // namespace sp

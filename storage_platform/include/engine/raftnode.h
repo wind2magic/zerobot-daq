@@ -98,6 +98,9 @@ class AutomaticActivationSnapshotHarness;
  * 必须在所有节点上确定性执行：相同日志得到相同状态与相同结果。
  */
 using ApplyFn = std::function<std::string(uint64_t u64Index, const std::string &strCommand)>;
+using ApplyFnWithTerm =
+    std::function<std::string(uint64_t u64Index, uint64_t u64EntryTerm,
+                              const std::string &strCommand)>;
 // 快照函数：导出状态机全量状态（JSON）。
 using SnapshotFn = std::function<std::string()>;
 using FinishJsonSnapshotFn =
@@ -244,6 +247,7 @@ public:
         bool m_bIsLeader = false;
         uint64_t m_u64Term = 0;         // 本机当前任期
         uint64_t m_u64LeaderEpoch = 0;  // 本机领导代际（非 Leader 时无意义，仅诊断）
+        std::int64_t m_i64LeaderTermStartedMonotonicMs = 0;
         // 已提交成员配置整份快照（启动播种 / 配置提交 / 快照采纳）。
         //
         // - 同一把锁内一次取全：voters/learners 与 conf_index/committed_index 来自同一次
@@ -273,10 +277,16 @@ public:
         std::string m_strTarget;         // 本次要提升的已提交 learner
         uint64_t m_u64ExpectedConfIndex = 0;  // 调用方观察到的已提交配置索引
     };
+    struct MembershipHandoffMeta {
+        std::string m_strAdminOpId;
+        std::string m_strPayloadDigest;
+    };
     std::optional<uint64_t> proposeMembership(const std::vector<std::string> &vVoters,
                                               const std::vector<std::string> &vLearners,
                                               std::string &strError,
-                                              const MembershipReplacementGuard *pReplacement = nullptr);
+                                              const MembershipReplacementGuard *pReplacement = nullptr,
+                                              const uint64_t *pExpectedConfIndex = nullptr,
+                                              const MembershipHandoffMeta *pHandoff = nullptr);
     // 本节点是否仍是成员（投票或 learner）；非成员不竞选、不服务写。
     bool isMember() const;
     // 是否仍为投票成员：readiness 与写入口据此拒绝被移除节点。
@@ -302,10 +312,23 @@ public:
     // bReconcileExactEntry（opt-in）仅在本地 durable 后身份变化导致等待失败时，按
     // 原 index/term/payload 在有限窗口内核对原条目并返回其原 apply 结果；默认关闭，
     // 不改变既有 propose 的返回语义与超时行为。
+    /**
+     * @brief 追加时身份（可选）：term、领导代际与已提交配置索引。
+     *
+     * 只由自动 Placement 的 CV44 状态转移使用。`propose` 在 `m_mtxRaft` 内、紧邻
+     * durable append 的同一临界区核对；不匹配的条目被拒绝、不占索引、不派发，调用方
+     * 得到 nullopt。其它命令传空指针，行为逐字节不变。
+     */
+    struct AppendIdentity {
+        uint64_t m_u64Term = 0;
+        uint64_t m_u64LeaderEpoch = 0;
+        uint64_t m_u64ConfIndex = 0;
+    };
     std::optional<std::pair<uint64_t, std::string>> propose(
         const std::string &strCommand,
         ProposeAppendDisposition *pDisposition = nullptr,
-        bool bReconcileExactEntry = false);
+        bool bReconcileExactEntry = false,
+        const AppendIdentity *pAppendIdentity = nullptr);
     /**
      * @brief **测试 only**：凭一次性凭证追加一条固定形状的测试命令（B2.4；无真实 cv13 入口）。
      *
@@ -372,6 +395,16 @@ public:
     }
     bool removeAdminQueueEntryAndStatus(uint64_t u64Seq) {
         return m_pRaftLog->removeAdminQueueEntryAndStatus(u64Seq);
+    }
+    std::optional<RaftLog::MembershipHandoffEntry> lookupMembershipHandoff(
+        const std::string &strAdminOpId) const {
+        return m_pRaftLog->lookupMembershipHandoff(strAdminOpId);
+    }
+    bool recordMembershipHandoff(const std::string &strAdminOpId,
+                                 const std::string &strPayloadDigest,
+                                 uint64_t u64AssignedConfIndex) {
+        return m_pRaftLog->recordMembershipHandoff(strAdminOpId, strPayloadDigest,
+                                                   u64AssignedConfIndex);
     }
     void failNextAdminQueueStatusPutForTest() {
         m_pRaftLog->failNextAdminQueueStatusPutForTest();
@@ -1080,6 +1113,8 @@ private:
     std::string m_strNodeId;
     RaftTransport *m_pTransport = nullptr;
     ApplyFn m_fnApply;
+    ApplyFnWithTerm m_fnApplyWithTerm;
+    void setApplyWithTerm(ApplyFnWithTerm fn) { m_fnApplyWithTerm = std::move(fn); }
     SnapshotFn m_fnSnapshot;
     RestoreFn m_fnRestore;
     BeginFileSnapshotFn m_fnBeginFileSnapshot;
@@ -1114,6 +1149,7 @@ private:
     // 领导代际：每次 becomeLeader 递增。异步复制的过期结果据此丢弃，
     // 避免旧轮次的应答在新任期/新领导下改写 nextIndex/matchIndex。
     uint64_t m_u64LeaderEpoch = 0;
+    int64_t m_i64LeaderTermStartedMonotonicMs = 0;
     uint64_t m_u64CommitIndex = 0;
     uint64_t m_u64LastApplied = 0;
     // 最近一次未成功施加的索引（m_mtxRaft 保护）；等待者不得把落盘失败吞成重试成功。
@@ -1291,6 +1327,12 @@ private:
         std::string m_strCommand;
         // P3：入队前按命令字节判定的"受未决成员配置约束"标记（通常为 false）。
         bool m_bGuarded = false;
+        // 自动 Placement：可选追加身份；在 m_mtxRaft 内紧邻 append 与真实 term/epoch/
+        // committed conf 核对，不匹配则不占索引、不派发。
+        bool m_bHasAppendIdentity = false;
+        uint64_t m_u64ExpectedTerm = 0;
+        uint64_t m_u64ExpectedLeaderEpoch = 0;
+        uint64_t m_u64ExpectedConfIndex = 0;
         // P4 B2.4（测试 only）：一次性追加凭证；为空表示普通提交。
         // 逐条接受/拒绝结果**不**存在这里：批次内只有一份本地掩码。
         std::unique_ptr<LineageProbeAppendPermitForTest> m_upProbePermit;

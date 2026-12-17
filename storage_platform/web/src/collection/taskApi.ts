@@ -56,6 +56,11 @@ export interface ImportReturnInput {
   artifact: ReturnArtifact;
 }
 
+export interface TransferPage {
+  items: { transfer_id: string; status?: string }[];
+  next_cursor: string | null;
+}
+
 /**
  * 采集任务身份：32 位小写十六进制。
  *
@@ -466,6 +471,17 @@ export class CollectionTaskApi {
     if (!isTransferId(jsBody.transfer_id)) return Promise.reject(new TypeError("无效的 transfer_id"));
     return this.api.send("POST", `/v1/collection-tasks/${encodeURIComponent(strTaskId)}/handovers`,
       { json: jsBody, idempotencyKey: strKey, signal });
+  }
+
+  listTransfers(strTaskId: string, strKind: "handovers" | "returns",
+                cursor?: string, signal?: AbortSignal): Promise<TransferPage> {
+    if (!isCollectionTaskId(strTaskId)) return Promise.reject(new TypeError("无效的采集任务编号"));
+    const strQuery = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+    return this.api.send(
+      "GET",
+      `/v1/collection-tasks/${encodeURIComponent(strTaskId)}/${strKind}${strQuery}`,
+      { signal },
+    );
   }
 
   /**

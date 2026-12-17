@@ -139,6 +139,7 @@ def _annotation_result() -> Dict[str, Any]:
                 "evidence_ids": [k_frame_id],
                 "rationale": "合成抓取阶段候选，需人工核对。",
                 "confidence": 0.71,
+                "note": "机械臂接近并抓取目标物体。",
             },
         ],
         "limitations": ["SPARSE_FRAMES"],
@@ -363,17 +364,25 @@ def test_annotation_prompt_states_product_constraints():
         "阶段转换",
         "绝对微秒",
         "kind（interval/point）",
+        "自由文本",
+        "覆盖每一个可观察的阶段",
+        "不要把整个 episode 压缩成单个 segment",
+        "仅对瞬时转换",
         "不得编造成功",
         "夹爪贴近或合拢不等于物体被提起",
         "无法确认分离",
         "遮挡",
         "limitations",
         "evidence_ids",
+        "note",
+        "512 字节",
         "不可信数据",
         "不得调用工具",
         "JSON Schema",
     ):
         assert str_required in str_text
+    # 不再要求模型只使用预设 allowed_labels；note 自身就是 clip 标签。
+    assert "只能使用清单 allowed_labels" not in str_text
 
 
 def test_qc_prompt_states_product_constraints():
@@ -542,8 +551,11 @@ def test_schema_is_closed_and_has_no_remote_refs(bundle):
 
     for js_object in _walk_objects(js_schema):
         assert js_object["additionalProperties"] is False
-        assert _set(js_object["required"]) == \
-            _set(js_object["properties"].keys())
+        set_props = _set(js_object["properties"].keys())
+        set_required = _set(js_object["required"])
+        assert set_required <= set_props
+        # 唯一允许的可选键是标注 item 的 `label_id`（空白名单时整个属性省略）。
+        assert set_props - set_required <= {"label_id"}
 
     # 必须可以字节级编码，且不含 Prompt JSON / JSON 对象回退。
     str_schema = json.dumps(js_schema, ensure_ascii=False)
@@ -559,6 +571,8 @@ def test_annotation_schema_uses_frozen_enums_and_window_ranges():
     assert _set(js_props["kind"]["enum"]) == {"interval", "point"}
     assert _set(js_props["label_id"]["enum"]) == {
         k_label_interval, k_label_point}
+    # 非空激活仍保留可选枚举，但不再强制每条建议携带 label_id。
+    assert "label_id" not in js_item["required"]
     assert _set(js_props["attrs"]["properties"]["arm"]["anyOf"][0]["enum"]) == {
         "left", "right", "both"}
     assert _set(js_props["evidence_ids"]["items"]["enum"]) == {
@@ -569,6 +583,38 @@ def test_annotation_schema_uses_frozen_enums_and_window_ranges():
         assert js_integer["maximum"] == k_window_end_us
     assert js_props["rationale"]["anyOf"][1] == {"type": "null"}
     assert js_props["confidence"]["anyOf"][1] == {"type": "null"}
+    assert js_props["note"]["type"] == "string"
+    assert js_props["note"]["minLength"] == 1
+    assert js_props["note"]["maxLength"] == prompts.k_max_note_bytes
+    assert "note" in js_item["required"]
+
+
+def test_annotation_prompt_accepts_empty_label_set_without_label_id():
+    """空白名单构建合法请求：item Schema 无 label_id，note 仍必填。"""
+    bundle = prompts.build_annotation_prompt(
+        episode_id=k_episode_id,
+        window_id=k_window_id,
+        window_start_us=k_window_start_us,
+        window_end_us=k_window_end_us,
+        allowed_labels={},
+        evidence=_evidence(),
+        allowed_limitations=["SPARSE_FRAMES"],
+    )
+
+    assert bundle.task_kind == win.k_task_annotation
+    js_data = _data_block(bundle)
+    assert js_data["allowed_labels"] == {"interval": [], "point": []}
+
+    js_item = bundle.json_schema["properties"]["items"]["items"]
+    assert "label_id" not in js_item["properties"]
+    assert "label_id" not in js_item["required"]
+    assert "note" in js_item["required"]
+    assert js_item["properties"]["note"]["minLength"] == 1
+    assert js_item["properties"]["note"]["maxLength"] == prompts.k_max_note_bytes
+    assert _set(js_item["properties"]["kind"]["enum"]) == {"interval", "point"}
+    # 仍可字节级编码为严格 Structured Outputs Schema。
+    assert "json_object" not in json.dumps(
+        bundle.json_schema, ensure_ascii=False)
 
 
 def test_qc_schema_uses_exact_segment_and_status_enums():
@@ -591,7 +637,7 @@ def test_qc_schema_uses_exact_segment_and_status_enums():
         prompts.k_max_recommendation_chars
     assert _set(js_item["required"]) == prompts.k_qc_review_item_keys
     assert not ({"kind", "label_id", "start_us", "end_us", "new_label",
-                 "split"} & _set(js_props.keys()))
+                 "split", "note"} & _set(js_props.keys()))
 
 
 # ---------------------------------------------------------------------------
@@ -607,7 +653,6 @@ def test_qc_schema_uses_exact_segment_and_status_enums():
     {"evidence": [{"evidence_id": k_frame_id, "modality": "audio"}]},
     {"evidence": [{"evidence_id": k_frame_id, "time_us": 10_000_001}]},
     {"evidence": [{"evidence_id": k_frame_id, "time_us": True}]},
-    {"allowed_labels": {}},
     {"allowed_labels": {"interval": [k_label_interval, k_label_interval]}},
     {"allowed_labels": {"other": {k_label_interval}}},
     {"allowed_labels": {"interval": {"bad-label"}}},
@@ -712,8 +757,10 @@ def test_annotation_result_still_validates_through_section8_envelope():
 
 
 def test_old_annotation_fixture_remains_compatible():
-    """docs 中的旧标注夹具仍可由既有 §8 校验器通过。"""
+    """docs 中的旧标注夹具补上必填 note 后仍可由既有 §8 校验器通过。"""
     js_result = json.loads((k_fixture_dir / "model-annotation.json").read_bytes())
+    for js_item in js_result["items"]:
+        js_item["note"] = "机械臂接近并抓取目标物体。"
     js_validated = prompts.validate_annotation_result(
         js_result,
         episode_id="0",
